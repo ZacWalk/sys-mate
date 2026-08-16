@@ -1,13 +1,14 @@
 // SysMate application shell.
 //
-// SysMate is a ui application: libdesktop owns the native window, input
-// dispatch, menus, DPI and frame loop. The monitoring backend remains the
-// only Windows-facing part of the application.
+// SysMate is a ui::shell application: libdesktop owns the native window and
+// its placement, input dispatch, the menu bar and its accelerators, DPI and
+// the frame loop. The monitoring backend remains the only Windows-facing part
+// of the application.
 
 #include "libdesktop/ui.h"
 #include "libdesktop/ui/controls.h"
 #include "libdesktop/ui/elements.h"
-#include "libdesktop/ui/menu_bar.h"
+#include "libdesktop/ui/shell.h"
 #include "libdesktop/ui/test_support.h"
 #include "libdesktop/ui/views.h"
 
@@ -38,15 +39,12 @@ namespace
 	using sysmate::ui::tab_id;
 
 	constexpr int chart_count = 6;
-	constexpr std::string_view tab_names[] = {
-		"Performance", "Processes", "Network", "Windows", "About"};
-	constexpr std::string_view chart_names[] = {
-		"CPU", "Memory", "Disk", "Network", "GPU", "Handles"};
+	constexpr std::string_view tab_names[] = {"Performance", "Processes", "Network", "Windows", "About"};
+	constexpr std::string_view chart_names[] = {"CPU", "Memory", "Disk", "Network", "GPU", "Handles"};
 
 	std::string format_bytes(const uint64_t bytes)
 	{
-		static constexpr std::array<std::string_view, 6> units = {
-			"B", "KB", "MB", "GB", "TB", "PB"};
+		static constexpr std::array<std::string_view, 6> units = {"B", "KB", "MB", "GB", "TB", "PB"};
 		double value = static_cast<double>(bytes);
 		size_t unit = 0;
 		while (value >= 1024.0 && unit + 1 < units.size())
@@ -54,16 +52,14 @@ namespace
 			value /= 1024.0;
 			++unit;
 		}
-		return unit == 0 ? std::format("{:.0f} {}", value, units[unit])
-		                 : std::format("{:.1f} {}", value, units[unit]);
+		return unit == 0 ? std::format("{:.0f} {}", value, units[unit]) : std::format("{:.1f} {}", value, units[unit]);
 	}
 
 	std::string format_rate(const double bytes_per_second)
 	{
 		const auto safe = std::max(0.0, bytes_per_second);
 		double value = safe;
-		static constexpr std::array<std::string_view, 6> units = {
-			"B", "KB", "MB", "GB", "TB", "PB"};
+		static constexpr std::array<std::string_view, 6> units = {"B", "KB", "MB", "GB", "TB", "PB"};
 		size_t unit = 0;
 		while (value >= 1024.0 && unit + 1 < units.size())
 		{
@@ -97,12 +93,15 @@ namespace
 
 	uint64_t network_identity(const network_connection& connection)
 	{
-		return hash_text(std::format("{}|{}|{}|{}|{}|{}",
-			connection.protocol, connection.local_address, connection.remote_address,
-			connection.state, connection.pid, connection.process_name));
+		return hash_text(std::format("{}|{}|{}|{}|{}|{}", connection.protocol, connection.local_address,
+		                             connection.remote_address, connection.state, connection.pid,
+		                             connection.process_name));
 	}
 
-	uint64_t window_identity(const window_info& window) { return window.window_id; }
+	uint64_t window_identity(const window_info& window)
+	{
+		return window.window_id;
+	}
 
 	uint64_t module_identity(const std::string_view path, const uint64_t size)
 	{
@@ -149,12 +148,13 @@ namespace
 		std::function<void(render::draw_context&, core::recti)> paint_decoration;
 		core::color32 background = core::rgb(30, 30, 30);
 
-		dashboard_element() { padding(0); margin(0); }
-
-		core::sizei measure(render::measure_context&, const int width_limit) const override
+		dashboard_element()
 		{
-			return {width_limit, 0};
+			padding(0);
+			margin(0);
 		}
+
+		core::sizei measure(render::measure_context&, const int width_limit) const override { return {width_limit, 0}; }
 
 		void layout(render::measure_context& mc, const core::recti bounds_in) override
 		{
@@ -182,12 +182,13 @@ namespace
 
 	public:
 		explicit performance_element(std::function<void(render::draw_context&, core::recti)> paint) :
-			_paint(std::move(paint)) { padding(0); margin(0); }
-
-		core::sizei measure(render::measure_context&, const int width_limit) const override
+			_paint(std::move(paint))
 		{
-			return {width_limit, 0};
+			padding(0);
+			margin(0);
 		}
+
+		core::sizei measure(render::measure_context&, const int width_limit) const override { return {width_limit, 0}; }
 
 		void render(render::draw_context& dc, const core::pointi offset) const override
 		{
@@ -204,42 +205,37 @@ namespace
 		int _content_height = 0;
 		std::function<void()> _changed;
 
-		int scale(const int value) const
-		{
-			return sysmate::ui::scale(value, _theme.dpi_scale);
-		}
+		int scale(const int value) const { return sysmate::ui::scale(value, _theme.dpi_scale); }
 
 		void update_scroll() const
 		{
 			// The mutable scroll position is updated by wheel/layout; painting only clamps it.
-			const_cast<about_element*>(this)->_scroll_position = std::clamp(
-				_scroll_position, 0, std::max(0, _content_height - bounds.height()));
+			const_cast<about_element*>(this)->_scroll_position = std::clamp(_scroll_position, 0,
+			                                                                std::max(0, _content_height -
+			                                                                                bounds.height()));
 		}
 
-		void draw_text(render::draw_context& dc, const std::string_view text,
-		               const render::font_face font, const core::color32 color,
-		               const core::recti rect) const
+		void draw_text(render::draw_context& dc, const std::string_view text, const render::font_face font,
+		               const core::color32 color, const core::recti rect) const
 		{
 			if (text.empty() || rect.is_empty()) return;
-			dc.draw_text(text, rect, font, render::text_style::single_line,
-			             core::color(color, dc.colors.alpha), core::color(0, 0, 0, 0));
+			dc.draw_text(text, rect, font, render::text_style::single_line, core::color(color, dc.colors.alpha),
+			             core::color(0, 0, 0, 0));
 		}
 
 	public:
-		about_element(sysmate_theme& theme, std::function<void()> changed) :
-			_theme(theme), _changed(std::move(changed))
+		about_element(sysmate_theme& theme, std::function<void()> changed) : _theme(theme), _changed(std::move(changed))
 		{
 			padding(0);
 			margin(0);
-			const auto data = platform::embedded_resource_data("sys-mate.ico");
+			const auto data = platform::embedded_resource_data("sys-mate.png");
 			if (!data.empty()) _icon = platform::load_image_memory(data);
 		}
 
 		void set_rows(std::vector<std::pair<std::string, std::string>> rows)
 		{
 			_rows = std::move(rows);
-			_content_height = scale(28) * 2 + scale(46 + 28 + 36 + 20) +
-				static_cast<int>(_rows.size()) * scale(26);
+			_content_height = scale(28) * 2 + scale(46 + 28 + 36 + 20) + static_cast<int>(_rows.size()) * scale(26);
 			update_scroll();
 			if (_changed) _changed();
 		}
@@ -250,24 +246,23 @@ namespace
 			if (!area.contains(loc) || _content_height <= area.height()) return false;
 			const auto before = _scroll_position;
 			_scroll_position = std::clamp(_scroll_position - delta / 2, 0,
-				std::max(0, _content_height - area.height()));
+			                              std::max(0, _content_height - area.height()));
 			if (_scroll_position != before && _changed) _changed();
 			return true;
 		}
 
-		bool key_down(const int key)
+		bool key_down(const char32_t key)
 		{
 			const auto maximum = std::max(0, _content_height - bounds.height());
 			if (maximum == 0) return false;
 			const auto page = std::max(1, bounds.height() - scale(24));
 			int next = _scroll_position;
-			const auto k = static_cast<char32_t>(key);
-			if (k == platform::keys::UP) next -= scale(26);
-			else if (k == platform::keys::DOWN) next += scale(26);
-			else if (k == platform::keys::PRIOR) next -= page;
-			else if (k == platform::keys::NEXT) next += page;
-			else if (k == platform::keys::HOME) next = 0;
-			else if (k == platform::keys::END) next = maximum;
+			if (key == platform::keys::UP) next -= scale(26);
+			else if (key == platform::keys::DOWN) next += scale(26);
+			else if (key == platform::keys::PRIOR) next -= page;
+			else if (key == platform::keys::NEXT) next += page;
+			else if (key == platform::keys::HOME) next = 0;
+			else if (key == platform::keys::END) next = maximum;
 			else return false;
 			next = std::clamp(next, 0, maximum);
 			if (next == _scroll_position) return true;
@@ -276,10 +271,7 @@ namespace
 			return true;
 		}
 
-		core::sizei measure(render::measure_context&, const int width_limit) const override
-		{
-			return {width_limit, 0};
-		}
+		core::sizei measure(render::measure_context&, const int width_limit) const override { return {width_limit, 0}; }
 
 		void render(render::draw_context& dc, const core::pointi offset) const override
 		{
@@ -292,21 +284,20 @@ namespace
 			const auto right = area.right - scale(28);
 			int y = area.top + scale(28) - _scroll_position;
 			if (_icon)
-				render::draw_surface(dc, _icon, {left, y, left + scale(64), y + scale(64)},
-				                     1.0f, render::texture_sampler::point);
+				render::draw_surface(dc, _icon, {left, y, left + scale(64), y + scale(64)}, 1.0f,
+				                     render::texture_sampler::point);
 
 			const auto text_left = left + scale(64 + 16);
 			const auto title_font = render::make_font({"Calibri", scale(32)});
 			const auto subtitle_font = render::make_font({"Calibri", scale(18)});
 			const auto body_font = render::make_font(_theme.list_font);
-			draw_text(dc, "SysMate", title_font, _theme.text,
-			          {text_left, y, right, y + scale(42)});
+			draw_text(dc, "SysMate", title_font, _theme.text, {text_left, y, right, y + scale(42)});
 			y += scale(46);
-			draw_text(dc, "Version 2.0 - System Information Utility", subtitle_font,
-			          _theme.dim_text, {text_left, y, right, y + scale(24)});
+			draw_text(dc, "Version 2.0 - System Information Utility", subtitle_font, _theme.dim_text,
+			          {text_left, y, right, y + scale(24)});
 			y += scale(28);
-			draw_text(dc, "Copyright (C) 2002 Zac Walker", body_font,
-			          _theme.dim_text, {text_left, y, right, y + scale(20)});
+			draw_text(dc, "Copyright (C) 2002 Zac Walker", body_font, _theme.dim_text,
+			          {text_left, y, right, y + scale(20)});
 			y += scale(36);
 			dc.draw_rect({left, y, right, y + scale(1)}, core::color(_theme.handle, dc.colors.alpha));
 			y += scale(20);
@@ -318,26 +309,22 @@ namespace
 				draw_text(dc, label, body_font, _theme.dim_text,
 
 				          {left, y, left + label_width, y + scale(22)});
-				draw_text(dc, value, body_font, _theme.text,
-				          {value_left, y, right, y + scale(22)});
+				draw_text(dc, value, body_font, _theme.text, {value_left, y, right, y + scale(22)});
 				y += scale(26);
 			}
 
 			if (_content_height > area.height())
 			{
 				const auto width = std::max(3, scale(8));
-				const auto track = core::recti(area.right - width, area.top,
-				                              area.right, area.bottom);
-				const auto thumb_height = std::max(scale(24),
-				                                  track.height() * area.height() / _content_height);
+				const auto track = core::recti(area.right - width, area.top, area.right, area.bottom);
+				const auto thumb_height = std::max(scale(24), track.height() * area.height() / _content_height);
 				const auto travel = std::max(0, track.height() - thumb_height);
-				const auto thumb_top = track.top + (_scroll_position * travel /
-				                                  std::max(1, _content_height - area.height()));
+				const auto thumb_top = track.top +
+				                       (_scroll_position * travel / std::max(1, _content_height - area.height()));
 				dc.draw_rect(track, core::color(_theme.handle, dc.colors.alpha * 0.35f));
 				dc.draw_rounded_rect({track.left, thumb_top, track.right, thumb_top + thumb_height},
-				                    core::color(_theme.handle_hover, dc.colors.alpha), dc.padding1);
+				                     core::color(_theme.handle_hover, dc.colors.alpha), dc.padding1);
 			}
-
 		}
 	};
 
@@ -475,32 +462,28 @@ namespace
 			ui::list_view::paint(dc, focused);
 			if (!_items.empty()) return;
 			const auto face = render::make_font(_theme.list_font);
-			const auto size = dc.measure_text(_empty_text, face, render::text_style::single_line,
-			                                 _view_extent.cx, _view_extent.cy);
+			const auto size = dc.measure_text(_empty_text, face, render::text_style::single_line, _view_extent.cx,
+			                                  _view_extent.cy);
 			const auto top = _header_height + std::max(0, (_view_extent.cy - _header_height - size.cy) / 2);
 			dc.draw_text(_empty_text,
-			             {std::max(0, (_view_extent.cx - size.cx) / 2), top,
-			              _view_extent.cx, top + size.cy},
-			             face, render::text_style::single_line,
-			             core::color(_theme.dim_text, dc.colors.alpha),
+			             {std::max(0, (_view_extent.cx - size.cx) / 2), top, _view_extent.cx, top + size.cy}, face,
+			             render::text_style::single_line, core::color(_theme.dim_text, dc.colors.alpha),
 			             core::color(_theme.tool_background, dc.colors.alpha));
 		}
 
-
-		bool on_key(const int key, const platform::key_state keys) override
+		bool on_key(const char32_t key, const platform::key_state keys) override
 		{
-			const auto k = static_cast<char32_t>(key);
-			if (k == platform::keys::HOME || k == platform::keys::END ||
-				k == platform::keys::PRIOR || k == platform::keys::NEXT)
+			if (key == platform::keys::HOME || key == platform::keys::END || key == platform::keys::PRIOR ||
+			    key == platform::keys::NEXT)
 			{
 				if (_items.empty()) return true;
 				const auto row_height = std::max(1, _font_extent.cy + _theme.padding_y * 2);
 				const auto page = std::max(1, _view_extent.cy / row_height);
-				if (k == platform::keys::HOME) select_position(0);
-				else if (k == platform::keys::END) select_position(static_cast<int>(_items.size()) - 1);
+				if (key == platform::keys::HOME) select_position(0);
+				else if (key == platform::keys::END) select_position(static_cast<int>(_items.size()) - 1);
 				else
 				{
-					const auto delta = k == platform::keys::PRIOR ? -page : page;
+					const auto delta = key == platform::keys::PRIOR ? -page : page;
 					const auto current = selected_index();
 					select_position(current < 0 ? (delta < 0 ? 0 : page) : current + delta);
 				}
@@ -536,9 +519,8 @@ namespace
 				const auto delta = _drag.move(loc.x);
 				if (delta != 0)
 				{
-					_columns[_drag.column].weight = std::max(
-						sysmate::ui::scale(30, _theme.dpi_scale),
-						_columns[_drag.column].weight + delta);
+					_columns[_drag.column].weight = std::max(sysmate::ui::scale(30, _theme.dpi_scale),
+					                                         _columns[_drag.column].weight + delta);
 					layout_list();
 				}
 				return;
@@ -560,8 +542,7 @@ namespace
 
 		platform::cursor cursor_at(const core::pointi loc) const override
 		{
-			if (loc.y < _header_height && edge_column(loc.x) >= 0)
-				return platform::cursor::left_right;
+			if (loc.y < _header_height && edge_column(loc.x) >= 0) return platform::cursor::left_right;
 			return ui::list_view::cursor_at(loc);
 		}
 
@@ -581,15 +562,10 @@ namespace
 		}
 	};
 
-	class sysmate_app final : public ui::app, public ui::frame_host,
-	                           public std::enable_shared_from_this<sysmate_app>
+	class sysmate_app final : public ui::shell
 	{
 		sysmate_theme _theme;
-		platform::setting_file_ptr _settings;
-		ui::frame_ptr _frame;
 		std::shared_ptr<dashboard_element> _root;
-		ui::control_ptr _menu_bar;
-		std::vector<ui::command_ptr> _menus;
 		ui::command_ptr _focus_filter_command;
 		std::array<ui::button_ptr, sysmate::ui::tab_count> _tab_buttons;
 		std::array<ui::button_ptr, 3> _action_buttons;
@@ -620,6 +596,8 @@ namespace
 		int _offscreen_step = 0;
 		uint64_t _offscreen_selected = 0;
 		bool _offscreen_ok = true;
+		int _test_checks = 0;
+		int _test_failures = 0;
 		std::vector<std::shared_ptr<process_info>> _ui_process_fixture;
 		std::vector<std::shared_ptr<network_connection>> _ui_network_fixture;
 		std::vector<std::shared_ptr<window_info>> _ui_window_fixture;
@@ -632,13 +610,13 @@ namespace
 			return _tab == tab_id::processes || _tab == tab_id::network || _tab == tab_id::windows;
 		}
 
-		[[nodiscard]] core::recti offset_rect(const sysmate::ui::rect& rect, const int top) const
+		[[nodiscard]] core::recti offset_rect(const sysmate::ui::rect& rect, const core::pointi origin) const
 		{
-			return {rect.left, rect.top + top, rect.right, rect.bottom + top};
+			return {rect.left + origin.x, rect.top + origin.y, rect.right + origin.x, rect.bottom + origin.y};
 		}
 
 		ui::command_ptr command(std::string_view text, std::function<void()> invoke,
-		                       std::initializer_list<platform::keyboard_accelerator_t> kba = {})
+		                        std::initializer_list<platform::keyboard_accelerator_t> kba = {})
 		{
 			auto result = std::make_shared<ui::command>();
 			result->text = text;
@@ -647,7 +625,7 @@ namespace
 			return result;
 		}
 
-		std::weak_ptr<sysmate_app> weak_self() { return std::enable_shared_from_this<sysmate_app>::weak_from_this(); }
+		std::weak_ptr<sysmate_app> weak_self() { return std::static_pointer_cast<sysmate_app>(shared_from_this()); }
 
 		void initialize_ui_fixture()
 		{
@@ -693,7 +671,8 @@ namespace
 			const auto add = [&rows](const std::shared_ptr<process_info>& process)
 			{
 				rows.push_back({process_identity(*process),
-					{process->name, std::format("{}", process->pid), format_bytes(process->working_set)}, process});
+				                {process->name, std::format("{}", process->pid), format_bytes(process->working_set)},
+				                process});
 			};
 			if (_ui_test)
 			{
@@ -709,8 +688,7 @@ namespace
 			_process_view->set_rows(std::move(rows));
 			if (const auto process = std::static_pointer_cast<process_info>(_process_view->selected_data()))
 				refresh_modules(process->pid);
-			else
-				_module_view->set_rows({});
+			else _module_view->set_rows({});
 		}
 
 		void refresh_modules(const uint32_t pid)
@@ -720,7 +698,8 @@ namespace
 			{
 				auto payload = std::make_shared<sysmate::native::module_info>(module);
 				rows.push_back({module_identity(module.path, module.size),
-					{module.name, module.path, format_bytes(module.size)}, payload});
+				                {module.name, module.path, format_bytes(module.size)},
+				                payload});
 			}
 			_module_view->set_empty_text("Modules unavailable (access denied)");
 			_module_view->set_rows(std::move(rows));
@@ -732,8 +711,9 @@ namespace
 			const auto add = [&rows](const std::shared_ptr<network_connection>& connection)
 			{
 				rows.push_back({network_identity(*connection),
-					{connection->protocol, connection->local_address, connection->remote_address,
-					 connection->state, std::format("{}", connection->pid), connection->process_name}, connection});
+				                {connection->protocol, connection->local_address, connection->remote_address,
+				                 connection->state, std::format("{}", connection->pid), connection->process_name},
+				                connection});
 			};
 			if (_ui_test)
 			{
@@ -755,8 +735,9 @@ namespace
 			const auto add = [&rows](const std::shared_ptr<window_info>& window)
 			{
 				rows.push_back({window_identity(*window),
-					{window->title.empty() ? window->class_name : window->title, window->class_name,
-					 std::format("{}", window->pid), std::format("0x{:X}", window->window_id)}, window});
+				                {window->title.empty() ? window->class_name : window->title, window->class_name,
+				                 std::format("{}", window->pid), std::format("0x{:X}", window->window_id)},
+				                window});
 			};
 			if (_ui_test)
 			{
@@ -779,7 +760,7 @@ namespace
 		{
 			switch (_tab)
 			{
-			case tab_id::performance: if (_frame) _frame->invalidate(); break;
+			case tab_id::performance: frame()->invalidate(); break;
 			case tab_id::processes: refresh_processes(); break;
 			case tab_id::network: refresh_network(); break;
 			case tab_id::windows: refresh_windows(); break;
@@ -809,10 +790,10 @@ namespace
 				add("PID", std::format("{}", window->pid));
 				add("Thread ID", std::format("{}", window->tid));
 				add("Handle", std::format("0x{:X}", window->window_id));
-				add("Rect", std::format("{}, {}, {}, {}", window->bounds.left, window->bounds.top,
-					window->bounds.right, window->bounds.bottom));
+				add("Rect", std::format("{}, {}, {}, {}", window->bounds.left, window->bounds.top, window->bounds.right,
+				                        window->bounds.bottom));
 				add("Size", std::format("{} x {}", window->bounds.right - window->bounds.left,
-					window->bounds.bottom - window->bounds.top));
+				                        window->bounds.bottom - window->bounds.top));
 				add("Style", format_hex(window->style));
 				add("ExStyle", format_hex(window->extended_style));
 			}
@@ -822,7 +803,7 @@ namespace
 		void show_error(const std::string_view text)
 		{
 			platform::message_box(nullptr, text, "SysMate",
-				{platform::message_box_buttons::ok, platform::message_box_icon::warning});
+			                      {platform::message_box_buttons::ok, platform::message_box_icon::warning});
 		}
 
 		void show_process(const std::shared_ptr<process_info>& process)
@@ -840,10 +821,11 @@ namespace
 		void kill_process(const std::shared_ptr<process_info>& process)
 		{
 			if (!process) return;
-			const auto answer = platform::message_box(nullptr,
-				std::format("Terminate {} (PID {})?\n\nUnsaved work in this process will be lost.",
-					process->name, process->pid), "SysMate",
-				{platform::message_box_buttons::ok_cancel, platform::message_box_icon::warning});
+			const auto answer = platform::message_box(
+				nullptr,
+				std::format("Terminate {} (PID {})?\n\nUnsaved work in this process will be lost.", process->name,
+			                process->pid),
+				"SysMate", {platform::message_box_buttons::ok_cancel, platform::message_box_icon::warning});
 			if (answer != platform::message_box_result::ok) return;
 			std::string error;
 			if (!sysmate::native::terminate_process(*process, error)) show_error(error);
@@ -871,7 +853,8 @@ namespace
 			if (!window) return;
 			const auto title = window->title.empty() ? window->class_name : window->title;
 			const auto answer = platform::message_box(nullptr, std::format("Close \"{}\"?", title), "SysMate",
-				{platform::message_box_buttons::ok_cancel, platform::message_box_icon::warning});
+			                                          {platform::message_box_buttons::ok_cancel,
+			                                           platform::message_box_icon::warning});
 			if (answer != platform::message_box_result::ok) return;
 			std::string error;
 			if (!sysmate::native::close_window(*window, error)) show_error(error);
@@ -923,15 +906,16 @@ namespace
 			const auto window = std::static_pointer_cast<window_info>(payload);
 			if (!window) return {};
 			const auto weak = weak_self();
-			return {command("Show in Explorer", [weak, window]
+			return {command("Show in Explorer",
+			                [weak, window]
 			{
 				if (const auto self = weak.lock()) self->show_window_process(window);
-			}), command("Close Window", [weak, window]
+			}),
+			        command("Close Window", [weak, window]
 			{
 				if (const auto self = weak.lock()) self->close_window(window);
 			})};
 		}
-
 
 		void action(const int index)
 		{
@@ -939,13 +923,18 @@ namespace
 			{
 			case tab_id::processes:
 				if (index == 0) refresh_processes();
-				else if (index == 1) show_process(std::static_pointer_cast<process_info>(_process_view->selected_data()));
-				else if (index == 2) kill_process(std::static_pointer_cast<process_info>(_process_view->selected_data()));
+				else if (index == 1)
+					show_process(std::static_pointer_cast<process_info>(_process_view->selected_data()));
+				else if (index == 2)
+					kill_process(std::static_pointer_cast<process_info>(_process_view->selected_data()));
 				break;
-			case tab_id::network: if (index == 0) refresh_network(); break;
+			case tab_id::network:
+				if (index == 0) refresh_network();
+				break;
 			case tab_id::windows:
 				if (index == 0) refresh_windows();
-				else if (index == 1) show_window_process(std::static_pointer_cast<window_info>(_window_view->selected_data()));
+				else if (index == 1)
+					show_window_process(std::static_pointer_cast<window_info>(_window_view->selected_data()));
 				else if (index == 2) close_window(std::static_pointer_cast<window_info>(_window_view->selected_data()));
 				break;
 			case tab_id::about:
@@ -972,15 +961,16 @@ namespace
 			_about->is_visible(about);
 			_filter_edit->is_visible(has_filter());
 			if (_focus_filter_command) _focus_filter_command->enable = has_filter();
-			for (int i = 0; i < sysmate::ui::tab_count; ++i)
-				_tab_buttons[i]->set_checked(i == static_cast<int>(_tab));
+			for (int i = 0; i < sysmate::ui::tab_count; ++i) _tab_buttons[i]->set_checked(i == static_cast<int>(_tab));
 
+			// clang-format off
 			static constexpr std::array<std::array<std::string_view, 3>, 5> labels = {{
 				{{"", "", ""}},
 				{{"Refresh", "Open in Explorer", "Kill Process"}},
 				{{"Refresh", "", ""}},
 				{{"Refresh", "Open in Explorer", "Close Window"}},
 				{{"Report an Issue", "Copy to Clipboard", "Refresh"}}}};
+			// clang-format on
 			const auto& current_labels = labels[static_cast<size_t>(_tab)];
 			for (size_t i = 0; i < _action_buttons.size(); ++i)
 			{
@@ -997,9 +987,7 @@ namespace
 			case tab_id::network: _network_view->focus(); break;
 			case tab_id::windows: _window_view->focus(); break;
 			case tab_id::performance:
-			case tab_id::about:
-				if (_frame) _frame->focus();
-				break;
+			case tab_id::about: frame()->focus(); break;
 			}
 		}
 
@@ -1012,98 +1000,32 @@ namespace
 			_tab = next;
 			if (_filter_edit) _filter_edit->window_text(_filters[static_cast<size_t>(_tab)]);
 			update_visibility();
-			if (_frame) _frame->layout();
+			frame()->layout();
 			refresh_current();
 			focus_current_page();
 		}
 
-		std::vector<ui::command_ptr> make_menu()
-		{
-			const auto weak = weak_self();
-			auto refresh = command("&Refresh", [weak]
-			{
-				if (const auto self = weak.lock()) self->refresh_current();
-			}, {{platform::keys::F5, 0}, {'R', platform::keyboard_accelerator_t::control}});
-			auto quit = command("E&xit", [weak]
-			{
-				if (const auto self = weak.lock(); self && self->_frame) self->_frame->close();
-			});
-			auto file = std::make_shared<ui::command>();
-			file->text = "&File";
-			file->menu = [refresh, quit] { return std::vector<ui::command_ptr>{refresh, nullptr, quit}; };
-
-			std::vector<ui::command_ptr> tabs;
-			for (int i = 0; i < sysmate::ui::tab_count; ++i)
-			{
-				auto item = command(tab_names[i], [weak, i]
-				{
-					if (const auto self = weak.lock()) self->switch_tab(i);
-				}, {{static_cast<char32_t>('1' + i), platform::keyboard_accelerator_t::control}});
-				tabs.push_back(std::move(item));
-			}
-			auto next = command("Next Tab", [weak]
-			{
-				if (const auto self = weak.lock()) self->switch_tab((static_cast<int>(self->_tab) + 1) % 5);
-			}, {{platform::keys::TAB, platform::keyboard_accelerator_t::control}});
-			next->kba.push_back({platform::keys::NEXT, platform::keyboard_accelerator_t::control});
-			auto previous = command("Previous Tab", [weak]
-			{
-				if (const auto self = weak.lock()) self->switch_tab((static_cast<int>(self->_tab) + 4) % 5);
-			}, {{platform::keys::TAB, platform::keyboard_accelerator_t::control |
-				platform::keyboard_accelerator_t::shift}});
-			previous->kba.push_back({platform::keys::PRIOR, platform::keyboard_accelerator_t::control});
-			auto focus_filter = command("Focus Filter", [weak]
-			{
-				if (const auto self = weak.lock(); self && self->has_filter() && self->_filter_edit)
-				{
-					self->_filter_edit->focus();
-					self->_filter_edit->select_all();
-				}
-			}, {{'F', platform::keyboard_accelerator_t::control}});
-			_focus_filter_command = focus_filter;
-			focus_filter->enable = has_filter();
-			tabs.push_back(nullptr);
-			tabs.push_back(std::move(next));
-			tabs.push_back(std::move(previous));
-			tabs.push_back(std::move(focus_filter));
-			auto view = std::make_shared<ui::command>();
-			view->text = "&View";
-			view->menu = [tabs] { return tabs; };
-
-			auto issue = command("Report an Issue", [weak]
-			{
-				if (const auto self = weak.lock()) self->report_issue();
-			});
-			auto help = std::make_shared<ui::command>();
-			help->text = "&Help";
-			help->menu = [issue] { return std::vector<ui::command_ptr>{issue}; };
-			return {std::move(file), std::move(view), std::move(help)};
-		}
-
 		void layout_root(render::measure_context& mc, const core::recti bounds)
 		{
-			const auto menu_extent = _menu_bar->measure(mc, bounds.width());
-			const auto menu_height = std::max(1, menu_extent.cy);
-			_menu_bar->layout(mc, {0, 0, bounds.right, menu_height});
-			const auto content_height = std::max(0, bounds.height() - menu_height);
-			const auto l = sysmate::ui::make_layout({bounds.width(), content_height}, _theme.dpi_scale, _tab);
+			const auto l = sysmate::ui::make_layout({bounds.width(), bounds.height()}, _theme.dpi_scale, _tab);
+			const auto origin = bounds.top_left();
 			const auto tab_width = l.tabs.width() / sysmate::ui::tab_count;
 			for (int i = 0; i < sysmate::ui::tab_count; ++i)
 			{
 				const auto right = i == sysmate::ui::tab_count - 1 ? l.tabs.right : (i + 1) * tab_width;
-				_tab_buttons[i]->layout(mc, offset_rect({i * tab_width, l.tabs.top, right, l.tabs.bottom}, menu_height));
+				_tab_buttons[i]->layout(mc, offset_rect({i * tab_width, l.tabs.top, right, l.tabs.bottom}, origin));
 			}
 
-			_performance->layout(mc, offset_rect(l.page, menu_height));
-			_process_view->layout(mc, offset_rect(l.primary_pane, menu_height));
-			_module_view->layout(mc, offset_rect(l.secondary_pane, menu_height));
-			_network_view->layout(mc, offset_rect(l.page, menu_height));
-			_window_view->layout(mc, offset_rect(l.primary_pane, menu_height));
-			_property_view->layout(mc, offset_rect(l.secondary_pane, menu_height));
-			_about->layout(mc, offset_rect(l.page, menu_height));
-			_filter_edit->layout(mc, offset_rect(l.filter, menu_height));
+			_performance->layout(mc, offset_rect(l.page, origin));
+			_process_view->layout(mc, offset_rect(l.primary_pane, origin));
+			_module_view->layout(mc, offset_rect(l.secondary_pane, origin));
+			_network_view->layout(mc, offset_rect(l.page, origin));
+			_window_view->layout(mc, offset_rect(l.primary_pane, origin));
+			_property_view->layout(mc, offset_rect(l.secondary_pane, origin));
+			_about->layout(mc, offset_rect(l.page, origin));
+			_filter_edit->layout(mc, offset_rect(l.filter, origin));
 			for (size_t i = 0; i < _action_buttons.size() && i < l.buttons.size(); ++i)
-				_action_buttons[i]->layout(mc, offset_rect(l.buttons[i], menu_height));
+				_action_buttons[i]->layout(mc, offset_rect(l.buttons[i], origin));
 			for (size_t i = l.buttons.size(); i < _action_buttons.size(); ++i)
 				_action_buttons[i]->layout(mc, {0, 0, 0, 0});
 		}
@@ -1126,10 +1048,12 @@ namespace
 			const auto detail_bottom = sysmate::ui::scale(50, scale);
 			const auto value_margin = sysmate::ui::scale(160, scale);
 			const auto face = render::make_font(_theme.list_font);
+			// clang-format off
 			static constexpr ChartColor palette[chart_count][2] = {
 				{{0, 180, 255}, {0, 120, 200}}, {{180, 0, 255}, {140, 0, 200}},
 				{{0, 200, 100}, {0, 150, 80}}, {{255, 180, 0}, {200, 140, 0}},
 				{{255, 80, 80}, {200, 50, 50}}, {{100, 220, 220}, {60, 170, 170}}};
+			// clang-format on
 
 			for (int i = 0; i < chart_count; ++i)
 			{
@@ -1146,7 +1070,8 @@ namespace
 				chart.set_margin(sysmate::ui::scale(8, scale));
 				chart.set_data(_history[i]);
 				chart.render();
-				if (!_chart_surfaces[i] || _chart_surfaces[i]->dimensions() != core::sizei(chart.width(), chart.height()))
+				if (!_chart_surfaces[i] ||
+				    _chart_surfaces[i]->dimensions() != core::sizei(chart.width(), chart.height()))
 				{
 					_chart_surfaces[i] = std::make_shared<core::surface>();
 					_chart_surfaces[i]->alloc(chart.width(), chart.height(), core::texture_format::ARGB);
@@ -1155,13 +1080,14 @@ namespace
 					std::memcpy(_chart_surfaces[i]->pixels_line(py),
 					            chart.pixels().data() + static_cast<size_t>(py) * chart.width(),
 					            static_cast<size_t>(chart.width()) * sizeof(uint32_t));
-				render::draw_surface(dc, _chart_surfaces[i], {x, y, x + chart_width, y + chart_height},
-				                     1.0f, render::texture_sampler::point);
+				render::draw_surface(dc, _chart_surfaces[i], {x, y, x + chart_width, y + chart_height}, 1.0f,
+				                     render::texture_sampler::point);
 
 				const auto text_color = core::color(_theme.text, dc.colors.alpha);
 				const auto dim_color = core::color(_theme.dim_text, dc.colors.alpha);
-				dc.draw_text(chart_names[i], {x + text_margin, y + text_top, x + chart_width - spacing, y + text_bottom},
-				             face, render::text_style::single_line, text_color, core::color(0, 0, 0, 0));
+				dc.draw_text(chart_names[i],
+				             {x + text_margin, y + text_top, x + chart_width - spacing, y + text_bottom}, face,
+				             render::text_style::single_line, text_color, core::color(0, 0, 0, 0));
 				std::string value;
 				if (i == 3) value = format_rate(_sample.network_bytes_per_second);
 				else if (i == 5) value = std::format("{}", _sample.handle_count);
@@ -1171,8 +1097,9 @@ namespace
 					const auto latest = _history[i].empty() ? 0.0f : _history[i].back();
 					value = std::format("{:.1f}%", latest);
 				}
-				dc.draw_text(value, {x + chart_width - value_margin, y + text_top,
-				                     x + chart_width - text_margin, y + text_bottom},
+				dc.draw_text(value,
+				             {x + chart_width - value_margin, y + text_top, x + chart_width - text_margin,
+				              y + text_bottom},
 				             face, render::text_style::single_line_far, text_color, core::color(0, 0, 0, 0));
 
 				std::string detail;
@@ -1180,22 +1107,25 @@ namespace
 				{
 				case 0:
 					detail = _hardware.cpu_name.empty()
-					             ? std::format("{} logical cores @ {:.2f} GHz", _hardware.logical_cores, _hardware.cpu_mhz / 1000.0)
-					             : std::format("{}  ({} cores @ {:.2f} GHz)", _hardware.cpu_name, _hardware.logical_cores,
-					                           _hardware.cpu_mhz / 1000.0);
+					             ? std::format("{} logical cores @ {:.2f} GHz", _hardware.logical_cores,
+					                           _hardware.cpu_mhz / 1000.0)
+					             : std::format("{}  ({} cores @ {:.2f} GHz)", _hardware.cpu_name,
+					                           _hardware.logical_cores, _hardware.cpu_mhz / 1000.0);
 					break;
 				case 1:
 					detail = std::format("Used {} / {}  (Available {})",
-						format_bytes(_sample.memory_total_bytes - _sample.memory_available_bytes),
-						format_bytes(_sample.memory_total_bytes), format_bytes(_sample.memory_available_bytes));
+					                     format_bytes(_sample.memory_total_bytes - _sample.memory_available_bytes),
+					                     format_bytes(_sample.memory_total_bytes),
+					                     format_bytes(_sample.memory_available_bytes));
 					break;
 				case 2:
 					detail = std::format("{}:  Used {} / {}  (Free {})", _hardware.system_drive,
-						format_bytes(_sample.disk_total_bytes - _sample.disk_free_bytes),
-						format_bytes(_sample.disk_total_bytes), format_bytes(_sample.disk_free_bytes));
+					                     format_bytes(_sample.disk_total_bytes - _sample.disk_free_bytes),
+					                     format_bytes(_sample.disk_total_bytes), format_bytes(_sample.disk_free_bytes));
 					break;
 				case 3: detail = "Scale " + format_rate(_network_peak) + " (peak seen)"; break;
-				case 4: detail = _sample.gpu_available
+				case 4:
+					detail = _sample.gpu_available
 					             ? (_hardware.gpu_name.empty() ? "Busiest engine" : _hardware.gpu_name)
 					             : (_hardware.gpu_name.empty() ? "GPU counters unavailable" : _hardware.gpu_name);
 					break;
@@ -1203,15 +1133,17 @@ namespace
 				default: break;
 				}
 				if (!detail.empty())
-					dc.draw_text(detail, {x + text_margin, y + text_bottom, x + chart_width - spacing, y + detail_bottom},
-					             face, render::text_style::single_line, dim_color, core::color(0, 0, 0, 0));
+					dc.draw_text(detail,
+					             {x + text_margin, y + text_bottom, x + chart_width - spacing, y + detail_bottom}, face,
+					             render::text_style::single_line, dim_color, core::color(0, 0, 0, 0));
 			}
 		}
 
 		void sample_performance()
 		{
 			_sample = _monitor.sample();
-			if (_sample.network_bytes_per_second > _network_peak) _network_peak = _sample.network_bytes_per_second * 1.2;
+			if (_sample.network_bytes_per_second > _network_peak)
+				_network_peak = _sample.network_bytes_per_second * 1.2;
 			if (_sample.handle_count > _handle_peak) _handle_peak = static_cast<uint64_t>(_sample.handle_count * 1.2);
 			const std::array<float, chart_count> values = {
 				static_cast<float>(std::clamp(_sample.cpu_percent, 0.0, 100.0)),
@@ -1219,19 +1151,26 @@ namespace
 				static_cast<float>(std::clamp(_sample.disk_percent, 0.0, 100.0)),
 				static_cast<float>(std::clamp(_sample.network_bytes_per_second / _network_peak * 100.0, 0.0, 100.0)),
 				static_cast<float>(std::clamp(_sample.gpu_percent, 0.0, 100.0)),
-				static_cast<float>(std::clamp(static_cast<double>(_sample.handle_count) /
-				                              std::max<uint64_t>(1, _handle_peak) * 100.0, 0.0, 100.0))};
+				static_cast<float>(
+					std::clamp(static_cast<double>(_sample.handle_count) / std::max<uint64_t>(1, _handle_peak) * 100.0,
+			                   0.0, 100.0)),
+			};
 			for (int i = 0; i < chart_count; ++i)
 			{
 				_history[i].push_back(values[i]);
 				while (_history[i].size() > 60) _history[i].pop_front();
 			}
-			if (_frame) _frame->invalidate();
+			frame()->invalidate();
 		}
 
 		void offscreen_check(const bool condition, const std::string_view message)
 		{
-			if (!condition) _offscreen_ok = false;
+			++_test_checks;
+			if (!condition)
+			{
+				_offscreen_ok = false;
+				++_test_failures;
+			}
 			platform::write_stdout(std::format("offscreen: {} {}\n", condition ? "PASS" : "FAIL", message));
 		}
 
@@ -1267,7 +1206,7 @@ namespace
 				break;
 			default:
 				platform::write_stdout(std::format("offscreen: lifecycle {}\n", _offscreen_ok ? "passed" : "FAILED"));
-				if (_frame) _frame->close();
+				frame()->close();
 				_offscreen_step = -1;
 				break;
 			}
@@ -1275,7 +1214,12 @@ namespace
 
 		void ui_test_check(const bool condition, const std::string_view message)
 		{
-			if (!condition) _offscreen_ok = false;
+			++_test_checks;
+			if (!condition)
+			{
+				_offscreen_ok = false;
+				++_test_failures;
+			}
 			platform::write_stdout(std::format("ui-test: {} {}\n", condition ? "PASS" : "FAIL", message));
 		}
 
@@ -1299,8 +1243,8 @@ namespace
 			const auto selected_id = _process_view->selected_id();
 			refresh_processes();
 			ui_test_check(selected_id != 0 && _process_view->selected_id() == selected_id &&
-			             _process_view->selected_data() == selected_payload,
-			             "refresh preserves payload identity");
+			                  _process_view->selected_data() == selected_payload,
+			              "refresh preserves payload identity");
 
 			const auto columns = _process_view->column_rects(_process_view->bounds.width());
 			if (!columns.empty())
@@ -1317,8 +1261,7 @@ namespace
 			_filter_edit->focus();
 			_filter_edit->on_text("\xC3\xA9");
 			_filter_edit->on_text("\xE7\x8C\xAB");
-			ui_test_check(_filter_edit->window_text() == "\xC3\xA9\xE7\x8C\xAB",
-			              "real filter accepts UTF-8 input");
+			ui_test_check(_filter_edit->window_text() == "\xC3\xA9\xE7\x8C\xAB", "real filter accepts UTF-8 input");
 			ui_test_check(input && input->focused() == _filter_edit, "filter takes focus");
 
 			_filter_edit->on_key('A', {true, false, false});
@@ -1346,10 +1289,10 @@ namespace
 			ui::test::fake_measure_context zero_metrics;
 			_root->layout(zero_metrics, {0, 0, 0, 0});
 			ui_test_check(true, "zero-extent layout is handled");
-			if (_frame) _frame->layout();
+			frame()->layout();
 
 			platform::write_stdout(std::format("ui-test: lifecycle {}\n", _offscreen_ok ? "passed" : "FAILED"));
-			if (_frame) _frame->close();
+			frame()->close();
 			_ui_test_done = true;
 		}
 
@@ -1383,8 +1326,7 @@ namespace
 				const auto selected = i == static_cast<int>(_tab);
 				dc.draw_rect(rect, core::color(selected ? _theme.handle : _theme.window_background, dc.colors.alpha));
 				if (selected)
-					dc.draw_rect({rect.left, rect.top, rect.right,
-					             rect.top + sysmate::ui::scale(2, _theme.dpi_scale)},
+					dc.draw_rect({rect.left, rect.top, rect.right, rect.top + sysmate::ui::scale(2, _theme.dpi_scale)},
 					             core::color(core::rgb(0, 150, 230), dc.colors.alpha));
 				dc.draw_text(tab_names[i], rect, face, render::text_style::single_line_center,
 				             core::color(selected ? _theme.text : _theme.dim_text, dc.colors.alpha),
@@ -1394,8 +1336,6 @@ namespace
 
 		void build_ui()
 		{
-			_menus = make_menu();
-			_menu_bar = ui::make_menu_bar(_menus);
 			for (int i = 0; i < sysmate::ui::tab_count; ++i)
 				_tab_buttons[i] = ui::make_check_button(i == 0, {}, true, [this, i](const bool checked)
 				{
@@ -1406,6 +1346,7 @@ namespace
 
 			rebuild_filter_edit();
 
+			// clang-format off
 			_process_view = std::make_shared<table_view>(_theme, std::vector<ui::list_column>{
 				{"Name", 200}, {"PID", 70, true}, {"Memory", 100, true}});
 			_module_view = std::make_shared<table_view>(_theme, std::vector<ui::list_column>{
@@ -1415,45 +1356,40 @@ namespace
 				{"State", 110}, {"PID", 70, true}, {"Process", 160}});
 			_window_view = std::make_shared<table_view>(_theme, std::vector<ui::list_column>{
 				{"Title", 250}, {"Class", 150}, {"PID", 70, true}, {"Handle", 100}});
-			_property_view = std::make_shared<table_view>(_theme, std::vector<ui::list_column>{{"Property", 120}, {"Value", 300}});
+			_property_view = std::make_shared<table_view>(_theme, std::vector<ui::list_column>{
+				{"Property", 120}, {"Value", 300}});
+			// clang-format on
 			_module_view->set_empty_text("Modules unavailable (access denied)");
 
 			const auto weak = weak_self();
-			_process_view->set_on_selection([weak](std::shared_ptr<void> data)
+			_process_view->set_on_selection([weak](const std::shared_ptr<void>& data)
 			{
 				if (const auto self = weak.lock()) self->process_selected(data);
 			});
-			_process_view->set_popup([weak](std::shared_ptr<void> data)
+			_process_view->set_popup([weak](const std::shared_ptr<void>& data)
 			{
 				if (const auto self = weak.lock()) return self->popup_for_process(data);
 				return std::vector<ui::command_ptr>{};
 			});
-			_module_view->set_popup([weak](std::shared_ptr<void> data)
+			_module_view->set_popup([weak](const std::shared_ptr<void>& data)
 			{
 				if (const auto self = weak.lock()) return self->popup_for_module(data);
 				return std::vector<ui::command_ptr>{};
 			});
-			_window_view->set_on_selection([weak](std::shared_ptr<void> data)
+			_window_view->set_on_selection([weak](const std::shared_ptr<void>& data)
 			{
 				if (const auto self = weak.lock()) self->window_selected(data);
 			});
-			_window_view->set_popup([weak](std::shared_ptr<void> data)
+			_window_view->set_popup([weak](const std::shared_ptr<void>& data)
 			{
 				if (const auto self = weak.lock()) return self->popup_for_window(data);
 				return std::vector<ui::command_ptr>{};
 			});
 
 			_performance = std::make_shared<performance_element>([this](render::draw_context& dc, core::recti bounds)
-			{
-				paint_performance(dc, bounds);
-			});
-			_about = std::make_shared<about_element>(_theme, [this]
-			{
-				if (_frame) _frame->invalidate();
-			});
+			{ paint_performance(dc, bounds); });
+			_about = std::make_shared<about_element>(_theme, [this] { frame()->invalidate(); });
 
-			_root = std::make_shared<dashboard_element>();
-			_root->children = {_menu_bar};
 			for (const auto& button : _tab_buttons) _root->children.push_back(button);
 			_root->children.push_back(_filter_edit);
 			_root->children.push_back(_performance);
@@ -1476,7 +1412,21 @@ namespace
 		}
 
 	public:
-		bool pre_init() override { return true; }
+		sysmate_app() : shell(make_options()) {}
+
+		static ui::shell_options make_options()
+		{
+			// The window's colours are the theme's, which are the same at every scale.
+			sysmate_theme theme;
+			theme.set_dpi(1.0);
+			ui::shell_options options;
+			options.title = "SysMate";
+			options.client_size = {1000, 650};
+			options.minimum_client = {560, 400};
+			options.gpu = true;
+			options.colors = render::color_style{theme.window_background, theme.text, theme.focus_handle};
+			return options;
+		}
 
 		bool parse_command_line(const std::string_view command_line) override
 		{
@@ -1484,55 +1434,105 @@ namespace
 			                  command_line.find("/test-offscreen") != std::string_view::npos;
 			_ui_test = command_line.find("--test-ui") != std::string_view::npos ||
 			           command_line.find("/test-ui") != std::string_view::npos;
+			initial_options().offscreen = _offscreen_test || _ui_test;
 			return false;
 		}
 
-		int run_console_mode() override { return 0; }
-
-		bool load_settings(const platform::setting_file_ptr& store) override
+		std::vector<ui::command_ptr> make_menus() override
 		{
-			_settings = platform::create_ini_file_settings(
-				platform::known_path(platform::known_folder::running_app_folder));
-			if (!_settings) _settings = store;
-			return _settings != nullptr;
+			const auto weak = weak_self();
+			auto refresh = command("&Refresh", [weak]
+			{
+				if (const auto self = weak.lock()) self->refresh_current();
+			}, {{platform::keys::F5, 0}, {'R', platform::keyboard_accelerator_t::control}});
+			auto quit = command("E&xit", [weak]
+			{
+				if (const auto self = weak.lock()) self->frame()->close();
+			});
+			auto file = std::make_shared<ui::command>();
+			file->text = "&File";
+			file->menu = [refresh, quit]
+			{
+				return std::vector<ui::command_ptr>{refresh, nullptr, quit};
+			};
+
+			std::vector<ui::command_ptr> tabs;
+			for (int i = 0; i < sysmate::ui::tab_count; ++i)
+			{
+				auto item = command(tab_names[i], [weak, i]
+				{
+					if (const auto self = weak.lock()) self->switch_tab(i);
+				}, {{static_cast<char32_t>('1' + i), platform::keyboard_accelerator_t::control}});
+				tabs.push_back(std::move(item));
+			}
+			auto next = command("Next Tab", [weak]
+			{
+				if (const auto self = weak.lock()) self->switch_tab((static_cast<int>(self->_tab) + 1) % 5);
+			}, {{platform::keys::TAB, platform::keyboard_accelerator_t::control}});
+			next->kba.push_back({platform::keys::NEXT, platform::keyboard_accelerator_t::control});
+			auto previous = command("Previous Tab",
+			                        [weak]
+			{
+				if (const auto self = weak.lock()) self->switch_tab((static_cast<int>(self->_tab) + 4) % 5);
+			},
+			                        {{platform::keys::TAB, platform::keyboard_accelerator_t::control |
+			                                                   platform::keyboard_accelerator_t::shift}});
+			previous->kba.push_back({platform::keys::PRIOR, platform::keyboard_accelerator_t::control});
+			auto focus_filter = command("Focus Filter", [weak]
+			{
+				if (const auto self = weak.lock(); self && self->has_filter() && self->_filter_edit)
+				{
+					self->_filter_edit->focus();
+					self->_filter_edit->select_all();
+				}
+			}, {{'F', platform::keyboard_accelerator_t::control}});
+			_focus_filter_command = focus_filter;
+			focus_filter->enable = has_filter();
+			tabs.push_back(nullptr);
+			tabs.push_back(std::move(next));
+			tabs.push_back(std::move(previous));
+			tabs.push_back(std::move(focus_filter));
+			auto view = std::make_shared<ui::command>();
+			view->text = "&View";
+			view->menu = [tabs]
+			{
+				return tabs;
+			};
+
+			auto issue = command("Report an Issue", [weak]
+			{
+				if (const auto self = weak.lock()) self->report_issue();
+			});
+			auto help = std::make_shared<ui::command>();
+			help->text = "&Help";
+			help->menu = [issue]
+			{
+				return std::vector<ui::command_ptr>{issue};
+			};
+			return {std::move(file), std::move(view), std::move(help)};
 		}
 
-		bool wants_gpu() const override { return true; }
-
-		bool init(const std::string_view command_line) override
+		ui::element_ptr make_content() override
 		{
-			parse_command_line(command_line);
-			const auto initial_scale = std::max(1.0, platform::primary_screen_dpi() / 96.0);
-			_dpi_scale = initial_scale;
-			_theme.set_dpi(initial_scale);
+			// Filled by start, once the window's scale is known.
+			_root = std::make_shared<dashboard_element>();
+			return _root;
+		}
+
+		bool start(std::string_view) override
+		{
+			_dpi_scale = frame()->scale_factor();
+			_theme.set_dpi(_dpi_scale);
 			for (auto& history : _history) history.assign(60, 0.0f);
 			_monitor.initialize();
 			_hardware = _monitor.hardware();
-
-			ui::frame_style style;
-			style.drawn_caption = false;
-			style.hardware_accelerated = wants_gpu();
-			style.client_size = {sysmate::ui::scale(1000, initial_scale),
-			                      sysmate::ui::scale(650, initial_scale)};
-			// The native window takes physical pixels, so install the minimum at the
-			// monitor scale rather than letting high-DPI windows become too small.
-			style.minimum_client = {sysmate::ui::scale(560, initial_scale),
-			                         sysmate::ui::scale(400, initial_scale)};
-			style.offscreen = _offscreen_test || _ui_test;
-			style.resizable = true;
-			style.colors = {_theme.window_background, _theme.text, _theme.focus_handle};
-			_frame = ui::create_app_frame(shared_from_this(), _settings, shared_from_this(), style);
-			if (!_frame) return false;
-
-			_dpi_scale = _frame->scale_factor();
-			_theme.set_dpi(_dpi_scale);
 			build_ui();
 
 			const auto summary = sysmate::native::collect_system_summary(_hardware);
 			const auto computer = std::find_if(summary.begin(), summary.end(),
-				[](const auto& item) { return item.first == "Computer Name"; });
-			_frame->window_text(computer == summary.end() ? "SysMate" : "SysMate - " + computer->second);
-			_frame->layout();
+			                                   [](const auto& item) { return item.first == "Computer Name"; });
+			frame()->window_text(computer == summary.end() ? "SysMate" : "SysMate - " + computer->second);
+			frame()->layout();
 			initialize_ui_fixture();
 			refresh_current();
 			platform::set_frame_delay(50);
@@ -1544,48 +1544,28 @@ namespace
 			return _filter_edit && _filter_edit->has_focus() ? ui::focus_mode::text_edit : ui::focus_mode::view;
 		}
 
-		bool text_input(std::string_view) override { return false; }
-
-		void track_menu(const ui::frame_ptr& parent, const core::recti bounds,
-		               const std::vector<ui::command_ptr>& commands) override
+		bool key(const char32_t key, const platform::key_state keys) override
 		{
-			if (parent) parent->track_menu(bounds, commands);
-		}
-
-		bool key_down(const char32_t key, const platform::key_state keys) override
-		{
-			if (_tab == tab_id::about && _about && !keys.control && _about->key_down(static_cast<int>(key)))
-				return true;
-			if (ui::dispatch_accelerator(_menus, key, keys)) return true;
-			if (keys.control && !keys.shift && !keys.alt && key == 'F' && has_filter())
+			if (_tab == tab_id::about && _about && !keys.control && _about->key_down(key)) return true;
+			if (key == platform::keys::LEFT || key == platform::keys::RIGHT)
 			{
-				_filter_edit->focus();
-				_filter_edit->select_all();
-				return true;
-			}
-			if (_frame && (key == platform::keys::LEFT || key == platform::keys::RIGHT))
-			{
-				const auto focused = _frame->focused_control();
+				const auto focused = frame()->focused_control();
 				for (int i = 0; i < sysmate::ui::tab_count; ++i)
 					if (focused == _tab_buttons[i])
 					{
-						switch_tab((static_cast<int>(_tab) +
-							(key == platform::keys::RIGHT ? 1 : 4)) % sysmate::ui::tab_count);
+						switch_tab((static_cast<int>(_tab) + (key == platform::keys::RIGHT ? 1 : 4)) %
+						           sysmate::ui::tab_count);
 						return true;
 					}
 			}
 			return false;
 		}
 
-		bool key_down(const int key, const platform::key_state keys) override
-		{
-			return key_down(static_cast<char32_t>(key), keys);
-		}
-
 		void dpi_changed() override
 		{
-			if (!_frame) return;
-			const auto scale = _frame->scale_factor();
+			// Before start there is nothing to rescale; start makes the views at the window's scale.
+			if (!_filter_edit) return;
+			const auto scale = frame()->scale_factor();
 			if (std::abs(scale - _dpi_scale) < 0.001) return;
 			_dpi_scale = scale;
 			_theme.set_dpi(scale);
@@ -1593,40 +1573,8 @@ namespace
 			// their cached face through control::scale_changed before this callback.
 			rebuild_filter_edit();
 			update_visibility();
-			_frame->options_changed();
-			_frame->invalidate();
-		}
-
-		void on_window_layout(render::measure_context& mc, const core::sizei extent,
-		                     const bool) override
-		{
-			if (_root) _root->layout(mc, core::recti(extent));
-		}
-
-		void on_window_paint(render::draw_context& dc) override
-		{
-			if (_root) _root->render(dc, {});
-		}
-
-		void visit_elements(const std::function<void(const ui::element_ptr&, core::pointi)>& visit) override
-		{
-			if (_root) visit(_root, {});
-		}
-
-		void on_mouse_wheel(const core::pointi loc, const int delta, const platform::key_state,
-		                   bool& was_handled) override
-		{
-			if (_root && _root->wheel(loc, {}, delta))
-			{
-				was_handled = true;
-				if (_frame) _frame->invalidate();
-			}
-		}
-
-		void on_window_destroy() override
-		{
-			_frame.reset();
-			_root.reset();
+			frame()->options_changed();
+			frame()->invalidate();
 		}
 
 		void frame_tick() override
@@ -1638,18 +1586,30 @@ namespace
 				_last_sample = now;
 				sample_performance();
 			}
-			if (_ui_test && !_ui_test_done)
-				run_ui_test();
-			else if (_offscreen_test && _offscreen_step >= 0)
-				run_offscreen_step();
+			if (_ui_test && !_ui_test_done) run_ui_test();
+			else if (_offscreen_test && _offscreen_step >= 0) run_offscreen_step();
 		}
 
 		void final_exit() override
 		{
 			platform::set_frame_delay(0);
+			const std::weak_ptr<dashboard_element> root = _root;
+			_root.reset();
+			shell::final_exit();
 			if (_ui_test)
-				platform::write_stdout(std::format("ui-test: weak expired {}\n",
-				                                  _root == nullptr ? "passed" : "FAILED"));
+			{
+				ui_test_check(root.expired(), "root released after close");
+				platform::write_stdout(std::format("ui-test: weak expired {}\n", root.expired() ? "passed" : "FAILED"));
+			}
+			if (_offscreen_test || _ui_test)
+				platform::write_stdout(std::format("sys-mate: {} checks, {} failed\n", _test_checks, _test_failures));
+		}
+
+		int test_exit_code() const
+		{
+			if (!_offscreen_test && !_ui_test) return 0;
+			const bool completed = _ui_test ? _ui_test_done : _offscreen_step == -1;
+			return completed && _test_checks > 0 && _offscreen_ok ? 0 : 1;
 		}
 	};
 }
@@ -1658,5 +1618,6 @@ int main(int argc, char** argv)
 {
 	core::set_app_name("sys-mate");
 	auto app = std::make_shared<sysmate_app>();
-	return platform::run(app, argc, argv);
+	const auto result = platform::run(app, argc, argv);
+	return result != 0 ? result : app->test_exit_code();
 }

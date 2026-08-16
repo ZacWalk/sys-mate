@@ -2,9 +2,10 @@
 
 [![Build](https://github.com/ZacWalk/sys-mate/actions/workflows/build.yml/badge.svg)](https://github.com/ZacWalk/sys-mate/actions/workflows/build.yml)
 
-A lightweight Windows system information utility built on libdesktop's core, platform, render and ui libraries. The UI is an element tree hosted by ui::create_app_frame; monitoring stays in an explicit Win32 backend. Uses 10% of the memory task manager uses.
-
-Way back around 2000, the company I worked for still supported Windows 95 and 98 for the desktop application we sold. I typically volunteered to test on those platforms and had written my own task manager like program. Every 5 years or so I get it building and do a few updates. It started out as SysMate, went by System Stuff for a while, and is SysMate again.
+A lightweight Windows system information utility: live performance charts,
+processes, network connections, top-level windows and a system summary. It is
+built on [libdesktop](https://github.com/ZacWalk/libdesktop), with its
+monitoring in an explicit Win32 backend.
 
 ![SysMate screenshot](screenshot.png)
 
@@ -34,27 +35,38 @@ rescales when dragged between monitors.
 ## Building
 
 Requires Windows x64 and Visual Studio with the Desktop C++ workload. The
-application uses the published
-[libdesktop](https://github.com/ZacWalk/libdesktop) C++20 core/platform/render/ui libraries; a
-sibling `..\libdesktop` checkout is used automatically during local builds.
-The vendored [dd](https://github.com/ZacWalk/dd) runtime locates Visual Studio
-and uses the CMake and Ninja that ship with it.
+vendored [dd](https://github.com/ZacWalk/dd) runtime locates Visual Studio
+and uses the CMake and Ninja that ship with it. libdesktop is fetched at its
+pinned revision, or taken from a sibling `..\libdesktop` checkout when present.
 
 ```powershell
-.\dd.ps1 build        # both configurations
-.\dd.ps1 test --label sys-mate # build and run the headless suite
-.\dd.ps1 launch       # build Release, then start the app
+.\dd.ps1 build                  # both configurations
+.\dd.ps1 test --label sys-mate  # build and run the headless suite
+.\dd.ps1 test --label headless  # the same no-visible-UI gate, with console check counts
+.\dd.ps1 launch                 # build Release, then start the app
 ```
 
 Binaries land in `exe\` as `sys-mate-64.exe`, with a `d` suffix for Debug.
 
-The test label runs its headless suite in both Debug and Release:
-the build smoke check, table sort regression, UI-model layout/filter/selection/
-focus checks, native monitoring smoke check, and the real `ui::edit` UTF-8
-key/clipboard test, plus offscreen frame lifecycle and UI runs. The UI run
-uses the production list views and filter control with deterministic rows,
-recorded drawing, focus routing, zero-size layout and lifetime checks; it does
-not show a window.
+The labelled suite runs in both configurations and shows no window: table sort
+order, the UI model's layout, filtering, selection and focus, a native
+monitoring smoke check, UTF-8 typing and clipboard in a real `ui::edit`, and
+the app itself driven offscreen (`--test-offscreen`, `--test-ui`) with its
+production views. An unfiltered `.\dd.ps1 test` also opens the app's window.
+
+Both labels print each harness's actual counts, including successful runs.
+The app's offscreen modes also fail nonzero if a check fails or the script
+does not finish. After building,
+`ctest --preset debug -L headless -V --no-tests=error` reruns without rebuilding;
+use `release` for Release.
+
+### Icon
+
+`python tools\generate_icon.py` regenerates `src\res\sys-mate.ico` in nine
+desktop sizes and the PNG used by About, from the processor-and-activity vectors.
+Add `--check` to verify without writing, or `--output tmp\icon-128.png --size 128`
+to export another size. Python 3.9+'s standard library and the vendored
+`tools\iconlib.py` are sufficient; no sibling checkout or graphics package is needed.
 
 ## Documentation
 
@@ -62,6 +74,10 @@ not show a window.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). The executable includes
+[libdesktop](https://github.com/ZacWalk/libdesktop), which is licensed under the
+Mozilla Public License 2.0: anyone distributing the executable must tell its
+recipients where to get libdesktop's source code, including any changes made to
+it. `tools/iconlib.py` is vendored from libdesktop under the same licence.
 
 Copyright (c) 2002+ Zac Walker

@@ -5,8 +5,10 @@
 int main()
 {
 	int failures = 0;
-	const auto check = [&failures](const bool condition, const char* text)
+	int checks = 0;
+	const auto check = [&](const bool condition, const char* text)
 	{
+		++checks;
 		if (!condition)
 		{
 			++failures;
@@ -28,15 +30,13 @@ int main()
 	}
 
 	const auto windows = sysmate::native::snapshot_windows();
-	for (const auto& window : windows)
+	if (!windows.empty())
 	{
-		check(window.window_id != 0, "window identities are nonzero");
-		check(window.pid != 0, "window owners are reported");
-		break;
+		check(windows.front().window_id != 0, "window identities are nonzero");
+		check(windows.front().pid != 0, "window owners are reported");
 	}
 
-	std::printf("monitoring: %s (%zu processes, %zu windows)\n",
-	            failures == 0 ? "all checks passed" : "FAILED",
-	            processes.size(), windows.size());
+	std::printf("monitoring: %d checks, %d failed (%zu processes, %zu windows)\n", checks, failures, processes.size(),
+	            windows.size());
 	return failures == 0 ? 0 : 1;
 }

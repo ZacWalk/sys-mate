@@ -85,20 +85,16 @@ namespace sysmate::ui
 
 		layout result;
 		result.tabs = {0, 0, client.width, std::min(client.height, tab_height)};
-		result.bottom_bar = {0, std::max(0, client.height - bottom_height),
-		                    client.width, client.height};
-		result.page = {0, tab_height, client.width,
-		              std::max(tab_height, client.height - bottom_height)};
+		result.bottom_bar = {0, std::max(0, client.height - bottom_height), client.width, client.height};
+		result.page = {0, tab_height, client.width, std::max(tab_height, client.height - bottom_height)};
 
-		const int button_count =
-			tab == tab_id::performance ? 0 :
-			tab == tab_id::processes ? 3 :
-			tab == tab_id::network ? 1 :
-			tab == tab_id::windows ? 3 : 3;
-		const auto buttons_left = client.width -
-			button_count * (button_width + button_spacing);
-		const auto button_y = result.bottom_bar.top +
-			(bottom_height - button_height) / 2;
+		const int button_count = tab == tab_id::performance ? 0
+		                         : tab == tab_id::processes ? 3
+		                         : tab == tab_id::network   ? 1
+		                         : tab == tab_id::windows   ? 3
+		                                                    : 3;
+		const auto buttons_left = client.width - button_count * (button_width + button_spacing);
+		const auto button_y = result.bottom_bar.top + (bottom_height - button_height) / 2;
 
 		result.buttons.reserve(button_count);
 		for (int i = 0; i < button_count; ++i)
@@ -107,14 +103,11 @@ namespace sysmate::ui
 			result.buttons.push_back({x, button_y, x + button_width, button_y + button_height});
 		}
 
-		result.filter_visible = tab == tab_id::processes || tab == tab_id::network ||
-			tab == tab_id::windows;
+		result.filter_visible = tab == tab_id::processes || tab == tab_id::network || tab == tab_id::windows;
 		if (result.filter_visible)
 		{
-			const auto filter_width = std::clamp(buttons_left - button_spacing * 2,
-			                                    0, filter_max_width);
-			result.filter = {button_spacing, button_y,
-			                button_spacing + filter_width, button_y + button_height};
+			const auto filter_width = std::clamp(buttons_left - button_spacing * 2, 0, filter_max_width);
+			result.filter = {button_spacing, button_y, button_spacing + filter_width, button_y + button_height};
 		}
 
 		if (tab == tab_id::processes || tab == tab_id::windows)
@@ -173,8 +166,7 @@ namespace sysmate::ui
 		if (text.empty()) return false;
 		const auto* first = text.data();
 		const auto* last = text.data() + text.size();
-		const auto result = std::from_chars(first, last, value,
-		                                    std::chars_format::general);
+		const auto result = std::from_chars(first, last, value, std::chars_format::general);
 		return result.ec == std::errc{} && result.ptr != first && std::isfinite(value);
 	}
 
@@ -188,10 +180,8 @@ namespace sysmate::ui
 		const bool left_is_number = leading_number(left, left_number);
 		const bool right_is_number = leading_number(right, right_number);
 
-		if (left_is_number != right_is_number)
-			return left_is_number ? -1 : 1;
-		if (left_is_number && left_number != right_number)
-			return left_number < right_number ? -1 : 1;
+		if (left_is_number != right_is_number) return left_is_number ? -1 : 1;
+		if (left_is_number && left_number != right_number) return left_number < right_number ? -1 : 1;
 		return compare_folded(left, right);
 	}
 
@@ -202,8 +192,7 @@ namespace sysmate::ui
 
 		for (size_t start = 0; start + needle.size() <= text.size(); ++start)
 		{
-			if (compare_folded(text.substr(start, needle.size()), needle) == 0)
-				return true;
+			if (compare_folded(text.substr(start, needle.size()), needle) == 0) return true;
 		}
 		return false;
 	}
@@ -246,19 +235,19 @@ namespace sysmate::ui
 				const auto column = _sort_column;
 				const auto ascending = _sort_ascending;
 				std::stable_sort(_visible_rows.begin(), _visible_rows.end(),
-					[column, ascending](const row& left, const row& right)
-					{
-						const auto& lc = column < static_cast<int>(left.cells.size())
-							                 ? left.cells[column] : std::string_view{};
-						const auto& rc = column < static_cast<int>(right.cells.size())
-							                 ? right.cells[column] : std::string_view{};
-						const auto result = compare_cells(lc, rc);
-						return ascending ? result < 0 : result > 0;
-					});
+				                 [column, ascending](const row& left, const row& right)
+				{
+					const auto& lc = column < static_cast<int>(left.cells.size()) ? left.cells[column]
+					                                                              : std::string_view{};
+					const auto& rc = column < static_cast<int>(right.cells.size()) ? right.cells[column]
+					                                                               : std::string_view{};
+					const auto result = compare_cells(lc, rc);
+					return ascending ? result < 0 : result > 0;
+				});
 			}
 
 			if (_selected_id != 0 && std::none_of(_visible_rows.begin(), _visible_rows.end(),
-				[this](const row& item) { return item.id == _selected_id; }))
+			                                      [this](const row& item) { return item.id == _selected_id; }))
 				_selected_id = 0;
 		}
 
@@ -291,16 +280,14 @@ namespace sysmate::ui
 		void select_id(const uint64_t id)
 		{
 			if (id == 0 || std::any_of(_visible_rows.begin(), _visible_rows.end(),
-				[id](const row& item) { return item.id == id; }))
+			                           [id](const row& item) { return item.id == id; }))
 				_selected_id = id;
-			else
-				_selected_id = 0;
+			else _selected_id = 0;
 		}
 
 		void select_index(const int index)
 		{
-			_selected_id = index >= 0 && index < static_cast<int>(_visible_rows.size())
-			                 ? _visible_rows[index].id : 0;
+			_selected_id = index >= 0 && index < static_cast<int>(_visible_rows.size()) ? _visible_rows[index].id : 0;
 		}
 
 		void move_selection(const int delta)
@@ -308,7 +295,11 @@ namespace sysmate::ui
 			if (_visible_rows.empty()) return;
 			int index = 0;
 			for (int i = 0; i < static_cast<int>(_visible_rows.size()); ++i)
-				if (_visible_rows[i].id == _selected_id) { index = i; break; }
+				if (_visible_rows[i].id == _selected_id)
+				{
+					index = i;
+					break;
+				}
 			index = std::clamp(index + delta, 0, static_cast<int>(_visible_rows.size()) - 1);
 			select_index(index);
 		}
@@ -363,8 +354,7 @@ namespace sysmate::ui
 	{
 		focus_target target = focus_target::tabs;
 
-		void advance(const bool reverse, const bool filter_visible,
-		            const bool actions_visible = true)
+		void advance(const bool reverse, const bool filter_visible, const bool actions_visible = true)
 		{
 			std::vector<focus_target> order = {focus_target::tabs};
 			if (filter_visible) order.push_back(focus_target::filter);

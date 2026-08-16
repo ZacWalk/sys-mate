@@ -36,13 +36,11 @@ namespace sysmate::native
 		std::string utf8(const std::wstring_view text)
 		{
 			if (text.empty()) return {};
-			const int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-			                                      text.data(), static_cast<int>(text.size()),
-			                                      nullptr, 0, nullptr, nullptr);
+			const int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(),
+			                                      static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
 			if (bytes <= 0) return {};
 			std::string result(static_cast<size_t>(bytes), '\0');
-			WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-			                    text.data(), static_cast<int>(text.size()),
+			WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()),
 			                    result.data(), bytes, nullptr, nullptr);
 			return result;
 		}
@@ -50,13 +48,11 @@ namespace sysmate::native
 		std::wstring wide(const std::string_view text)
 		{
 			if (text.empty()) return {};
-			const int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-			                                      text.data(), static_cast<int>(text.size()),
-			                                      nullptr, 0);
+			const int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
+			                                      static_cast<int>(text.size()), nullptr, 0);
 			if (chars <= 0) return {};
 			std::wstring result(static_cast<size_t>(chars), L'\0');
-			MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-			                    text.data(), static_cast<int>(text.size()),
+			MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()),
 			                    result.data(), chars);
 			return result;
 		}
@@ -75,8 +71,7 @@ namespace sysmate::native
 
 		std::string format_bytes(const uint64_t bytes)
 		{
-			static constexpr std::array<std::string_view, 6> units = {
-				"B", "KB", "MB", "GB", "TB", "PB"};
+			static constexpr std::array<std::string_view, 6> units = {"B", "KB", "MB", "GB", "TB", "PB"};
 			double value = static_cast<double>(bytes);
 			size_t unit = 0;
 			while (value >= 1024.0 && unit + 1 < units.size())
@@ -92,8 +87,7 @@ namespace sysmate::native
 		{
 			const auto safe = std::max(0.0, bytes_per_second);
 			double value = safe;
-			static constexpr std::array<std::string_view, 6> units = {
-				"B", "KB", "MB", "GB", "TB", "PB"};
+			static constexpr std::array<std::string_view, 6> units = {"B", "KB", "MB", "GB", "TB", "PB"};
 			size_t unit = 0;
 			while (value >= 1024.0 && unit + 1 < units.size())
 			{
@@ -112,16 +106,14 @@ namespace sysmate::native
 		uint64_t process_creation_time(const HANDLE process)
 		{
 			FILETIME created = {}, exited = {}, kernel = {}, user = {};
-			return GetProcessTimes(process, &created, &exited, &kernel, &user)
-				       ? filetime_ticks(created) : 0;
+			return GetProcessTimes(process, &created, &exited, &kernel, &user) ? filetime_ticks(created) : 0;
 		}
 
 		int folded_compare(const std::string_view left, const std::string_view right)
 		{
 			const auto fold = [](const unsigned char c) -> unsigned char
 			{
-				return c >= 'A' && c <= 'Z'
-				           ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
+				return c >= 'A' && c <= 'Z' ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
 			};
 			const auto count = std::min(left.size(), right.size());
 			for (size_t i = 0; i < count; ++i)
@@ -159,14 +151,10 @@ namespace sysmate::native
 				do
 				{
 					result.push_back({entry.th32ProcessID, utf8(entry.szExeFile)});
-				}
-				while (Process32NextW(snapshot, &entry));
+				} while (Process32NextW(snapshot, &entry));
 			}
 			CloseHandle(snapshot);
-			std::ranges::sort(result, [](const pid_name& left, const pid_name& right)
-			{
-				return left.pid < right.pid;
-			});
+			std::ranges::sort(result, [](const pid_name& left, const pid_name& right) { return left.pid < right.pid; });
 			return result;
 		}
 
@@ -195,23 +183,18 @@ namespace sysmate::native
 			}
 		}
 
-		void format_address(const int family, const void* address, const DWORD port,
-		                    const DWORD scope_id, std::string& output)
+		void format_address(const int family, const void* address, const DWORD port, const DWORD scope_id,
+		                    std::string& output)
 		{
 			WCHAR ip[INET6_ADDRSTRLEN] = {};
-			if (!InetNtopW(family, address, ip, _countof(ip)))
-				wcscpy_s(ip, L"?");
+			if (!InetNtopW(family, address, ip, _countof(ip))) wcscpy_s(ip, L"?");
 			const auto number = ntohs(static_cast<WORD>(port));
-			if (family == AF_INET6 && scope_id != 0)
-				output = utf8(std::format(L"[{}%{}]:{}", ip, scope_id, number));
-			else if (family == AF_INET6)
-				output = utf8(std::format(L"[{}]:{}", ip, number));
-			else
-				output = utf8(std::format(L"{}:{}", ip, number));
+			if (family == AF_INET6 && scope_id != 0) output = utf8(std::format(L"[{}%{}]:{}", ip, scope_id, number));
+			else if (family == AF_INET6) output = utf8(std::format(L"[{}]:{}", ip, number));
+			else output = utf8(std::format(L"{}:{}", ip, number));
 		}
 
-		template <class table_type, class query>
-		table_type* query_table(query&& fn)
+		template <class table_type, class query> table_type* query_table(query&& fn)
 		{
 			ULONG size = 0;
 			auto status = fn(nullptr, &size);
@@ -240,14 +223,12 @@ namespace sysmate::native
 			if (table) HeapFree(GetProcessHeap(), 0, table);
 		}
 
-		bool launch(const std::wstring_view verb, const std::wstring_view file,
-		            const std::wstring_view parameters, std::string& error)
+		bool launch(const std::wstring_view verb, const std::wstring_view file, const std::wstring_view parameters,
+		            std::string& error)
 		{
 			const auto result = reinterpret_cast<intptr_t>(
-				ShellExecuteW(nullptr, verb.empty() ? nullptr : std::wstring(verb).c_str(),
-				              std::wstring(file).c_str(),
-				              parameters.empty() ? nullptr : std::wstring(parameters).c_str(),
-				              nullptr, SW_SHOWNORMAL));
+				ShellExecuteW(nullptr, verb.empty() ? nullptr : std::wstring(verb).c_str(), std::wstring(file).c_str(),
+			                  parameters.empty() ? nullptr : std::wstring(parameters).c_str(), nullptr, SW_SHOWNORMAL));
 			if (result > 32) return true;
 			error = "The requested action could not be started.";
 			return false;
@@ -272,8 +253,7 @@ namespace sysmate::native
 
 		static bool add_counter(const PDH_HQUERY query, const WCHAR* path, PDH_HCOUNTER& target)
 		{
-			if (PdhAddEnglishCounterW(query, path, 0, &target) == ERROR_SUCCESS)
-				return true;
+			if (PdhAddEnglishCounterW(query, path, 0, &target) == ERROR_SUCCESS) return true;
 			target = nullptr;
 			return false;
 		}
@@ -281,14 +261,13 @@ namespace sysmate::native
 		void collect_hardware()
 		{
 			HKEY key = nullptr;
-			if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
-			                  L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
-			                  0, KEY_READ, &key) == ERROR_SUCCESS)
+			if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", 0, KEY_READ,
+			                  &key) == ERROR_SUCCESS)
 			{
 				WCHAR name[256] = {};
 				DWORD size = sizeof(name);
-				if (RegQueryValueExW(key, L"ProcessorNameString", nullptr, nullptr,
-				                     reinterpret_cast<LPBYTE>(name), &size) == ERROR_SUCCESS)
+				if (RegQueryValueExW(key, L"ProcessorNameString", nullptr, nullptr, reinterpret_cast<LPBYTE>(name),
+				                     &size) == ERROR_SUCCESS)
 				{
 					hardware.cpu_name = utf8(name);
 					const auto first = hardware.cpu_name.find_first_not_of(" \t");
@@ -299,8 +278,8 @@ namespace sysmate::native
 
 				DWORD mhz = 0;
 				size = sizeof(mhz);
-				if (RegQueryValueExW(key, L"~MHz", nullptr, nullptr,
-				                     reinterpret_cast<LPBYTE>(&mhz), &size) == ERROR_SUCCESS)
+				if (RegQueryValueExW(key, L"~MHz", nullptr, nullptr, reinterpret_cast<LPBYTE>(&mhz), &size) ==
+				    ERROR_SUCCESS)
 					hardware.cpu_mhz = mhz;
 				RegCloseKey(key);
 			}
@@ -322,8 +301,7 @@ namespace sysmate::native
 			if (hardware.gpu_name.empty())
 			{
 				display.cb = sizeof(display);
-				if (EnumDisplayDevicesW(nullptr, 0, &display, 0))
-					hardware.gpu_name = utf8(display.DeviceString);
+				if (EnumDisplayDevicesW(nullptr, 0, &display, 0)) hardware.gpu_name = utf8(display.DeviceString);
 			}
 
 			WCHAR system_directory[MAX_PATH] = {};
@@ -358,9 +336,10 @@ namespace sysmate::native
 		double read_counter(const PDH_HCOUNTER counter) const
 		{
 			PDH_FMT_COUNTERVALUE value = {};
-			return counter &&
-				PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, nullptr, &value) == ERROR_SUCCESS &&
-				value.CStatus == PDH_CSTATUS_VALID_DATA ? value.doubleValue : 0.0;
+			return counter && PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, nullptr, &value) == ERROR_SUCCESS &&
+			               value.CStatus == PDH_CSTATUS_VALID_DATA
+			           ? value.doubleValue
+			           : 0.0;
 		}
 
 		DWORD read_array(const PDH_HCOUNTER counter, std::vector<BYTE>& buffer) const
@@ -368,13 +347,13 @@ namespace sysmate::native
 			if (!counter) return 0;
 			DWORD size = 0;
 			DWORD count = 0;
-			if (PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &size, &count, nullptr) !=
-				PDH_MORE_DATA || size == 0)
+			if (PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &size, &count, nullptr) != PDH_MORE_DATA ||
+			    size == 0)
 				return 0;
 			buffer.resize(size);
-			if (PdhGetFormattedCounterArrayW(
-				    counter, PDH_FMT_DOUBLE, &size, &count,
-				    reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buffer.data())) != ERROR_SUCCESS)
+			if (PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &size, &count,
+			                                 reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buffer.data())) !=
+			    ERROR_SUCCESS)
 				return 0;
 			return count;
 		}
@@ -385,8 +364,7 @@ namespace sysmate::native
 			const auto count = read_array(network, buffer);
 			const auto* items = reinterpret_cast<const PDH_FMT_COUNTERVALUE_ITEM_W*>(buffer.data());
 			for (DWORD i = 0; i < count; ++i)
-				if (items[i].FmtValue.CStatus == PDH_CSTATUS_VALID_DATA)
-					result += items[i].FmtValue.doubleValue;
+				if (items[i].FmtValue.CStatus == PDH_CSTATUS_VALID_DATA) result += items[i].FmtValue.doubleValue;
 			return result;
 		}
 
@@ -452,8 +430,7 @@ namespace sysmate::native
 		std::vector<BYTE> _array_buffer;
 	};
 
-	performance_monitor::performance_monitor()
-		: _impl(std::make_unique<implementation>())
+	performance_monitor::performance_monitor() : _impl(std::make_unique<implementation>())
 	{
 	}
 
@@ -508,8 +485,7 @@ namespace sysmate::native
 					CloseHandle(handle);
 				}
 				result.push_back(std::move(process));
-			}
-			while (Process32NextW(snapshot, &entry));
+			} while (Process32NextW(snapshot, &entry));
 		}
 		CloseHandle(snapshot);
 
@@ -534,8 +510,7 @@ namespace sysmate::native
 			do
 			{
 				result.push_back({utf8(entry.szModule), utf8(entry.szExePath), entry.modBaseSize});
-			}
-			while (Module32NextW(snapshot, &entry));
+			} while (Module32NextW(snapshot, &entry));
 		}
 		CloseHandle(snapshot);
 		return result;
@@ -546,20 +521,14 @@ namespace sysmate::native
 		const auto names = process_names();
 		std::vector<network_connection> result;
 
-		auto add = [&](const std::string_view protocol, const std::string& local,
-		               const std::string& remote, const std::string_view state,
-		               const uint32_t pid)
+		auto add = [&](const std::string_view protocol, const std::string& local, const std::string& remote,
+		               const std::string_view state, const uint32_t pid)
 		{
-			result.push_back({std::string(protocol), local, remote, std::string(state),
-			                  pid, process_name(names, pid)});
+			result.push_back({std::string(protocol), local, remote, std::string(state), pid, process_name(names, pid)});
 		};
 
-		auto* tcp4 = query_table<MIB_TCPTABLE_OWNER_PID>(
-			[](void* buffer, ULONG* size)
-			{
-				return GetExtendedTcpTable(buffer, size, TRUE, AF_INET,
-				                           TCP_TABLE_OWNER_PID_ALL, 0);
-			});
+		auto* tcp4 = query_table<MIB_TCPTABLE_OWNER_PID>([](void* buffer, ULONG* size)
+		{ return GetExtendedTcpTable(buffer, size, TRUE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0); });
 		if (tcp4)
 		{
 			for (DWORD i = 0; i < tcp4->dwNumEntries; ++i)
@@ -573,33 +542,23 @@ namespace sysmate::native
 		}
 		free_table(tcp4);
 
-		auto* tcp6 = query_table<MIB_TCP6TABLE_OWNER_PID>(
-			[](void* buffer, ULONG* size)
-			{
-				return GetExtendedTcpTable(buffer, size, TRUE, AF_INET6,
-				                           TCP_TABLE_OWNER_PID_ALL, 0);
-			});
+		auto* tcp6 = query_table<MIB_TCP6TABLE_OWNER_PID>([](void* buffer, ULONG* size)
+		{ return GetExtendedTcpTable(buffer, size, TRUE, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0); });
 		if (tcp6)
 		{
 			for (DWORD i = 0; i < tcp6->dwNumEntries; ++i)
 			{
 				const auto& row = tcp6->table[i];
 				std::string local, remote;
-				format_address(AF_INET6, row.ucLocalAddr, row.dwLocalPort,
-				               row.dwLocalScopeId, local);
-				format_address(AF_INET6, row.ucRemoteAddr, row.dwRemotePort,
-				               row.dwRemoteScopeId, remote);
+				format_address(AF_INET6, row.ucLocalAddr, row.dwLocalPort, row.dwLocalScopeId, local);
+				format_address(AF_INET6, row.ucRemoteAddr, row.dwRemotePort, row.dwRemoteScopeId, remote);
 				add("TCPv6", local, remote, utf8(tcp_state(row.dwState)), row.dwOwningPid);
 			}
 		}
 		free_table(tcp6);
 
-		auto* udp4 = query_table<MIB_UDPTABLE_OWNER_PID>(
-			[](void* buffer, ULONG* size)
-			{
-				return GetExtendedUdpTable(buffer, size, TRUE, AF_INET,
-				                           UDP_TABLE_OWNER_PID, 0);
-			});
+		auto* udp4 = query_table<MIB_UDPTABLE_OWNER_PID>([](void* buffer, ULONG* size)
+		{ return GetExtendedUdpTable(buffer, size, TRUE, AF_INET, UDP_TABLE_OWNER_PID, 0); });
 		if (udp4)
 		{
 			for (DWORD i = 0; i < udp4->dwNumEntries; ++i)
@@ -612,20 +571,15 @@ namespace sysmate::native
 		}
 		free_table(udp4);
 
-		auto* udp6 = query_table<MIB_UDP6TABLE_OWNER_PID>(
-			[](void* buffer, ULONG* size)
-			{
-				return GetExtendedUdpTable(buffer, size, TRUE, AF_INET6,
-				                           UDP_TABLE_OWNER_PID, 0);
-			});
+		auto* udp6 = query_table<MIB_UDP6TABLE_OWNER_PID>([](void* buffer, ULONG* size)
+		{ return GetExtendedUdpTable(buffer, size, TRUE, AF_INET6, UDP_TABLE_OWNER_PID, 0); });
 		if (udp6)
 		{
 			for (DWORD i = 0; i < udp6->dwNumEntries; ++i)
 			{
 				const auto& row = udp6->table[i];
 				std::string local;
-				format_address(AF_INET6, row.ucLocalAddr, row.dwLocalPort,
-				               row.dwLocalScopeId, local);
+				format_address(AF_INET6, row.ucLocalAddr, row.dwLocalPort, row.dwLocalScopeId, local);
 				add("UDPv6", local, "*:*", {}, row.dwOwningPid);
 			}
 		}
@@ -683,20 +637,17 @@ namespace sysmate::native
 
 	bool terminate_process(const process_info& process, std::string& error)
 	{
-		const HANDLE handle = OpenProcess(
-			PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process.pid);
+		const HANDLE handle = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process.pid);
 		if (!handle)
 		{
-			error = GetLastError() == ERROR_INVALID_PARAMETER
-				        ? "The process has already exited."
-				        : "Could not open the process. Access may be denied.";
+			error = GetLastError() == ERROR_INVALID_PARAMETER ? "The process has already exited."
+			                                                  : "Could not open the process. Access may be denied.";
 			return false;
 		}
 
 		DWORD exit_code = 0;
 		const bool running = GetExitCodeProcess(handle, &exit_code) && exit_code == STILL_ACTIVE;
-		const bool same_process = process.created != 0 &&
-			process_creation_time(handle) == process.created;
+		const bool same_process = process.created != 0 && process_creation_time(handle) == process.created;
 		if (!running || !same_process)
 		{
 			CloseHandle(handle);
@@ -727,16 +678,14 @@ namespace sysmate::native
 			error = "The owning process path is unavailable.";
 			return false;
 		}
-		return launch(L"open", L"explorer.exe",
-		              std::format(L"/select,\"{}\"", std::wstring_view(path, length)), error);
+		return launch(L"open", L"explorer.exe", std::format(L"/select,\"{}\"", std::wstring_view(path, length)), error);
 	}
 
 	bool close_window(const window_info& window, std::string& error)
 	{
 		const auto hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(window.window_id));
 		DWORD pid = 0;
-		if (!IsWindow(hwnd) || GetWindowThreadProcessId(hwnd, &pid) != window.tid ||
-			pid != window.pid)
+		if (!IsWindow(hwnd) || GetWindowThreadProcessId(hwnd, &pid) != window.tid || pid != window.pid)
 		{
 			error = "The window has closed since the list was refreshed.";
 			return false;
@@ -754,8 +703,7 @@ namespace sysmate::native
 		return launch(L"open", L"https://github.com/ZacWalk/sys-mate/issues", {}, error);
 	}
 
-	std::vector<std::pair<std::string, std::string>>
-	collect_system_summary(const hardware_info& hardware)
+	std::vector<std::pair<std::string, std::string>> collect_system_summary(const hardware_info& hardware)
 	{
 		std::vector<std::pair<std::string, std::string>> rows;
 		WCHAR buffer[256] = {};
@@ -763,19 +711,17 @@ namespace sysmate::native
 		if (GetComputerNameW(buffer, &length))
 			rows.emplace_back("Computer Name", utf8(std::wstring_view(buffer, length)));
 		length = _countof(buffer);
-		if (GetUserNameW(buffer, &length))
-			rows.emplace_back("User Name", utf8(std::wstring_view(buffer, length)));
+		if (GetUserNameW(buffer, &length)) rows.emplace_back("User Name", utf8(std::wstring_view(buffer, length)));
 
 		OSVERSIONINFOW version = {sizeof(version)};
 		if (const auto ntdll = GetModuleHandleW(L"ntdll.dll"))
 		{
-			using rtl_get_version = LONG (WINAPI*)(PRTL_OSVERSIONINFOW);
-			const auto get_version = reinterpret_cast<rtl_get_version>(
-				GetProcAddress(ntdll, "RtlGetVersion"));
+			using rtl_get_version = LONG(WINAPI*)(PRTL_OSVERSIONINFOW);
+			const auto get_version = reinterpret_cast<rtl_get_version>(GetProcAddress(ntdll, "RtlGetVersion"));
 			if (get_version) get_version(&version);
 		}
-		rows.emplace_back("OS Version", std::format("{}.{}.{}",
-			version.dwMajorVersion, version.dwMinorVersion, version.dwBuildNumber));
+		rows.emplace_back("OS Version", std::format("{}.{}.{}", version.dwMajorVersion, version.dwMinorVersion,
+		                                            version.dwBuildNumber));
 
 		SYSTEM_INFO system = {};
 		GetNativeSystemInfo(&system);
@@ -790,8 +736,7 @@ namespace sysmate::native
 		rows.emplace_back("Architecture", architecture);
 		if (!hardware.cpu_name.empty()) rows.emplace_back("Processor", hardware.cpu_name);
 		rows.emplace_back("Logical Cores", format_u32(hardware.logical_cores));
-		if (hardware.cpu_mhz > 0)
-			rows.emplace_back("CPU Speed", std::format("{:.2f} GHz", hardware.cpu_mhz / 1000.0));
+		if (hardware.cpu_mhz > 0) rows.emplace_back("CPU Speed", std::format("{:.2f} GHz", hardware.cpu_mhz / 1000.0));
 		if (!hardware.gpu_name.empty()) rows.emplace_back("Graphics", hardware.gpu_name);
 
 		MEMORYSTATUSEX memory = {sizeof(memory)};
@@ -812,8 +757,7 @@ namespace sysmate::native
 		const auto uptime = GetTickCount64();
 		const auto hours = uptime / 3600000;
 		const auto minutes = uptime % 3600000 / 60000;
-		rows.emplace_back("System Uptime",
-		                  std::format("{} hours, {} minutes", hours, minutes));
+		rows.emplace_back("System Uptime", std::format("{} hours, {} minutes", hours, minutes));
 		return rows;
 	}
 }
