@@ -4,7 +4,10 @@
 #define _WIN32_WINNT 0x0A00
 #endif
 
-#include "native_monitoring.h"
+#include "byte_format.h"
+#include "native_monitoring_backend.h"
+
+#include "libdesktop/platform.h"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -13,7 +16,6 @@
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <psapi.h>
-#include <shellapi.h>
 #include <tlhelp32.h>
 #include <winternl.h>
 
@@ -45,18 +47,6 @@ namespace sysmate::native
 			return result;
 		}
 
-		std::wstring wide(const std::string_view text)
-		{
-			if (text.empty()) return {};
-			const int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
-			                                      static_cast<int>(text.size()), nullptr, 0);
-			if (chars <= 0) return {};
-			std::wstring result(static_cast<size_t>(chars), L'\0');
-			MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()),
-			                    result.data(), chars);
-			return result;
-		}
-
 		std::string format_u64(const uint64_t value)
 		{
 			std::array<char, 32> buffer = {};
@@ -69,35 +59,6 @@ namespace sysmate::native
 			return format_u64(value);
 		}
 
-		std::string format_bytes(const uint64_t bytes)
-		{
-			static constexpr std::array<std::string_view, 6> units = {"B", "KB", "MB", "GB", "TB", "PB"};
-			double value = static_cast<double>(bytes);
-			size_t unit = 0;
-			while (value >= 1024.0 && unit + 1 < units.size())
-			{
-				value /= 1024.0;
-				++unit;
-			}
-			return unit == 0 ? std::format("{:.0f} {}", value, units[unit])
-			                 : std::format("{:.1f} {}", value, units[unit]);
-		}
-
-		std::string format_rate(const double bytes_per_second)
-		{
-			const auto safe = std::max(0.0, bytes_per_second);
-			double value = safe;
-			static constexpr std::array<std::string_view, 6> units = {"B", "KB", "MB", "GB", "TB", "PB"};
-			size_t unit = 0;
-			while (value >= 1024.0 && unit + 1 < units.size())
-			{
-				value /= 1024.0;
-				++unit;
-			}
-			return unit == 0 ? std::format("{:.0f} {}/s", value, units[unit])
-			                 : std::format("{:.1f} {}/s", value, units[unit]);
-		}
-
 		uint64_t filetime_ticks(const FILETIME& time)
 		{
 			return (static_cast<uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
@@ -107,23 +68,6 @@ namespace sysmate::native
 		{
 			FILETIME created = {}, exited = {}, kernel = {}, user = {};
 			return GetProcessTimes(process, &created, &exited, &kernel, &user) ? filetime_ticks(created) : 0;
-		}
-
-		int folded_compare(const std::string_view left, const std::string_view right)
-		{
-			const auto fold = [](const unsigned char c) -> unsigned char
-			{
-				return c >= 'A' && c <= 'Z' ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
-			};
-			const auto count = std::min(left.size(), right.size());
-			for (size_t i = 0; i < count; ++i)
-			{
-				const auto l = fold(static_cast<unsigned char>(left[i]));
-				const auto r = fold(static_cast<unsigned char>(right[i]));
-				if (l < r) return -1;
-				if (l > r) return 1;
-			}
-			return left.size() < right.size() ? -1 : left.size() > right.size() ? 1 : 0;
 		}
 
 		void copy_text(const HWND hwnd, WCHAR* buffer, const DWORD capacity)
@@ -222,20 +166,9 @@ namespace sysmate::native
 		{
 			if (table) HeapFree(GetProcessHeap(), 0, table);
 		}
-
-		bool launch(const std::wstring_view verb, const std::wstring_view file, const std::wstring_view parameters,
-		            std::string& error)
-		{
-			const auto result = reinterpret_cast<intptr_t>(
-				ShellExecuteW(nullptr, verb.empty() ? nullptr : std::wstring(verb).c_str(), std::wstring(file).c_str(),
-			                  parameters.empty() ? nullptr : std::wstring(parameters).c_str(), nullptr, SW_SHOWNORMAL));
-			if (result > 32) return true;
-			error = "The requested action could not be started.";
-			return false;
-		}
 	}
 
-	struct performance_monitor::implementation
+	struct pdh_sampler final : performance_sampler
 	{
 		PDH_HQUERY query = nullptr;
 		PDH_HCOUNTER cpu = nullptr;
@@ -243,10 +176,9 @@ namespace sysmate::native
 		PDH_HCOUNTER network = nullptr;
 		PDH_HCOUNTER gpu = nullptr;
 		PDH_HCOUNTER handles = nullptr;
-		hardware_info hardware;
 		bool initialized = false;
 
-		~implementation()
+		~pdh_sampler() override
 		{
 			if (query) PdhCloseQuery(query);
 		}
@@ -316,7 +248,7 @@ namespace sysmate::native
 			}
 		}
 
-		bool initialize()
+		bool initialize() override
 		{
 			if (initialized) return true;
 			collect_hardware();
@@ -394,7 +326,7 @@ namespace sysmate::native
 			return std::clamp(busiest, 0.0, 100.0);
 		}
 
-		performance_sample sample()
+		performance_sample sample() override
 		{
 			if (!initialized) initialize();
 			if (query) PdhCollectQueryData(query);
@@ -430,27 +362,9 @@ namespace sysmate::native
 		std::vector<BYTE> _array_buffer;
 	};
 
-	performance_monitor::performance_monitor() : _impl(std::make_unique<implementation>())
+	std::unique_ptr<performance_sampler> make_performance_sampler()
 	{
-	}
-
-	performance_monitor::~performance_monitor() = default;
-	performance_monitor::performance_monitor(performance_monitor&&) noexcept = default;
-	performance_monitor& performance_monitor::operator=(performance_monitor&&) noexcept = default;
-
-	bool performance_monitor::initialize()
-	{
-		return _impl->initialize();
-	}
-
-	const hardware_info& performance_monitor::hardware() const
-	{
-		return _impl->hardware;
-	}
-
-	performance_sample performance_monitor::sample()
-	{
-		return _impl->sample();
+		return std::make_unique<pdh_sampler>();
 	}
 
 	std::vector<process_info> snapshot_processes()
@@ -489,12 +403,7 @@ namespace sysmate::native
 		}
 		CloseHandle(snapshot);
 
-		std::ranges::sort(result, [](const process_info& left, const process_info& right)
-		{
-			const auto name_order = folded_compare(left.name, right.name);
-			if (name_order != 0) return name_order < 0;
-			return left.pid < right.pid;
-		});
+		sort_processes(result);
 		return result;
 	}
 
@@ -616,11 +525,21 @@ namespace sysmate::native
 		}
 	}
 
+	bool lists_windows()
+	{
+		return true;
+	}
+
 	std::vector<window_info> snapshot_windows()
 	{
 		std::vector<window_info> result;
 		EnumWindows(enum_windows_callback, reinterpret_cast<LPARAM>(&result));
 		return result;
+	}
+
+	std::string_view file_browser_name()
+	{
+		return "Explorer";
 	}
 
 	bool show_process_in_explorer(const process_info& process, std::string& error)
@@ -630,9 +549,9 @@ namespace sysmate::native
 			error = "The process path is unavailable.";
 			return false;
 		}
-		const auto path = wide(process.path);
-		const auto parameters = std::format(L"/select,\"{}\"", path);
-		return launch(L"open", L"explorer.exe", parameters, error);
+		// libdesktop's shell, which opens nothing an agent session may not open.
+		platform::show_in_file_browser(core::file_path(process.path));
+		return true;
 	}
 
 	bool terminate_process(const process_info& process, std::string& error)
@@ -678,7 +597,8 @@ namespace sysmate::native
 			error = "The owning process path is unavailable.";
 			return false;
 		}
-		return launch(L"open", L"explorer.exe", std::format(L"/select,\"{}\"", std::wstring_view(path, length)), error);
+		platform::show_in_file_browser(core::file_path(utf8(std::wstring_view(path, length))));
+		return true;
 	}
 
 	bool close_window(const window_info& window, std::string& error)
@@ -700,7 +620,9 @@ namespace sysmate::native
 
 	bool open_issue_url(std::string& error)
 	{
-		return launch(L"open", L"https://github.com/ZacWalk/sys-mate/issues", {}, error);
+		if (platform::open(std::string_view("https://github.com/ZacWalk/sys-mate/issues"))) return true;
+		error = "The requested action could not be started.";
+		return false;
 	}
 
 	std::vector<std::pair<std::string, std::string>> collect_system_summary(const hardware_info& hardware)
@@ -746,13 +668,7 @@ namespace sysmate::native
 			rows.emplace_back("Available RAM", format_bytes(memory.ullAvailPhys));
 			rows.emplace_back("Memory Load", std::format("{}%", memory.dwMemoryLoad));
 		}
-		if (hardware.disk_total_bytes > 0)
-		{
-			rows.emplace_back(std::format("Disk {}: Total", hardware.system_drive),
-			                  format_bytes(hardware.disk_total_bytes));
-			rows.emplace_back(std::format("Disk {}: Free", hardware.system_drive),
-			                  format_bytes(hardware.disk_free_bytes));
-		}
+		add_disk_rows(rows, hardware);
 
 		const auto uptime = GetTickCount64();
 		const auto hours = uptime / 3600000;

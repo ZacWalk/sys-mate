@@ -2,7 +2,9 @@
 // cells broke it (a process named "nan-..." next to one named "7-...") made the
 // Debug build assert "invalid comparator" and abort.
 #include <algorithm>
+#if defined(_MSC_VER)
 #include <crtdbg.h>
+#endif
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -31,12 +33,14 @@ namespace
 
 int main()
 {
+#if defined(_MSC_VER)
 	// A failed Debug STL check (an invalid comparator, say) goes to stderr and fails
 	// the test, rather than waiting on a dialog nobody will answer.
 	_CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
 	_CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
 	_CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
 	_CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
+#endif
 
 	// Magnitude, not text, for the numbers the lists show.
 	Check(Less("9", "10"), "9 < 10");

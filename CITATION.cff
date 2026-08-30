@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+title: "SysMate"
+message: "If you use this software, please cite it using the metadata from this file."
+type: software
+authors:
+  - given-names: "Zac"
+    family-names: "Walker"
+    alias: "ZacWalk"
+    website: "https://github.com/ZacWalk"
+repository-code: "https://github.com/ZacWalk/sys-mate"
+abstract: >-
+  SysMate is a lightweight system information utility for Windows and Linux:
+  live performance charts, processes, network connections, top-level windows and
+  a system summary. It is built on libdesktop, with its monitoring in an explicit
+  backend for each system.
+keywords:
+  - "system monitor"
+  - "process monitor"
+  - "performance monitoring"
+  - "Windows"
+  - "Linux"
+license: MIT

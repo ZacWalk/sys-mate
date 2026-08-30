@@ -5,3 +5,4 @@
 /tools/iconlib.py -text linguist-vendored
 /src/res/sys-mate.ico -text
 /src/res/sys-mate.png -text
+/src/res/app-icon.bmp -text

@@ -38,6 +38,18 @@ int main()
 	                    ? point{}
 	                    : point{process_layout.buttons[1].left + 1, process_layout.buttons[1].top + 1}) == 1,
 	      "button hit");
+	const auto wide_layout = make_layout({1000, 650}, 1.0, tab_id::processes, 200);
+	check(wide_layout.buttons[0].width() == 200 && wide_layout.buttons[2].right == process_layout.buttons[2].right,
+	      "buttons widen to their labels from the right edge");
+	check(make_layout({1000, 650}, 1.0, tab_id::processes, 100).buttons[0].width() == 130,
+	      "buttons keep their usual width for shorter labels");
+	// A label taller than the usual button - the dialog font and its padding at 125% - grows the bar to hold it.
+	const auto tall_layout = make_layout({800, 560}, 1.25, tab_id::processes, 0, 40);
+	check(tall_layout.buttons[0].height() == 40 && tall_layout.filter.height() == 40 &&
+	          tall_layout.buttons[0].top >= tall_layout.bottom_bar.top &&
+	          tall_layout.buttons[0].bottom <= tall_layout.bottom_bar.bottom &&
+	          tall_layout.page.bottom == tall_layout.bottom_bar.top,
+	      "buttons as tall as their labels need stay inside a taller bottom bar");
 
 	check(compare_cells("9", "10") < 0, "numeric sort");
 	check(compare_cells("5.7 MB", "27.0 MB") < 0, "numeric suffix sort");
