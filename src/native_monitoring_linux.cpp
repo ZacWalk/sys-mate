@@ -49,7 +49,12 @@ namespace sysmate::native
 			{
 				const auto count = read(fd, buffer.data(), buffer.size());
 				if (count < 0 && errno == EINTR) continue;
-				if (count <= 0) break;
+				if (count < 0)
+				{
+					close(fd);
+					return std::nullopt;
+				}
+				if (count == 0) break;
 				text.append(buffer.data(), static_cast<size_t>(count));
 			}
 			close(fd);
@@ -405,8 +410,9 @@ namespace sysmate::native
 		}
 	}
 
-	struct proc_sampler final : performance_sampler
+	struct performance_monitor::impl
 	{
+		hardware_info hardware;
 		bool initialized = false;
 		std::optional<cpu_times> cpu;
 		std::map<std::string, uint64_t, std::less<>> disk_busy_ms;
@@ -453,7 +459,7 @@ namespace sysmate::native
 			}
 		}
 
-		bool initialize() override
+		bool initialize()
 		{
 			if (initialized) return true;
 			collect_hardware();
@@ -466,7 +472,7 @@ namespace sysmate::native
 			return cpu.has_value();
 		}
 
-		performance_sample sample() override
+		performance_sample sample()
 		{
 			if (!initialized) initialize();
 			performance_sample result;
@@ -534,9 +540,23 @@ namespace sysmate::native
 		}
 	};
 
-	std::unique_ptr<performance_sampler> make_performance_sampler()
+	performance_monitor::performance_monitor() : _impl(std::make_unique<impl>())
 	{
-		return std::make_unique<proc_sampler>();
+	}
+	performance_monitor::~performance_monitor() = default;
+	performance_monitor::performance_monitor(performance_monitor&&) noexcept = default;
+	performance_monitor& performance_monitor::operator=(performance_monitor&&) noexcept = default;
+	bool performance_monitor::initialize()
+	{
+		return _impl->initialize();
+	}
+	const hardware_info& performance_monitor::hardware() const
+	{
+		return _impl->hardware;
+	}
+	performance_sample performance_monitor::sample()
+	{
+		return _impl->sample();
 	}
 
 	std::vector<process_info> snapshot_processes()

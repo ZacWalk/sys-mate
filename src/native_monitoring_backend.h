@@ -12,18 +12,6 @@
 
 namespace sysmate::native
 {
-	// A system's counters, which performance_monitor forwards to.
-	struct performance_sampler
-	{
-		virtual ~performance_sampler() = default;
-		virtual bool initialize() = 0;
-		virtual performance_sample sample() = 0;
-
-		hardware_info hardware;
-	};
-
-	[[nodiscard]] std::unique_ptr<performance_sampler> make_performance_sampler();
-
 	// The order snapshot_processes answers in: by name, ignoring ASCII case, then by PID.
 	void sort_processes(std::vector<process_info>& processes);
 

@@ -168,8 +168,9 @@ namespace sysmate::native
 		}
 	}
 
-	struct pdh_sampler final : performance_sampler
+	struct performance_monitor::impl
 	{
+		hardware_info hardware;
 		PDH_HQUERY query = nullptr;
 		PDH_HCOUNTER cpu = nullptr;
 		PDH_HCOUNTER disk = nullptr;
@@ -178,7 +179,7 @@ namespace sysmate::native
 		PDH_HCOUNTER handles = nullptr;
 		bool initialized = false;
 
-		~pdh_sampler() override
+		~impl()
 		{
 			if (query) PdhCloseQuery(query);
 		}
@@ -248,7 +249,7 @@ namespace sysmate::native
 			}
 		}
 
-		bool initialize() override
+		bool initialize()
 		{
 			if (initialized) return true;
 			collect_hardware();
@@ -326,7 +327,7 @@ namespace sysmate::native
 			return std::clamp(busiest, 0.0, 100.0);
 		}
 
-		performance_sample sample() override
+		performance_sample sample()
 		{
 			if (!initialized) initialize();
 			if (query) PdhCollectQueryData(query);
@@ -362,9 +363,23 @@ namespace sysmate::native
 		std::vector<BYTE> _array_buffer;
 	};
 
-	std::unique_ptr<performance_sampler> make_performance_sampler()
+	performance_monitor::performance_monitor() : _impl(std::make_unique<impl>())
 	{
-		return std::make_unique<pdh_sampler>();
+	}
+	performance_monitor::~performance_monitor() = default;
+	performance_monitor::performance_monitor(performance_monitor&&) noexcept = default;
+	performance_monitor& performance_monitor::operator=(performance_monitor&&) noexcept = default;
+	bool performance_monitor::initialize()
+	{
+		return _impl->initialize();
+	}
+	const hardware_info& performance_monitor::hardware() const
+	{
+		return _impl->hardware;
+	}
+	performance_sample performance_monitor::sample()
+	{
+		return _impl->sample();
 	}
 
 	std::vector<process_info> snapshot_processes()
@@ -633,7 +648,11 @@ namespace sysmate::native
 		if (GetComputerNameW(buffer, &length))
 			rows.emplace_back("Computer Name", utf8(std::wstring_view(buffer, length)));
 		length = _countof(buffer);
-		if (GetUserNameW(buffer, &length)) rows.emplace_back("User Name", utf8(std::wstring_view(buffer, length)));
+		if (GetUserNameW(buffer, &length))
+		{
+			while (length > 0 && buffer[length - 1] == L'\0') --length;
+			rows.emplace_back("User Name", utf8(std::wstring_view(buffer, length)));
+		}
 
 		OSVERSIONINFOW version = {sizeof(version)};
 		if (const auto ntdll = GetModuleHandleW(L"ntdll.dll"))

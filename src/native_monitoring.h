@@ -18,6 +18,8 @@ namespace sysmate::native
 		int top = 0;
 		int right = 0;
 		int bottom = 0;
+
+		bool operator==(const rect&) const = default;
 	};
 
 	struct hardware_info
@@ -46,12 +48,10 @@ namespace sysmate::native
 		uint64_t disk_free_bytes = 0;
 	};
 
-	// Each system's counters, made by its backend (native_monitoring_backend.h).
-	struct performance_sampler;
-
 	class performance_monitor
 	{
-		std::unique_ptr<performance_sampler> _sampler;
+		struct impl;
+		std::unique_ptr<impl> _impl;
 
 	public:
 		performance_monitor();
@@ -74,6 +74,8 @@ namespace sysmate::native
 		std::string name;
 		std::string path;
 		uint64_t working_set = 0;
+
+		bool operator==(const process_info&) const = default;
 	};
 
 	struct module_info
@@ -81,6 +83,8 @@ namespace sysmate::native
 		std::string name;
 		std::string path;
 		uint64_t size = 0;
+
+		bool operator==(const module_info&) const = default;
 	};
 
 	struct network_connection
@@ -91,6 +95,8 @@ namespace sysmate::native
 		std::string state;
 		uint32_t pid = 0;
 		std::string process_name;
+
+		bool operator==(const network_connection&) const = default;
 	};
 
 	struct window_info
@@ -103,6 +109,8 @@ namespace sysmate::native
 		rect bounds;
 		uint32_t style = 0;
 		uint32_t extended_style = 0;
+
+		bool operator==(const window_info&) const = default;
 	};
 
 	[[nodiscard]] std::vector<process_info> snapshot_processes();

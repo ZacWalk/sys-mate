@@ -86,11 +86,11 @@ int main()
 
 	// Sort both ways, as a column header does; the Debug STL checks the comparator too.
 	std::vector<std::string> sorted = cells;
-	std::stable_sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return Less(a, b); });
-	Check(std::is_sorted(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return Less(a, b); }),
+	std::ranges::stable_sort(sorted, [](const auto& a, const auto& b) { return Less(a, b); });
+	Check(std::ranges::is_sorted(sorted, [](const auto& a, const auto& b) { return Less(a, b); }),
 	      "ascending sort is ordered");
-	std::stable_sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return Less(b, a); });
-	Check(std::is_sorted(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return Less(b, a); }),
+	std::ranges::stable_sort(sorted, [](const auto& a, const auto& b) { return Less(b, a); });
+	Check(std::ranges::is_sorted(sorted, [](const auto& a, const auto& b) { return Less(b, a); }),
 	      "descending sort is ordered");
 
 	std::printf("sort: %d checks, %d failed\n", g_checks, g_failures);
