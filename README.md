@@ -67,8 +67,9 @@ suite runs in both configurations, shows no window and prints each harness's
 counts: table sorting, the UI model's layout, filtering, selection and focus, a
 monitoring smoke check, UTF-8 typing and the clipboard in a real `ui::edit`, the
 app itself driven offscreen (`--test-offscreen`, `--test-ui`, which fail nonzero
-on a failed check or an unfinished script), and `sys_mate_agent`, libdesktop's
-smoke test of the agent session.
+on a failed check or an unfinished script), `sys_mate_agent`, libdesktop's
+smoke test of the agent session, and `sys_mate_mcp`, SysMate's own tools in a
+session and through `-tool:`.
 `ctest --preset debug -L headless -V --no-tests=error` reruns it without
 building (`release` for Release).
 
