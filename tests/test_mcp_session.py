@@ -47,14 +47,27 @@ def main():
 
             my_pid = os.getpid()
             mine = session.call("system_processes", {"pid": my_pid}, check=True)["structuredContent"]
-            check(len(mine.get("processes", [])) == 1 and isinstance(mine.get("modules"), list),
+            check(len(mine.get("processes", [])) == 1 and isinstance(mine.get("modules"), list)
+                  and mine.get("modules_available") is True,
                   f"system_processes(pid={my_pid}) inspects current process and modules ({len(mine.get('modules', []))})")
+
+            for invalid_pid in (0, 2**32):
+                result = session.call("system_processes", {"pid": invalid_pid})
+                check(result.get("isError") is True, f"system_processes rejects PID {invalid_pid}")
+
+            if sys.platform == "win32":
+                system = session.call("system_processes", {"pid": 4}, check=True)["structuredContent"]
+                check(len(system.get("processes", [])) == 1 and system.get("modules") == []
+                      and system.get("modules_available") is False,
+                      "Windows System process modules are unavailable, not an empty successful listing")
 
             net = session.call("system_network", {"limit": 20}, check=True)["structuredContent"]
             check(isinstance(net.get("connections"), list), f"system_network returns connections ({net.get('total')})")
 
             wins = session.call("system_windows", {"limit": 20}, check=True)["structuredContent"]
             check(isinstance(wins.get("windows"), list), f"system_windows returns windows ({wins.get('total')})")
+            check(wins.get("supported") is (sys.platform == "win32"),
+                  f"system_windows is supported on Windows alone (supported={wins.get('supported')})")
 
             si = session.call("system_info", {}, check=True)["structuredContent"]
             summary = si.get("summary", {})
@@ -62,11 +75,27 @@ def main():
             check(all("\x00" not in str(v) for v in summary.values()),
                   "system_info summary values contain no NUL bytes")
 
-            ui = session.call("ui_state", {}, check=True)["structuredContent"]
-            check("performance" in ui, "ui_state includes structured performance object on Performance tab")
+            snap = session.call("snapshot", {}, check=True)["structuredContent"]
+            nodes = snap.get("nodes", [])
+            check(len(nodes) > 0 and any(n.get("role") == "chart" for n in nodes),
+                  f"snapshot lists controls including charts on Performance tab ({len(nodes)})")
 
             code = session.close()
             check(code == 0, f"session closes cleanly (exit code {code})")
+
+        # Session with write tier exercises act() and the application view hook.
+        with Session(exe, allow="write", timeout=60) as session:
+            session.call("wait_until_idle", {"timeout_ms": 10000}, check=True)
+            acted = session.call("act", {"view": "main", "id": 1, "action": "select", "value": 3},
+                                 check=True)["structuredContent"]
+            check(acted.get("ok") and acted.get("view", {}).get("tab") == "Processes",
+                  "act selects Processes tab and reports view state")
+            acted = session.call("act", {"view": "main", "id": 1, "action": "select", "value": 2},
+                                 check=True)["structuredContent"]
+            check(acted.get("ok") and "performance" in acted.get("view", {}),
+                  "act returns to Performance tab and view hook includes performance object")
+            code = session.close()
+            check(code == 0, f"write session closes cleanly (exit code {code})")
 
         # Standalone -tool: invocation without starting a window.
         run = subprocess.run([exe, "-tool:system_info"], capture_output=True, text=True, timeout=30)
