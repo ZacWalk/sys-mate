@@ -901,7 +901,11 @@ void sm_views_sync_lighting(sm_app* a)
 		(void)ui_set_text(&v->view, SM_ID_LIGHTING_TITLE, cstr("No RGB Device Selected"));
 		(void)ui_set_text(&v->view, SM_ID_LIGHTING_META,
 		                  cstr("Connect a compatible EVision keyboard or Xenta mouse and click Rescan."));
-		(void)ui_bind(&v->view, SM_ID_LIGHTING_MODE, empty_bind);
+		if (v->lighting_modes_bound != 0)
+		{
+			(void)ui_bind(&v->view, SM_ID_LIGHTING_MODE, empty_bind);
+			v->lighting_modes_bound = 0;
+		}
 		ui_enable(&v->view, SM_ID_LIGHTING_MODE, false);
 		ui_enable(&v->view, SM_ID_LIGHTING_COLOR, false);
 		ui_enable(&v->view, SM_ID_LIGHTING_HEX, false);
@@ -940,22 +944,32 @@ void sm_views_sync_lighting(sm_app* a)
 		(void)ui_set_text(&v->view, SM_ID_LIGHTING_META,
 		                  dd_string_make((const uint8_t*)buf, n > 0 && (size_t)n < sizeof buf ? (size_t)n : 0));
 
-		memset(&mb, 0, sizeof mb);
-		if (mode_count > sizeof v->lighting_modes / sizeof v->lighting_modes[0])
-		{
-			mode_count = sizeof v->lighting_modes / sizeof v->lighting_modes[0];
-		}
-		if (modes != NULL && mode_count != 0)
-		{
-			memcpy(v->lighting_modes, modes, mode_count * sizeof(sm_lighting_mode_info));
-		}
-		mb.fields = lighting_mode_fields;
-		mb.field_count = sizeof lighting_mode_fields / sizeof lighting_mode_fields[0];
-		mb.records = v->lighting_modes;
-		mb.count = (uint32_t)mode_count;
-		mb.stride = (uint32_t)sizeof(sm_lighting_mode_info);
+		/* The mode list is bound again only when the device's protocol changes: rebinding on every slider or colour
+		   tick would relayout the dropdown and close its popup. The choice follows the draft by key. */
 		v->lighting_mode.key = (uint64_t)st->mode + 1u;
-		(void)ui_bind(&v->view, SM_ID_LIGHTING_MODE, mb);
+		if (v->lighting_modes_bound != (uint32_t)dev->protocol + 1u)
+		{
+			memset(&mb, 0, sizeof mb);
+			if (mode_count > sizeof v->lighting_modes / sizeof v->lighting_modes[0])
+			{
+				mode_count = sizeof v->lighting_modes / sizeof v->lighting_modes[0];
+			}
+			if (modes != NULL && mode_count != 0)
+			{
+				memcpy(v->lighting_modes, modes, mode_count * sizeof(sm_lighting_mode_info));
+			}
+			mb.fields = lighting_mode_fields;
+			mb.field_count = sizeof lighting_mode_fields / sizeof lighting_mode_fields[0];
+			mb.records = v->lighting_modes;
+			mb.count = (uint32_t)mode_count;
+			mb.stride = (uint32_t)sizeof(sm_lighting_mode_info);
+			(void)ui_bind(&v->view, SM_ID_LIGHTING_MODE, mb);
+			v->lighting_modes_bound = (uint32_t)dev->protocol + 1u;
+		}
+		else
+		{
+			ui_update(&v->view, SM_ID_LIGHTING_MODE);
+		}
 		ui_enable(&v->view, SM_ID_LIGHTING_MODE, true);
 
 		v->lighting_color.value = pack_rgb(st->color);
@@ -1085,6 +1099,34 @@ void sm_views_sampled(sm_app* a)
 
 /* ---- The tabs ---------------------------------------------------------------------------------------------------- */
 
+uint32_t sm_tab_control(sm_tab tab)
+{
+	switch (tab)
+	{
+	case SM_TAB_PERFORMANCE: return SM_ID_TAB_PERFORMANCE;
+	case SM_TAB_PROCESSES: return SM_ID_TAB_PROCESSES;
+	case SM_TAB_NETWORK: return SM_ID_TAB_NETWORK;
+	case SM_TAB_WINDOWS: return SM_ID_TAB_WINDOWS;
+	case SM_TAB_LIGHTING: return SM_ID_TAB_LIGHTING;
+	case SM_TAB_ABOUT: return SM_ID_TAB_ABOUT;
+	}
+	return SM_ID_TAB_PERFORMANCE;
+}
+
+static bool tab_of_control(int64_t id, sm_tab* tab)
+{
+	uint32_t t;
+	for (t = 0; t < SM_TAB_COUNT; ++t)
+	{
+		if ((int64_t)sm_tab_control((sm_tab)t) == id)
+		{
+			*tab = (sm_tab)t;
+			return true;
+		}
+	}
+	return false;
+}
+
 static uint32_t filter_of_tab(sm_tab tab)
 {
 	switch (tab)
@@ -1113,7 +1155,7 @@ static bool tab_of_filter(uint32_t id, sm_tab* tab)
 void sm_views_show_tab(sm_app* a)
 {
 	sm_main_view* v = &a->main_view;
-	v->tabs.selected = SM_ID_TAB_PERFORMANCE + (uint32_t)a->tab;
+	v->tabs.selected = sm_tab_control(a->tab);
 	v->pages.shown = (uint32_t)a->tab;
 	if (!main_shown(a))
 	{
@@ -1616,17 +1658,15 @@ static uint32_t palette_pointer(sm_app* a, const sm_main_view* v, const ui_input
 		return UI_DEFAULT;
 	}
 	{
-		const float lx = in->at.x - b.x;
-		const float ly = in->at.y - b.y;
+		const float lx = in->at.x;
+		const float ly = in->at.y;
 		for (i = 0; i < count; ++i)
 		{
 			ld_rectf r;
 			palette_swatch_rect(b.width, b.height, i, &r);
 			if (lx >= r.x && lx <= r.x + r.width && ly >= r.y && ly <= r.y + r.height)
 			{
-				a->lighting_draft.color = palette[i];
-				a->lighting_draft.random_color = false;
-				sm_views_sync_lighting(a);
+				sm_lighting_pick_color(a, palette[i]);
 				return UI_DONE;
 			}
 		}
@@ -1676,16 +1716,15 @@ static uint32_t main_heard(void* ctx, ui_view* view, const ui_event* e, ui_reply
 	case UI_EV_SELECT:
 		if (e->id == SM_ID_TABS)
 		{
-			if (e->in.value >= SM_ID_TAB_PERFORMANCE && e->in.value <= SM_ID_TAB_ABOUT)
+			if (tab_of_control(e->in.value, &tab))
 			{
-				sm_switch_tab(a, (sm_tab)(e->in.value - SM_ID_TAB_PERFORMANCE));
+				sm_switch_tab(a, tab);
 			}
 			return UI_DONE;
 		}
 		if (e->id == SM_ID_LIGHTING_MODE && a->lighting_has_draft && e->item > 0)
 		{
-			a->lighting_draft.mode = (uint8_t)(e->item - 1u);
-			sm_views_sync_lighting(a);
+			sm_lighting_set_draft_mode(a, (uint8_t)(e->item - 1u));
 			return UI_DONE;
 		}
 		if (e->id == SM_ID_LIGHTING_REACTIVE && e->in.value >= SM_ID_LIGHTING_REACTIVE_MANUAL &&
@@ -1710,7 +1749,7 @@ static uint32_t main_heard(void* ctx, ui_view* view, const ui_event* e, ui_reply
 		}
 		if (e->id == SM_ID_LIGHTING_DIRECTION && a->lighting_has_draft)
 		{
-			a->lighting_draft.direction = e->in.value != 0 ? 1 : 0;
+			a->lighting_draft.direction = (uint8_t)(e->in.value != 0 ? 1 : 0);
 			sm_views_sync_lighting(a);
 			return UI_DONE;
 		}
@@ -1871,7 +1910,7 @@ dd_status sm_views_open(sm_app* a, ui_window* w)
 		return DD_INVALID_ARGUMENT;
 	}
 	ui_window_set_slots(w, (ui_slot_list){window_slots, sizeof window_slots / sizeof window_slots[0]});
-	v->tabs.selected = SM_ID_TAB_PERFORMANCE + (uint32_t)a->tab;
+	v->tabs.selected = sm_tab_control(a->tab);
 	v->pages.shown = (uint32_t)a->tab;
 	(void)snprintf(v->show_text, sizeof v->show_text, "%s", a->show_command_text);
 	for (c = 0; c < SM_CHARTS; ++c)

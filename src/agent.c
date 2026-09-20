@@ -803,7 +803,7 @@ static void run_lighting_set(void* ctx, ui_agent_call* call)
 		}
 		if (has_direction)
 		{
-			next.direction = direction_num != 0.0 ? 1 : 0;
+			next.direction = (uint8_t)(direction_num != 0.0 ? 1 : 0);
 		}
 		if (has_random)
 		{

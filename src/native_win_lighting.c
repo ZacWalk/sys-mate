@@ -133,7 +133,9 @@ static bool evision_exchange(const HANDLE handle, const uint8_t request[SM_EVISI
 		if (WaitForSingleObject(write_event, 500) != WAIT_OBJECT_0 ||
 		    !GetOverlappedResult(handle, &ov_write, &written, FALSE))
 		{
+			/* The kernel owns ov_write until the cancelled write completes: wait for it before leaving the frame. */
 			CancelIo(handle);
+			(void)GetOverlappedResult(handle, &ov_write, &written, TRUE);
 			CloseHandle(write_event);
 			*error_out = "Timed out writing to keyboard HID interface.";
 			return false;
@@ -168,7 +170,9 @@ static bool evision_exchange(const HANDLE handle, const uint8_t request[SM_EVISI
 			if (WaitForSingleObject(read_event, 500) != WAIT_OBJECT_0 ||
 			    !GetOverlappedResult(handle, &ov_read, &read_bytes, FALSE))
 			{
+				/* As for the write: ov_read and response are the kernel's until the cancelled read completes. */
 				CancelIo(handle);
+				(void)GetOverlappedResult(handle, &ov_read, &read_bytes, TRUE);
 				CloseHandle(read_event);
 				*error_out = "Timed out waiting for keyboard HID acknowledgement.";
 				return false;
@@ -475,7 +479,7 @@ dd_status sm_lighting_snapshot(dd_arena* arena, sm_lighting_slice* out)
 	for (index = 0; SetupDiEnumDeviceInterfaces(dev_info, NULL, &hid_guid, index, &if_data); ++index)
 	{
 		DWORD required = 0;
-		uint8_t detail_buf[SM_HID_DETAIL_BYTES];
+		_Alignas(8) uint8_t detail_buf[SM_HID_DETAIL_BYTES];
 		SP_DEVICE_INTERFACE_DETAIL_DATA_W* detail;
 		HANDLE probe;
 		HIDD_ATTRIBUTES attrs;
