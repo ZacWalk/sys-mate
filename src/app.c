@@ -51,14 +51,14 @@ static dd_string printed(dd_arena* arena, const char* text, int n, size_t cap)
 /* What -fixtures lists instead of the system's: fixed records, so a test sees the same rows on every machine. */
 static const sm_process fixture_processes[] = {
 	{.pid = 41001,
-     .counters = SM_PROCESS_HAS_MEMORY,
+     .counters = SM_PROCESS_HAS_MEMORY | SM_PROCESS_HAS_WORKING_SET,
      .created = 1001,
      .name = DD_STR("zeta-\xC3\xA9.exe"),
      .path = DD_STR("C:\\fixture\\zeta.exe"),
      .working_set = (uint64_t)20 * 1024 * 1024,
      .memory_bytes = (uint64_t)2 * 1024 * 1024},
 	{.pid = 41002,
-     .counters = SM_PROCESS_HAS_MEMORY,
+     .counters = SM_PROCESS_HAS_MEMORY | SM_PROCESS_HAS_WORKING_SET,
      .created = 1002,
      .name = DD_STR("alpha-\xE7\x8C\xAB.exe"),
      .path = DD_STR("C:\\fixture\\alpha.exe"),
@@ -66,7 +66,7 @@ static const sm_process fixture_processes[] = {
      .memory_bytes = (uint64_t)4 * 1024 * 1024},
 	{.pid = 41004,
      .parent_pid = 41001,
-     .counters = SM_PROCESS_HAS_MEMORY,
+     .counters = SM_PROCESS_HAS_MEMORY | SM_PROCESS_HAS_WORKING_SET,
      .created = 1004,
      .name = DD_STR("beta-\xC3\xA9.exe"),
      .path = DD_STR("C:\\fixture\\beta.exe"),
@@ -160,22 +160,52 @@ static const sm_lighting_device fixture_lighting[] = {
 
 /* ---- The rows ------------------------------------------------------------------------------------------------------ */
 
-static uint64_t key_of(const char* text, int n, size_t cap)
+/* A process's identity: its PID and creation time, hashed whole. */
+static uint64_t process_key(const uint32_t pid, const uint64_t created)
 {
-	const size_t len = n <= 0 ? 0 : (size_t)n < cap ? (size_t)n : cap - 1;
-	return sm_identity(dd_string_make((const uint8_t*)text, len));
+	char text[48];
+	const int n = snprintf(text, sizeof text, "%" PRIu32 ":%" PRIu64, pid, created);
+	return sm_identity(dd_string_make((const uint8_t*)text, n > 0 ? (size_t)n : 0));
+}
+
+/* A module's identity: its path, then its size, hashed whole - a path longer than any buffer is still its own. */
+static uint64_t module_key(const sm_module* m)
+{
+	char size[24];
+	const int n = snprintf(size, sizeof size, ":%" PRIu64, m->size);
+	const uint64_t hash = sm_identity_add(sm_identity_begin(), m->path);
+	return sm_identity_end(sm_identity_add(hash, dd_string_make((const uint8_t*)size, n > 0 ? (size_t)n : 0)));
+}
+
+/* A connection's identity: its protocol, both endpoints and its PID, hashed whole. */
+static uint64_t connection_key(const sm_connection* c)
+{
+	char pid[16];
+	const int n = snprintf(pid, sizeof pid, "%" PRIu32, c->pid);
+	uint64_t hash = sm_identity_add(sm_identity_begin(), c->protocol);
+	hash = sm_identity_add(hash, dd_string_cstr("|"));
+	hash = sm_identity_add(hash, c->local_address);
+	hash = sm_identity_add(hash, dd_string_cstr("|"));
+	hash = sm_identity_add(hash, c->remote_address);
+	hash = sm_identity_add(hash, dd_string_cstr("|"));
+	hash = sm_identity_add(hash, dd_string_make((const uint8_t*)pid, n > 0 ? (size_t)n : 0));
+	return sm_identity_end(hash);
+}
+
+/* A row's arena refusal, which the table keeps until it is listed: a row that is added after one is refused too. */
+static bool row_kept(const sm_table* t, const bool ok)
+{
+	return ok && !t->arena.failed;
 }
 
 static bool add_process(sm_table* t, const sm_process* p)
 {
-	char key[64];
 	sm_row* row = sm_table_add(t, SM_KIND_PROCESS);
 	if (row == NULL)
 	{
 		return false;
 	}
-	const int key_len = snprintf(key, sizeof key, "%" PRIu32 ":%" PRIu64, p->pid, p->created);
-	row->id = key_of(key, key_len, sizeof key);
+	row->id = process_key(p->pid, p->created);
 	row->data.process = *p;
 	row->data.process.name = dd_arena_string(&t->arena, p->name);
 	row->data.process.path = dd_arena_string(&t->arena, p->path);
@@ -205,20 +235,19 @@ static bool add_process(sm_table* t, const sm_process* p)
 	row->cells[SM_PROCESS_MEMORY] = (p->counters & SM_PROCESS_HAS_MEMORY) != 0
 	                                    ? sm_format_bytes(&t->arena, p->memory_bytes)
 	                                    : cstr("n/a");
-	return (p->name.len == 0 || row->data.process.name.len != 0) &&
-	       (p->path.len == 0 || row->data.process.path.len != 0) && row->cells[SM_PROCESS_MEMORY].len != 0;
+	return row_kept(t, (p->name.len == 0 || row->data.process.name.len != 0) &&
+	                       (p->path.len == 0 || row->data.process.path.len != 0) &&
+	                       row->cells[SM_PROCESS_MEMORY].len != 0);
 }
 
 static bool add_module(sm_table* t, const sm_module* m)
 {
-	char key[2048];
 	sm_row* row = sm_table_add(t, SM_KIND_MODULE);
 	if (row == NULL)
 	{
 		return false;
 	}
-	const int key_len = snprintf(key, sizeof key, "%.*s:%" PRIu64, (int)m->path.len, (const char*)m->path.p, m->size);
-	row->id = key_of(key, key_len, sizeof key);
+	row->id = module_key(m);
 	row->data.module = *m;
 	row->data.module.name = dd_arena_string(&t->arena, m->name);
 	row->data.module.path = dd_arena_string(&t->arena, m->path);
@@ -226,22 +255,18 @@ static bool add_module(sm_table* t, const sm_module* m)
 	row->cells[0] = row->data.module.name;
 	row->cells[1] = row->data.module.path;
 	row->cells[2] = sm_format_bytes(&t->arena, m->size);
-	return row->cells[0].len == m->name.len && row->cells[1].len == m->path.len && row->cells[2].len != 0;
+	return row_kept(t, row->cells[0].len == m->name.len && row->cells[1].len == m->path.len && row->cells[2].len != 0);
 }
 
 static bool add_connection(sm_table* t, const sm_connection* c)
 {
-	char key[1024];
 	sm_row* row = sm_table_add(t, SM_KIND_CONNECTION);
 	sm_connection* d;
 	if (row == NULL)
 	{
 		return false;
 	}
-	const int key_len = snprintf(key, sizeof key, "%.*s|%.*s|%.*s|%" PRIu32, (int)c->protocol.len,
-	                             (const char*)c->protocol.p, (int)c->local_address.len, (const char*)c->local_address.p,
-	                             (int)c->remote_address.len, (const char*)c->remote_address.p, c->pid);
-	row->id = key_of(key, key_len, sizeof key);
+	row->id = connection_key(c);
 	d = &row->data.connection;
 	d->protocol = dd_arena_string(&t->arena, c->protocol);
 	d->local_address = dd_arena_string(&t->arena, c->local_address);
@@ -255,15 +280,15 @@ static bool add_connection(sm_table* t, const sm_connection* c)
 	row->cells[2] = d->remote_address;
 	row->cells[3] = d->state;
 	row->cells[4] = sm_format_uint(&t->arena, c->pid);
-	return !t->arena.failed;
+	return row_kept(t, true);
 }
 
-static void add_window(sm_table* t, const sm_window* w)
+static bool add_window(sm_table* t, const sm_window* w)
 {
 	sm_row* row = sm_table_add(t, SM_KIND_WINDOW);
 	if (row == NULL)
 	{
-		return;
+		return false;
 	}
 	row->id = w->window_id != 0 ? w->window_id : 1;
 	row->data.window = *w;
@@ -274,6 +299,7 @@ static void add_window(sm_table* t, const sm_window* w)
 	row->cells[1] = row->data.window.class_name;
 	row->cells[2] = sm_format_uint(&t->arena, w->pid);
 	row->cells[3] = sm_format_handle(&t->arena, w->window_id);
+	return row_kept(t, true);
 }
 
 static void add_property(sm_table* t, dd_string name, dd_string value)
@@ -372,9 +398,9 @@ static bool add_record(sm_table* t, sm_listing listing, const void* record)
 	case SM_LIST_PROCESSES: return add_process(t, (const sm_process*)record);
 	case SM_LIST_MODULES: return add_module(t, (const sm_module*)record);
 	case SM_LIST_CONNECTIONS: return add_connection(t, (const sm_connection*)record);
-	case SM_LIST_WINDOWS: add_window(t, (const sm_window*)record); break;
+	case SM_LIST_WINDOWS: return add_window(t, (const sm_window*)record);
 	}
-	return !t->arena.failed;
+	return false;
 }
 
 /* Every record of an open cursor, a batch at a time, into the table: each batch's records and text in the scratch
@@ -425,7 +451,8 @@ static dd_status open_cursor(sm_app* a, sm_cursor* it, sm_listing listing, uint3
 	return DD_INVALID_ARGUMENT;
 }
 
-/* A listing of the system's into the table: whether it could be read. */
+/* A listing of the system's into the table: whether it could be read. A table whose read fails is failed, not partly
+   shown. */
 static bool list_into(sm_app* a, sm_listing listing, uint32_t pid, sm_table* t)
 {
 	sm_cursor it;
@@ -439,7 +466,12 @@ static bool list_into(sm_app* a, sm_listing listing, uint32_t pid, sm_table* t)
 		status = read_cursor(a, &it, listing, t, &err);
 	}
 	sm_cursor_close(&it);
-	return status == DD_OK;
+	if (status != DD_OK)
+	{
+		sm_table_fail(t);
+		return false;
+	}
+	return true;
 }
 
 bool sm_read_listing(sm_app* a, sm_listing listing, uint32_t pid, sm_table* t)
@@ -482,14 +514,27 @@ bool sm_read_listing(sm_app* a, sm_listing listing, uint32_t pid, sm_table* t)
 		case SM_LIST_WINDOWS:
 			for (i = 0; i < sizeof fixture_windows / sizeof fixture_windows[0]; ++i)
 			{
-				add_window(t, &fixture_windows[i]);
+				if (!add_window(t, &fixture_windows[i]))
+				{
+					read = false;
+					break;
+				}
 			}
 			break;
 		}
 	}
-	sm_table_finish(t, none());
-	return read;
+	if (read)
+	{
+		sm_table_finish(t, none());
+	}
+	if (!read || t->failed)
+	{
+		sm_table_fail(t);
+		return false;
+	}
+	return true;
 }
+
 /* ---- The lists ----------------------------------------------------------------------------------------------------- */
 
 dd_string sm_filter_of(const sm_app* a, sm_tab tab)
@@ -576,6 +621,7 @@ static sm_table take_old_table(sm_app* a, sm_table* t)
 	dd_arena_init_growable(&t->arena, a->alloc, 0);
 	sm_list_init(&t->rows, sizeof(sm_row), _Alignof(sm_row));
 	sm_list_init(&t->shown, sizeof(uint32_t), _Alignof(uint32_t));
+	t->failed = false;
 	return old;
 }
 
@@ -597,7 +643,7 @@ static int compare_row_keys(const void* left, const void* right)
 	return (*a)->id == (*b)->id ? 0 : (*a)->id < (*b)->id ? -1 : 1;
 }
 
-static void update_process_rates(sm_app* a, const sm_table* old, uint64_t elapsed_ns, uint32_t cores)
+static bool update_process_rates(sm_app* a, const sm_table* old, uint64_t elapsed_ns, uint32_t cores)
 {
 	sm_table* t = &a->processes;
 	const dd_arena_mark mark = dd_arena_save(&a->scratch);
@@ -629,8 +675,8 @@ static void update_process_rates(sm_app* a, const sm_table* old, uint64_t elapse
 		{
 			previous = sm_table_find(old, row->id);
 		}
-		row->usage = sm_process_rates(&row->data.process, previous != NULL ? &previous->data.process : NULL, elapsed_ns,
-		                              cores);
+		row->usage = sm_process_usage_next(&row->data.process, previous != NULL ? &previous->data.process : NULL,
+		                                   previous != NULL ? &previous->usage : NULL, elapsed_ns, cores);
 		row->cell_count = SM_CELLS;
 		row->cells[SM_PROCESS_CPU] = usage_percent(&t->arena, row->usage.cpu_percent);
 		row->cells[SM_PROCESS_DISK] = row->usage.bytes_per_second < 0.0
@@ -642,6 +688,7 @@ static void update_process_rates(sm_app* a, const sm_table* old, uint64_t elapse
 		                                     : sm_format_rate(&t->arena, row->usage.network_bytes_per_second);
 	}
 	dd_arena_restore(&a->scratch, mark);
+	return !t->arena.failed;
 }
 
 static bool add_process_fixtures(sm_app* a, const sm_table* old, uint32_t cores)
@@ -674,27 +721,27 @@ static void refresh_processes(sm_app* a, bool refresh_modules)
 	const uint64_t previous = a->process_sample_ns;
 	const uint64_t now = a->fixtures ? previous + UINT64_C(1000000000) : sys_monotonic_ns();
 	const uint32_t cores = a->hardware->logical_cores != 0 ? a->hardware->logical_cores : (uint32_t)a->fixtures;
-	const bool listed = a->fixtures ? add_process_fixtures(a, &old, cores) : list_into(a, SM_LIST_PROCESSES, 0, t);
+	bool listed = a->fixtures ? add_process_fixtures(a, &old, cores) : list_into(a, SM_LIST_PROCESSES, 0, t);
 	if (listed)
 	{
-		update_process_rates(a, &old, previous != 0 && now > previous ? now - previous : 0, cores);
+		listed = update_process_rates(a, &old, previous != 0 && now > previous ? now - previous : 0, cores);
 	}
-	else
+	if (!listed)
 	{
 		if (!a->processes_failed)
 		{
 			sys_log_write(pf_log(), SYS_LOG_MESSAGE, cstr("processes"), cstr("The process list could not be read."));
 		}
-		t->rows.count = 0;
+		sm_table_fail(t);
 	}
 	a->processes_failed = !listed;
 	a->process_sample_ns = listed ? now : 0;
 	sm_table_finish(t, sm_filter_of(a, SM_TAB_PROCESSES));
-	if (listed)
+	if (listed && !t->failed)
 	{
 		sm_expansion_keep(&a->process_tree, t, &a->scratch);
 	}
-	sm_views_rebind_processes(a);
+	sm_views_rebind_list(a, SM_ID_PROCESSES);
 	dd_error network_error = {0};
 	if (listed && !a->fixtures)
 	{
@@ -725,13 +772,9 @@ void sm_refresh_modules(sm_app* a)
 	if (process != NULL && !a->fixtures)
 	{
 		a->modules_unavailable = !list_into(a, SM_LIST_MODULES, process->data.process.pid, t);
-		if (a->modules_unavailable)
-		{
-			t->rows.count = 0;
-		}
 	}
 	sm_table_finish(t, none());
-	sm_views_rebind_modules(a);
+	sm_views_rebind_list(a, SM_ID_MODULES);
 	sm_table_free(&old);
 }
 
@@ -932,7 +975,7 @@ void sm_refresh_network(sm_app* a)
 	listed = listed && sm_group_connections(t, &a->scratch);
 	if (!listed)
 	{
-		t->rows.count = 0;
+		sm_table_fail(t);
 	}
 	a->network_failed = !listed;
 	if (a->dns.enabled)
@@ -941,7 +984,7 @@ void sm_refresh_network(sm_app* a)
 		(void)poll_names(a, true);
 	}
 	sm_table_finish(t, sm_filter_of(a, SM_TAB_NETWORK));
-	if (listed)
+	if (listed && !t->failed)
 	{
 		sm_expansion_keep(&a->network_tree, t, &a->scratch);
 		if (sm_filter_of(a, SM_TAB_NETWORK).len != 0)
@@ -958,31 +1001,34 @@ void sm_refresh_windows(sm_app* a)
 {
 	sm_table* t = &a->windows;
 	sm_table old = take_old_table(a, t);
-	bool read = a->fixtures;
+	bool read = false;
+	bool failed = false;
 	size_t i;
-	a->windows_failed = false;
 	if (a->fixtures)
 	{
+		read = true;
 		for (i = 0; i < sizeof fixture_windows / sizeof fixture_windows[0]; ++i)
 		{
-			add_window(t, &fixture_windows[i]);
+			if (!add_window(t, &fixture_windows[i]))
+			{
+				read = false;
+				failed = true;
+				break;
+			}
 		}
 	}
 	else if (sm_lists_windows())
 	{
 		read = list_into(a, SM_LIST_WINDOWS, 0, t);
-		a->windows_failed = !read;
-		if (!read)
-		{
-			t->rows.count = 0;
-		}
+		failed = !read;
 	}
+	a->windows_failed = failed;
 	sm_table_finish(t, sm_filter_of(a, SM_TAB_WINDOWS));
-	if (read)
+	if (read && !t->failed)
 	{
 		sm_expansion_keep(&a->window_tree, t, &a->scratch);
 	}
-	sm_views_rebind_windows(a);
+	sm_views_rebind_list(a, SM_ID_WINDOWS);
 	sm_table_free(&old);
 	sm_refresh_properties(a);
 	sm_update_commands(a);
@@ -1016,7 +1062,7 @@ void sm_refresh_properties(sm_app* a)
 		add_property(t, cstr("ExStyle"), sm_format_hex(&t->arena, w->extended_style));
 	}
 	sm_table_finish(t, none());
-	sm_views_rebind_properties(a);
+	sm_views_rebind_list(a, SM_ID_PROPERTIES);
 	sm_table_free(&old);
 }
 
@@ -1034,7 +1080,7 @@ void sm_refresh_summary(sm_app* a)
 		add_property(t, a->summary.p[i].label, a->summary.p[i].value);
 	}
 	sm_table_finish(t, none());
-	sm_views_rebind_summary(a);
+	sm_views_rebind_list(a, SM_ID_SUMMARY);
 	sm_table_free(&old);
 }
 
@@ -1159,6 +1205,10 @@ static void refresh_lighting(sm_app* a, const bool keep_draft)
 				add_lighting_device(t, &slice.p[i]);
 			}
 		}
+		else
+		{
+			sm_table_fail(t);
+		}
 	}
 
 	sm_table_finish(t, none());
@@ -1166,7 +1216,10 @@ static void refresh_lighting(sm_app* a, const bool keep_draft)
 	{
 		(void)sm_table_select(t, sm_table_shown_row(t, 0)->id);
 	}
-	if (!keep_draft || selected != t->selected || !a->lighting_has_draft)
+	const sm_row* drafted = sm_table_find(&old, selected);
+	const sm_row* current = sm_table_selected_row(t);
+	if (!keep_draft || selected != t->selected || !a->lighting_has_draft || drafted == NULL || current == NULL ||
+	    sm_lighting_draft_outdated(&drafted->data.lighting, &current->data.lighting, &a->lighting_draft))
 	{
 		load_lighting_draft(a);
 	}
@@ -1217,7 +1270,7 @@ static void refresh_lighting(sm_app* a, const bool keep_draft)
 		(void)snprintf(a->lighting_status, sizeof a->lighting_status, "Detected %zu compatible RGB device%s.",
 		               t->rows.count, t->rows.count == 1 ? "" : "s");
 	}
-	sm_views_rebind_lighting(a);
+	sm_views_rebind_list(a, SM_ID_LIGHTING_DEVICES);
 	sm_views_sync_lighting(a);
 	sm_table_free(&old);
 	dd_arena_restore(&a->scratch, mark);
@@ -1226,6 +1279,10 @@ static void refresh_lighting(sm_app* a, const bool keep_draft)
 
 void sm_refresh_lighting(sm_app* a)
 {
+	if (!a->fixtures)
+	{
+		sm_lighting_rescan();
+	}
 	refresh_lighting(a, false);
 }
 
@@ -1299,7 +1356,7 @@ void sm_lighting_apply_selected(sm_app* a)
 			               (int)row->data.lighting.name.len, (const char*)row->data.lighting.name.p);
 		}
 	}
-	sm_views_rebind_lighting(a);
+	sm_views_rebind_list(a, SM_ID_LIGHTING_DEVICES);
 	sm_views_sync_lighting(a);
 	sm_update_commands(a);
 }
@@ -1362,7 +1419,7 @@ void sm_lighting_sync_all(sm_app* a)
 	{
 		(void)snprintf(a->lighting_status, sizeof a->lighting_status, "Applied to %zu; %zu pending.", ok, pending);
 	}
-	sm_views_rebind_lighting(a);
+	sm_views_rebind_list(a, SM_ID_LIGHTING_DEVICES);
 	sm_views_sync_lighting(a);
 	sm_update_commands(a);
 }
@@ -1432,6 +1489,19 @@ void sm_lighting_pick_color(sm_app* a, sm_rgb_color color)
 	sm_views_sync_lighting(a);
 }
 
+static bool lighting_band_waits(const sm_app* a, const uint64_t id)
+{
+	for (size_t i = 0; i < a->lighting_waiting_count; ++i)
+	{
+		if (a->lighting_waiting[i] == id)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Sends the load's band to every device when it changes, and again to those that were busy then. */
 static void update_reactive_lighting(sm_app* a)
 {
 	double load = 0.0;
@@ -1455,15 +1525,22 @@ static void update_reactive_lighting(sm_app* a)
 		load = a->sample.cpu_percent;
 	}
 	band = sm_lighting_load_band(load, a->lighting_last_band);
-	if (band == a->lighting_last_band)
+	const bool changed = band != a->lighting_last_band;
+	if (!changed && a->lighting_waiting_count == 0)
 	{
 		return;
 	}
 	a->lighting_last_band = band;
+	uint64_t waiting[SM_LIGHTING_WAITING];
+	size_t waiting_count = 0;
 	color = sm_lighting_load_color(band);
 	for (i = 0; i < a->lighting.rows.count; ++i)
 	{
 		sm_row* row = (sm_row*)a->lighting.rows.items + i;
+		if (!changed && !lighting_band_waits(a, row->id))
+		{
+			continue;
+		}
 		sm_lighting_state next = row->data.lighting.state;
 		next.color = color;
 		sm_lighting_state_solid(&row->data.lighting, &next);
@@ -1475,10 +1552,16 @@ static void update_reactive_lighting(sm_app* a)
 				a->lighting_draft = row->data.lighting.state;
 			}
 		}
+		else if (row->data.lighting.busy && waiting_count < SM_LIGHTING_WAITING)
+		{
+			waiting[waiting_count++] = row->id;
+		}
 	}
+	memcpy(a->lighting_waiting, waiting, waiting_count * sizeof waiting[0]);
+	a->lighting_waiting_count = waiting_count;
 	if (a->tab == SM_TAB_LIGHTING)
 	{
-		sm_views_rebind_lighting(a);
+		sm_views_rebind_list(a, SM_ID_LIGHTING_DEVICES);
 		sm_views_sync_lighting(a);
 		sm_update_commands(a);
 	}
@@ -2122,14 +2205,28 @@ void sm_pick_window(sm_app* a, uint64_t id)
 	land(a, SM_TAB_WINDOWS, id, shown);
 }
 
+/* Copies text into the question's slot, cut to fit at a whole character; a cut is flagged so the question says so. */
 static dd_string keep(sm_question* q, uint32_t slot, dd_string text)
 {
-	const size_t n = text.len < sizeof q->text[slot] ? text.len : sizeof q->text[slot];
+	size_t n = text.len < sizeof q->text[slot] ? text.len : sizeof q->text[slot];
+	if (n < text.len)
+	{
+		q->cut |= UINT32_C(1) << slot;
+		while (n != 0 && (text.p[n] & 0xC0) == 0x80)
+		{
+			--n;
+		}
+	}
 	if (n != 0)
 	{
 		memcpy(q->text[slot], text.p, n);
 	}
 	return dd_string_make(q->text[slot], n);
+}
+
+static const char* cut_mark(const sm_question* q, uint32_t slot)
+{
+	return (q->cut & (UINT32_C(1) << slot)) != 0 ? "..." : "";
 }
 
 static void ask_kill(sm_app* a, const sm_row* row)
@@ -2147,8 +2244,8 @@ static void ask_kill(sm_app* a, const sm_row* row)
 	q->process.created = row->data.process.created;
 	q->process.name = keep(q, 0, row->data.process.name);
 	q->process.path = keep(q, 1, row->data.process.path);
-	n = snprintf(text, sizeof text, "Terminate %.*s (PID %" PRIu32 ")?\n\nUnsaved work in this process will be lost.",
-	             (int)q->process.name.len, (const char*)q->process.name.p, q->process.pid);
+	n = snprintf(text, sizeof text, "Terminate %.*s%s (PID %" PRIu32 ")?\n\nUnsaved work in this process will be lost.",
+	             (int)q->process.name.len, (const char*)q->process.name.p, cut_mark(q, 0), q->process.pid);
 	sm_views_ask(a, cstr("Kill Process"), dd_string_make((const uint8_t*)text, n > 0 ? (size_t)n : 0));
 }
 
@@ -2157,6 +2254,7 @@ static void ask_close(sm_app* a, const sm_row* row)
 	sm_question* q = &a->question;
 	char text[SM_DIALOG_BYTES];
 	dd_string name;
+	bool titled;
 	int n;
 	if (a->dialog_open)
 	{
@@ -2167,8 +2265,10 @@ static void ask_close(sm_app* a, const sm_row* row)
 	q->window = row->data.window;
 	q->window.title = keep(q, 0, row->data.window.title);
 	q->window.class_name = keep(q, 1, row->data.window.class_name);
-	name = q->window.title.len != 0 ? q->window.title : q->window.class_name;
-	n = snprintf(text, sizeof text, "Close \"%.*s\"?", (int)name.len, (const char*)name.p);
+	titled = q->window.title.len != 0;
+	name = titled ? q->window.title : q->window.class_name;
+	n = snprintf(text, sizeof text, "Close \"%.*s%s\"?", (int)name.len, (const char*)name.p,
+	             cut_mark(q, titled ? 0 : 1));
 	sm_views_ask(a, cstr("Close Window"), dd_string_make((const uint8_t*)text, n > 0 ? (size_t)n : 0));
 }
 
@@ -2372,11 +2472,14 @@ void sm_update_commands(sm_app* a)
 /* ---- The tables ---------------------------------------------------------------------------------------------------- */
 
 /* The name names the command to an agent's command_run, whatever its text says: its menu's path, file_refresh. Show's
-   text is the file browser's name, written at the start. */
+   text is the file browser's name, written at the start. Refresh, the view and tab commands and Focus Filter change what
+   the user sees and so need write; the links from a process to its windows, and back, only move the view, so they have
+   no tier of their own. */
 static const ui_command command_table_init[SM_COMMANDS] = {
 	{.id = SM_CMD_REFRESH,
      .text = DD_STR("&Refresh"),
      .name = DD_STR("file_refresh"),
+     .tier = UI_AGENT_TIER_WRITE,
      .keys = {UI_KEY_F1 + 4, UI_MOD_CTRL | 'R'}},
 	/* Exit would end an agent's session, so it is the watching user's alone. */
 	{.id = SM_CMD_EXIT,
@@ -2387,29 +2490,47 @@ static const ui_command command_table_init[SM_COMMANDS] = {
 	{.id = SM_CMD_VIEW_PERFORMANCE,
      .text = DD_STR("Performance"),
      .name = DD_STR("view_performance"),
+     .tier = UI_AGENT_TIER_WRITE,
      .keys = {UI_MOD_CTRL | '1'}},
 	{.id = SM_CMD_VIEW_PROCESSES,
      .text = DD_STR("Processes"),
      .name = DD_STR("view_processes"),
+     .tier = UI_AGENT_TIER_WRITE,
      .keys = {UI_MOD_CTRL | '2'}},
-	{.id = SM_CMD_VIEW_NETWORK, .text = DD_STR("Network"), .name = DD_STR("view_network"), .keys = {UI_MOD_CTRL | '3'}},
-	{.id = SM_CMD_VIEW_WINDOWS, .text = DD_STR("Windows"), .name = DD_STR("view_windows"), .keys = {UI_MOD_CTRL | '4'}},
+	{.id = SM_CMD_VIEW_NETWORK,
+     .text = DD_STR("Network"),
+     .name = DD_STR("view_network"),
+     .tier = UI_AGENT_TIER_WRITE,
+     .keys = {UI_MOD_CTRL | '3'}},
+	{.id = SM_CMD_VIEW_WINDOWS,
+     .text = DD_STR("Windows"),
+     .name = DD_STR("view_windows"),
+     .tier = UI_AGENT_TIER_WRITE,
+     .keys = {UI_MOD_CTRL | '4'}},
 	{.id = SM_CMD_VIEW_LIGHTING,
      .text = DD_STR("Lighting"),
      .name = DD_STR("view_lighting"),
+     .tier = UI_AGENT_TIER_WRITE,
      .keys = {UI_MOD_CTRL | '5'}},
-	{.id = SM_CMD_VIEW_ABOUT, .text = DD_STR("About"), .name = DD_STR("view_about"), .keys = {UI_MOD_CTRL | '6'}},
+	{.id = SM_CMD_VIEW_ABOUT,
+     .text = DD_STR("About"),
+     .name = DD_STR("view_about"),
+     .tier = UI_AGENT_TIER_WRITE,
+     .keys = {UI_MOD_CTRL | '6'}},
 	{.id = SM_CMD_NEXT_TAB,
      .text = DD_STR("Next Tab"),
      .name = DD_STR("view_next_tab"),
+     .tier = UI_AGENT_TIER_WRITE,
      .keys = {UI_MOD_CTRL | UI_KEY_TAB, UI_MOD_CTRL | UI_KEY_PAGE_DOWN}},
 	{.id = SM_CMD_PREVIOUS_TAB,
      .text = DD_STR("Previous Tab"),
      .name = DD_STR("view_previous_tab"),
+     .tier = UI_AGENT_TIER_WRITE,
      .keys = {UI_MOD_CTRL | UI_MOD_SHIFT | UI_KEY_TAB, UI_MOD_CTRL | UI_KEY_PAGE_UP}},
 	{.id = SM_CMD_FOCUS_FILTER,
      .text = DD_STR("Focus Filter"),
      .name = DD_STR("view_focus_filter"),
+     .tier = UI_AGENT_TIER_WRITE,
      .keys = {UI_MOD_CTRL | 'F'}},
 	{.id = SM_CMD_REPORT_ISSUE,
      .text = DD_STR("Report an Issue"),
@@ -2426,7 +2547,6 @@ static const ui_command command_table_init[SM_COMMANDS] = {
      .text = DD_STR("Copy to Clipboard"),
      .name = DD_STR("about_copy"),
      .tier = UI_AGENT_TIER_WRITE},
-	/* The links between a process and its windows only move the view, so any session may follow them. */
 	{.id = SM_CMD_GO_TO_WINDOW, .text = DD_STR("Go to Window"), .name = DD_STR("process_go_to_window")},
 	{.id = SM_CMD_GO_TO_PROCESS, .text = DD_STR("Go to Process"), .name = DD_STR("window_go_to_process")},
 	{.id = SM_CMD_LIGHTING_APPLY,
@@ -2650,6 +2770,10 @@ static dd_status app_start(void* ctx, const pf_start* start)
 		a->fixture_hardware.system_drive = (uint8_t)'/';
 		a->hardware = &a->fixture_hardware;
 	}
+	if (!a->fixtures && !sm_lighting_initialize(a->alloc))
+	{
+		sys_log_write(pf_log(), SYS_LOG_MESSAGE, cstr("lighting"), cstr("Lighting control could not start."));
+	}
 	sm_refresh_summary(a);
 	sm_take_sample(a);
 	status = open_window(a);
@@ -2665,7 +2789,7 @@ static dd_status app_start(void* ctx, const pf_start* start)
 		return status;
 	}
 	a->views_open = true;
-	sm_views_rebind_summary(a);
+	sm_views_rebind_list(a, SM_ID_SUMMARY);
 	sm_views_sampled(a);
 	sm_update_commands(a);
 	return DD_OK;

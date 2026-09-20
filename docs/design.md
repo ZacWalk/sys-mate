@@ -19,7 +19,21 @@ Under the lock it carries counters over only when the PID and creation time both
 buffer. Allocation and reporting happen outside the lock on the UI thread. The records carry cumulative
 `network_bytes`; `sm_process_rates` converts them to rates.
 
+## Lighting I/O
+
+USB HID lighting (EVision, Xenta and RGB Fusion) waits on the device: feature reports, their sleeps and the
+acknowledgement waits. None of that runs on the UI thread. The UI thread enumerates devices and reads their
+descriptors, then queues each read or change on one serial `sys` strand. Each request takes the next number for its
+device from `sm_currency`; the strand writes only the job's outcome and then sets its `ready` flag atomically. The UI
+thread's `poll` applies a finished job only while its number is still the device's latest, so an overtaken result is
+dropped, and it reports a failure as the device's status text. A request is refused, with a reason, when the strand is
+not running or its eight slots are all in use. LampArray changes go through Windows' own lighting API, which
+`sm_win_lamp_poll` drains.
+
 ## Where this lives
 
 - `src/app.c`: `show_tab` and `refresh_processes` control when process sampling runs.
 - `src/native_win_network.c`: `consume_network`, `sm_win_process_network_sample`, `sm_process_sampling_stop`.
+- `src/native_win_lighting.c`: `hid_queue`, `run_hid_job`, `hid_finish` and `poll_hid`: the request, strand and
+  currency path.
+- `src/model.c`: `sm_currency_next` and `sm_currency_is_latest`, the requests' numbers.

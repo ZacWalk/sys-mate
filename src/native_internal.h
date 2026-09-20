@@ -44,6 +44,9 @@ void sm_win_process_network_sample(sm_process* processes, size_t count, const dd
 dd_string sm_win_lighting_text(dd_arena* arena, const wchar_t* text, size_t count);
 dd_status sm_win_lamp_snapshot(dd_arena* arena, sm_list* devices);
 const char* sm_win_lamp_apply(const wchar_t* path, sm_lighting_device* device, const sm_lighting_state* state);
+/* The LampArray half of the lighting poll and stop, which native_win_lighting.c calls with the HID half. */
+bool sm_win_lamp_poll(void);
+void sm_win_lamp_stop(void);
 #endif
 
 /* One row of the system summary: its label, copied into arena, and its value. */

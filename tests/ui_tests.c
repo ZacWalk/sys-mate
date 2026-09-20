@@ -1537,10 +1537,47 @@ static void test_lighting_tab_and_sync(dd_test* t)
 	}
 }
 
+/* The tiers docs/mcp.md names: refresh, the tabs, Focus Filter and the actions on rows need write; the links between a
+   process and its windows only move the view, so they are read; the help and row links launch; Exit is refused. */
+static void test_command_tiers(dd_test* t)
+{
+	static const struct
+	{
+		uint32_t command;
+		ui_agent_tier tier;
+	} expected[] = {
+		{SM_CMD_REFRESH, UI_AGENT_TIER_WRITE},        {SM_CMD_VIEW_PERFORMANCE, UI_AGENT_TIER_WRITE},
+		{SM_CMD_VIEW_PROCESSES, UI_AGENT_TIER_WRITE}, {SM_CMD_VIEW_NETWORK, UI_AGENT_TIER_WRITE},
+		{SM_CMD_VIEW_WINDOWS, UI_AGENT_TIER_WRITE},   {SM_CMD_VIEW_LIGHTING, UI_AGENT_TIER_WRITE},
+		{SM_CMD_VIEW_ABOUT, UI_AGENT_TIER_WRITE},     {SM_CMD_NEXT_TAB, UI_AGENT_TIER_WRITE},
+		{SM_CMD_PREVIOUS_TAB, UI_AGENT_TIER_WRITE},   {SM_CMD_FOCUS_FILTER, UI_AGENT_TIER_WRITE},
+		{SM_CMD_COPY_ROW, UI_AGENT_TIER_WRITE},       {SM_CMD_COPY_ABOUT, UI_AGENT_TIER_WRITE},
+		{SM_CMD_KILL, UI_AGENT_TIER_WRITE},           {SM_CMD_CLOSE_WINDOW, UI_AGENT_TIER_WRITE},
+		{SM_CMD_LIGHTING_APPLY, UI_AGENT_TIER_WRITE}, {SM_CMD_LIGHTING_SYNC_ALL, UI_AGENT_TIER_WRITE},
+		{SM_CMD_LIGHTING_OFF, UI_AGENT_TIER_WRITE},   {SM_CMD_GO_TO_WINDOW, UI_AGENT_TIER_READ},
+		{SM_CMD_GO_TO_PROCESS, UI_AGENT_TIER_READ},   {SM_CMD_SHOW, UI_AGENT_TIER_LAUNCH},
+		{SM_CMD_REPORT_ISSUE, UI_AGENT_TIER_LAUNCH},  {SM_CMD_SUPPORT, UI_AGENT_TIER_LAUNCH},
+		{SM_CMD_AUTHOR, UI_AGENT_TIER_LAUNCH},        {SM_CMD_EXIT, UI_AGENT_TIER_REFUSED},
+	};
+	if (!begin(t))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		for (size_t i = 0; i < sizeof expected / sizeof expected[0]; ++i)
+		{
+			DD_EXPECT_EQ_U64(t, expected[i].tier, a->commands[expected[i].command - 1].tier);
+		}
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
 static const dd_test_case ui_cases[] = {
 	{"offscreen_startup_and_snapshot", test_offscreen_startup_and_snapshot},
 	{"cpu_rendering", test_cpu_rendering},
 	{"tabs_and_commands", test_tabs_and_commands},
+	{"command_tiers", test_command_tiers},
 	{"fixture_rows_and_sort", test_fixture_rows_and_sort},
 	{"live_process_sort_and_resize", test_live_process_sort_and_resize},
 	{"process_network_status", test_process_network_status},

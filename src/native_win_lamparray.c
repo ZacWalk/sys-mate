@@ -550,14 +550,14 @@ static bool poll_lamps(void)
 	return changed;
 }
 
-bool sm_lighting_poll(void)
+bool sm_win_lamp_poll(void)
 {
 	const bool changed = poll_lamps() || lamps.changed;
 	lamps.changed = false;
 	return changed;
 }
 
-void sm_lighting_stop(void)
+void sm_win_lamp_stop(void)
 {
 	close_search(true);
 	for (size_t i = 0; i < ARRAYSIZE(lamps.slots); ++i)
@@ -643,6 +643,7 @@ const char* sm_win_lamp_apply(const wchar_t* path, sm_lighting_device* device, c
 	}
 	if (slot->control == SM_LIGHTING_CONNECTING)
 	{
+		device->busy = true;
 		return "A lighting change for this device is already pending.";
 	}
 	if (!lamp_connected(slot))

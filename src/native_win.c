@@ -47,6 +47,8 @@ typedef struct sm_monitor_state
 	PDH_HCOUNTER handles;
 	bool initialized;
 	bool gpu_sampled;
+	bool collected; /* a PDH collection has been made: rates come from the interval since the last one */
+	ULONGLONG collected_ms;
 	uint8_t* array;
 	size_t array_capacity;
 } sm_monitor_state;
@@ -394,6 +396,7 @@ static void read_process_memory(sm_process* process, HANDLE handle, bool usage)
 		if (GetProcessMemoryInfo(handle, (PROCESS_MEMORY_COUNTERS*)&counters, sizeof counters))
 		{
 			process->working_set = counters.WorkingSetSize;
+			process->counters |= SM_PROCESS_HAS_WORKING_SET;
 			if (counters.PrivateWorkingSetSize != SIZE_MAX)
 			{
 				process->memory_bytes = counters.PrivateWorkingSetSize;
@@ -406,6 +409,7 @@ static void read_process_memory(sm_process* process, HANDLE handle, bool usage)
 	if (GetProcessMemoryInfo(handle, &counters, sizeof counters))
 	{
 		process->working_set = counters.WorkingSetSize;
+		process->counters |= SM_PROCESS_HAS_WORKING_SET;
 	}
 }
 
@@ -703,9 +707,9 @@ const char* sm_show_window_process(const sm_window* window, const dd_allocator* 
 		return "The owning process path is unavailable.";
 	}
 	dd_error error = {0};
-	(void)sys_reveal_path(path, &error);
+	const dd_status revealed = sys_reveal_path(path, &error);
 	dd_arena_free(&scratch);
-	return NULL;
+	return revealed == DD_OK ? NULL : "The owning process's file could not be shown.";
 }
 
 const char* sm_close_window(const sm_window* window, const dd_allocator* alloc)
@@ -841,6 +845,8 @@ bool sm_monitor_initialize(const dd_allocator* alloc)
 		monitor.handles = add_counter(monitor.query, L"\\Process(_Total)\\Handle Count");
 		monitor.gpu = add_counter(monitor.query, L"\\GPU Engine(*)\\Utilization Percentage");
 		PdhCollectQueryData(monitor.query);
+		monitor.collected = true;
+		monitor.collected_ms = GetTickCount64();
 	}
 	monitor.initialized = true;
 	return true;
@@ -907,6 +913,25 @@ static PDH_FMT_COUNTERVALUE_ITEM_W* read_array(const PDH_HCOUNTER counter, DWORD
 	return (PDH_FMT_COUNTERVALUE_ITEM_W*)monitor.array;
 }
 
+/* Whether a PDH network instance is a loopback adapter: the other systems leave loopback out of their network totals. */
+static bool loopback_instance(const wchar_t* name)
+{
+	static const wchar_t word[] = L"loopback";
+	const size_t length = ARRAYSIZE(word) - 1;
+	if (name == NULL)
+	{
+		return false;
+	}
+	for (const wchar_t* at = name; *at != L'\0'; ++at)
+	{
+		if (_wcsnicmp(at, word, length) == 0)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 static double read_network(void)
 {
 	DWORD count = 0;
@@ -914,7 +939,7 @@ static double read_network(void)
 	double result = 0.0;
 	for (DWORD i = 0; i < count; ++i)
 	{
-		if (items[i].FmtValue.CStatus == PDH_CSTATUS_VALID_DATA)
+		if (items[i].FmtValue.CStatus == PDH_CSTATUS_VALID_DATA && !loopback_instance(items[i].szName))
 		{
 			result += items[i].FmtValue.doubleValue;
 		}
@@ -1078,7 +1103,16 @@ void sm_monitor_sample(sm_sample* out)
 	{
 		sm_monitor_initialize(monitor.alloc);
 	}
-	monitor.gpu_sampled = monitor.query != NULL && PdhCollectQueryData(monitor.query) == ERROR_SUCCESS;
+	/* PDH's rates are taken between two collections. One closer than SM_MIN_RATE_NS to the last keeps the readings
+	   that collection left, so the first sample after start-up and a fast refresh measure no moment. */
+	const ULONGLONG now = GetTickCount64();
+	const bool collect = !monitor.collected || now - monitor.collected_ms >= (ULONGLONG)(SM_MIN_RATE_NS / 1000000);
+	if (collect)
+	{
+		monitor.gpu_sampled = monitor.query != NULL && PdhCollectQueryData(monitor.query) == ERROR_SUCCESS;
+		monitor.collected = true;
+		monitor.collected_ms = now;
+	}
 
 	out->cpu_percent = read_counter(monitor.cpu);
 	out->disk_percent = read_counter(monitor.disk);

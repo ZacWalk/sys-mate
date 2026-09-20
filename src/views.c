@@ -438,7 +438,7 @@ static const ui_field process_fields[] = {
      .text = DD_STR("Network"),
      .width = 105,
      .flags = UI_FIELD_RIGHT | UI_FIELD_SORT},
-	{.use = UI_USE_DEPTH, .type = UI_TYPE_U8, .at = (uint32_t)offsetof(sm_row, depth)},
+	{.use = UI_USE_DEPTH, .type = UI_TYPE_U32, .at = (uint32_t)offsetof(sm_row, depth)},
 };
 
 static const ui_field module_fields[] = {
@@ -503,7 +503,7 @@ static const ui_field connection_fields[] = {
      .text = DD_STR("Remote Name"),
      .width = 160,
      .flags = UI_FIELD_SORT},
-	{.use = UI_USE_DEPTH, .type = UI_TYPE_U8, .at = (uint32_t)offsetof(sm_row, depth)},
+	{.use = UI_USE_DEPTH, .type = UI_TYPE_U32, .at = (uint32_t)offsetof(sm_row, depth)},
 };
 
 static const ui_field window_fields[] = {
@@ -533,7 +533,7 @@ static const ui_field window_fields[] = {
      .text = DD_STR("Handle"),
      .width = 100,
      .flags = UI_FIELD_SORT},
-	{.use = UI_USE_DEPTH, .type = UI_TYPE_U8, .at = (uint32_t)offsetof(sm_row, depth)},
+	{.use = UI_USE_DEPTH, .type = UI_TYPE_U32, .at = (uint32_t)offsetof(sm_row, depth)},
 };
 
 static const ui_field property_fields[] = {
@@ -733,9 +733,11 @@ static bool main_shown(sm_app* a)
 	return a->views_open && ui_view_shown(&a->main_view.view);
 }
 
-/* The text a list says when it shows nothing. */
+/* The text a list says when it shows nothing: why it is empty where its read or its build failed. */
 static dd_string empty_text(sm_app* a, uint32_t id)
 {
+	const sm_table* t = table_of(a, id);
+	const bool failed = t != NULL && t->failed;
 	switch (id)
 	{
 	case SM_ID_PROCESSES:
@@ -762,9 +764,15 @@ static dd_string empty_text(sm_app* a, uint32_t id)
 			return cstr("Select a process to list its modules");
 		}
 		return a->modules_unavailable ? cstr("Modules unavailable") : cstr("Empty");
-	case SM_ID_PROPERTIES: return cstr("Select a window to see its properties");
-	case SM_ID_LIGHTING_DEVICES: return cstr("No compatible RGB devices detected");
+	case SM_ID_PROPERTIES:
+		return failed ? cstr("The properties could not be shown") : cstr("Select a window to see its properties");
+	case SM_ID_LIGHTING_DEVICES:
+		return failed ? cstr("The devices could not be shown") : cstr("No compatible RGB devices detected");
 	default: break;
+	}
+	if (failed)
+	{
+		return cstr("The list could not be shown");
 	}
 	{
 		const sm_list_view* lv = list_view_of(id);
@@ -775,7 +783,7 @@ static dd_string empty_text(sm_app* a, uint32_t id)
 
 /* The table's rows bound to its control, the selected one marked, a tree's open rows marked, and its empty text shown
    where none show. */
-static void bind_list(sm_app* a, uint32_t id)
+void sm_views_rebind_list(sm_app* a, uint32_t id)
 {
 	sm_main_view* v = &a->main_view;
 	const sm_list_view* lv = list_view_of(id);
@@ -830,22 +838,17 @@ void sm_views_rebind(sm_app* a, sm_tab tab)
 	{
 	case SM_TAB_PERFORMANCE: break;
 	case SM_TAB_PROCESSES:
-		bind_list(a, SM_ID_PROCESSES);
-		bind_list(a, SM_ID_MODULES);
+		sm_views_rebind_list(a, SM_ID_PROCESSES);
+		sm_views_rebind_list(a, SM_ID_MODULES);
 		break;
-	case SM_TAB_NETWORK: bind_list(a, SM_ID_NETWORK); break;
+	case SM_TAB_NETWORK: sm_views_rebind_list(a, SM_ID_NETWORK); break;
 	case SM_TAB_WINDOWS:
-		bind_list(a, SM_ID_WINDOWS);
-		bind_list(a, SM_ID_PROPERTIES);
+		sm_views_rebind_list(a, SM_ID_WINDOWS);
+		sm_views_rebind_list(a, SM_ID_PROPERTIES);
 		break;
-	case SM_TAB_LIGHTING: bind_list(a, SM_ID_LIGHTING_DEVICES); break;
-	case SM_TAB_ABOUT: sm_views_rebind_summary(a); break;
+	case SM_TAB_LIGHTING: sm_views_rebind_list(a, SM_ID_LIGHTING_DEVICES); break;
+	case SM_TAB_ABOUT: sm_views_rebind_list(a, SM_ID_SUMMARY); break;
 	}
-}
-
-void sm_views_rebind_processes(sm_app* a)
-{
-	bind_list(a, SM_ID_PROCESSES);
 }
 
 void sm_views_process_network_status(sm_app* a, const dd_error* error)
@@ -869,26 +872,6 @@ void sm_views_process_network_status(sm_app* a, const dd_error* error)
 		(void)ui_set_text(&v->view, SM_ID_PROCESS_NETWORK_STATUS, text);
 		ui_show(&v->view, SM_ID_PROCESS_NETWORK_STATUS, text.len != 0);
 	}
-}
-
-void sm_views_rebind_modules(sm_app* a)
-{
-	bind_list(a, SM_ID_MODULES);
-}
-
-void sm_views_rebind_windows(sm_app* a)
-{
-	bind_list(a, SM_ID_WINDOWS);
-}
-
-void sm_views_rebind_properties(sm_app* a)
-{
-	bind_list(a, SM_ID_PROPERTIES);
-}
-
-void sm_views_rebind_lighting(sm_app* a)
-{
-	bind_list(a, SM_ID_LIGHTING_DEVICES);
 }
 
 static ui_color pack_rgb(const sm_rgb_color color)
@@ -1028,11 +1011,6 @@ void sm_views_sync_lighting(sm_app* a)
 	}
 }
 
-void sm_views_rebind_summary(sm_app* a)
-{
-	bind_list(a, SM_ID_SUMMARY);
-}
-
 /* Opens every row above a tree's selected row: whether any was closed. Bounded by the rows, whatever their links. */
 static bool open_above_selected(sm_app* a, const sm_table* t, sm_expansion* set)
 {
@@ -1063,7 +1041,7 @@ static void reveal_selected(sm_app* a, uint32_t id)
 	{
 		return;
 	}
-	bind_list(a, id);
+	sm_views_rebind_list(a, id);
 	if (main_shown(a))
 	{
 		ui_reveal(&a->main_view.view, id, t->selected);
@@ -1085,7 +1063,7 @@ void sm_views_reveal(sm_app* a, uint32_t id)
 	{
 		(void)open_above_selected(a, t, set);
 	}
-	bind_list(a, id);
+	sm_views_rebind_list(a, id);
 	state->items.focus = t->selected;
 	state->items.anchor = t->selected;
 	ui_reveal(&v->view, id, t->selected);
@@ -1221,9 +1199,17 @@ void sm_views_clear_filter(sm_app* a, sm_tab tab)
 
 /* ---- The dialogs ------------------------------------------------------------------------------------------------- */
 
+/* Copies text into buf, cut to fit at a whole UTF-8 character. */
 static void copy_text(char* buf, size_t cap, dd_string text)
 {
-	const size_t n = text.len < cap - 1 ? text.len : cap - 1;
+	size_t n = text.len < cap - 1 ? text.len : cap - 1;
+	if (n < text.len)
+	{
+		while (n != 0 && (text.p[n] & 0xC0) == 0x80)
+		{
+			--n;
+		}
+	}
 	if (n != 0)
 	{
 		memcpy(buf, text.p, n);
@@ -1352,7 +1338,7 @@ static void main_opened(sm_app* a, sm_main_view* v)
 	ui_show(&v->view, SM_ID_PROCESSES_WINDOW, sm_shows_windows(a));
 	for (i = 0; i < LIST_VIEWS; ++i)
 	{
-		bind_list(a, list_views[i].id);
+		sm_views_rebind_list(a, list_views[i].id);
 	}
 	sm_views_sync_lighting(a);
 	sm_views_sampled(a);
@@ -1401,7 +1387,7 @@ static void toggled(sm_app* a, uint32_t id, uint64_t key, bool open)
 	row = sm_table_find(t, key);
 	if (!remembered || (row != NULL && ((row->state & UI_ITEM_EXPANDED) != 0) != sm_expansion_is_open(set, key)))
 	{
-		bind_list(a, id);
+		sm_views_rebind_list(a, id);
 	}
 }
 
@@ -1422,7 +1408,7 @@ static void sorted(sm_app* a, sm_main_view* v, uint32_t id, const ui_sort* s)
 	sm_table_sort(t, lv->filtered != 0 ? sm_filter_of(a, lv->tab) : dd_string_make(NULL, 0), column, !descending);
 	state->sorted_by = lv->fields[s->field].at + 1u;
 	state->descending = (uint8_t)descending;
-	bind_list(a, id);
+	sm_views_rebind_list(a, id);
 	ui_update(&v->view, id);
 }
 
@@ -1452,7 +1438,7 @@ static void context(sm_app* a, sm_main_view* v, const ui_event* e)
 		s.anchor = e->item;
 		s.count = 1;
 		selected(a, e->id, &s);
-		bind_list(a, e->id);
+		sm_views_rebind_list(a, e->id);
 	}
 	v->menu_control = e->id;
 	v->menu_item = e->item;

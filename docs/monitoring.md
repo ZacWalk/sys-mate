@@ -15,11 +15,18 @@ when no driver reports a usable temperature.
 | CPU | PDH `\Processor(_Total)\% Processor Time` | `/proc/stat` | `host_statistics`' CPU load ticks |
 | Memory | `GlobalMemoryStatusEx` | `MemTotal` and `MemAvailable` in `/proc/meminfo` | `host_statistics64`: free, inactive, speculative and purgeable pages are available |
 | Disk | PDH `\PhysicalDisk(_Total)\% Disk Time` | the busiest disk's busy time, from `/proc/diskstats` | not measured: 0 |
-| Network | PDH `\Network Interface(*)\Bytes Total/sec` | `/proc/net/dev`, less the loopback | `getifaddrs`, less the loopback |
+| Network | PDH `\Network Interface(*)\Bytes Total/sec`, less the loopback adapters | `/proc/net/dev`, less the loopback | the interface records of `sysctl` `NET_RT_IFLIST2`, with 64-bit byte counts, less the loopback |
 | GPU | PDH `\GPU Engine(*)\Utilization Percentage`: each engine type's instances summed, the busiest type taken | `gpu_busy_percent` of the first card in `/sys/class/drm` that has it, which amdgpu provides; elsewhere `n/a` | not measured: `n/a` |
 | GPU Temp | Windows display driver performance data (`KMTQAITYPE_ADAPTERPERFDATA`), in tenths of a degree Celsius | `device/hwmon/hwmon*/temp1_input` on DRM cards, in thousandths of a degree Celsius | not measured: `n/a` |
 
 The disk card also gives the used, free and total space of the system drive, which is `/` on Linux and macOS.
+
+Every rate and share is taken over the time since its baseline, and only over an interval of at least a quarter second.
+A reading sooner than that keeps the baseline, so a sample straight after start-up, or a refresh that comes fast, never
+turns a moment's work into a spike or a clamp at 100%. A cumulative counter that moved back is a 32-bit wrap where it
+was in the upper half of that range and is now in the lower half; otherwise it was reset, and counts nothing. macOS
+reads each interface's 64-bit byte counts from the routing table, interface by interface, so its totals do not wrap at
+4 GiB.
 
 The agent's `handle_count` comes from PDH `\Process(_Total)\Handle Count` on Windows, `/proc/sys/fs/file-nr`
 on Linux (open file descriptions) and `kern.num_files` on macOS.
@@ -30,7 +37,9 @@ The Processes tab lists the processes with their memory, CPU, disk, GPU and netw
 while it is open, but not while a column is being resized or the list is pressed, dragged or scrolled by its bar,
 since binding new rows would cancel the gesture. `n/a` means a counter is unavailable or SysMate may not read it. A
 rate also needs two readings of the same process, so a new process shows `n/a` at first, and so does every process on
-the tab's first refresh.
+the tab's first refresh. A refresh less than a quarter second after the last keeps the rates its rows showed. If the
+list cannot be read, or SysMate runs out of memory building it, the tab shows **The process list could not be read** or
+**The list could not be shown** and no rows, never part of the list.
 
 | Column | Windows | Linux | macOS |
 | --- | --- | --- | --- |
@@ -42,7 +51,8 @@ the tab's first refresh.
 
 CPU is a share of all the logical processors together, so one busy thread on eight logical processors shows 12.5%.
 Disk I/O is bytes read and written a second; on Windows `GetProcessIoCounters` counts all of a process's I/O, not only
-its disk's. GPU is the busiest engine's share, not the sum of the engines working at once.
+its disk's. GPU is the busiest engine's share, not the sum of the engines working at once. A size or rate column sorts
+by its value, so 9 KB comes before 10 MB; values that are equal fall back to their text.
 
 The list is a tree: each process sits under the process that started it, and a column's sort orders the roots and
 each process's children among themselves. A process whose parent has exited is a root, and so is one whose parent's
@@ -69,7 +79,9 @@ could not read the list; **Empty** means it read an empty list. On Linux, what S
 decides whose modules and sockets it sees.
 
 **Show in Explorer**, **Show in Finder** or **Show in File Manager** reveals a process's or module's file; on Linux it
-opens the containing folder. **Copy**, on each row's menu, puts the row on the clipboard, its cells separated by tabs.
+opens the containing folder. Where the file cannot be revealed the tab says **The file could not be shown.**, and a
+module with no path says **The module's path is unavailable.** **Copy**, on each row's menu, puts the row on the
+clipboard, its cells separated by tabs.
 **Kill Process** asks first, then checks the process's start time, so that a process that has since taken its id is
 never ended: Windows calls `TerminateProcess`, and Linux and macOS send `SIGKILL`, Linux through a pidfd where the
 kernel has them.
@@ -98,8 +110,9 @@ no rows and says **The window list could not be read**. The windows are closed a
 open and close as the processes do. Linux and macOS do not list other programs' windows: there the tab, its command
 and its <kbd>Ctrl</kbd>+<kbd>4</kbd> are gone, and tab cycling passes over it. Selecting a window lists its title,
 class, process and thread ids, handle, parent, owner, bounds, size and styles. **Show in Explorer** reveals the owning
-process's file. **Close Window** asks first, then posts `WM_CLOSE` only if the handle names a top-level window of the
-listed process and thread; a child window cannot be closed, since `WM_CLOSE` would destroy it inside its application.
+process's file, or says **The owning process's file could not be shown.** **Close Window** asks first, then posts
+`WM_CLOSE` only if the handle names a top-level window of the listed process and thread; a child window cannot be
+closed, since `WM_CLOSE` would destroy it inside its application.
 `-fixtures` keeps the tab on every system, with a fixture window and its child, for the tests.
 
 **Go to Window**, on a process's row menu and the Processes tab's bar, shows the Windows tab with the process's first
@@ -122,7 +135,7 @@ Wireless), and Gigabyte RGB Fusion 2.0 motherboards with supported ITE USB contr
 or vendor SDK. Some devices, including some Logitech models, need their manufacturer's driver to expose a LampArray.
 
 Selecting a device, rescanning, or picking a palette color leaves its lights unchanged. **Rescan** refreshes the
-device list. **Apply to Device** sends the previewed settings to the selected device; **Apply to All** uses them
+device list and reads each device's state again. **Apply to Device** sends the previewed settings to the selected device; **Apply to All** uses them
 across compatible devices. To turn the lights off, choose **Off** in **Effect Mode** and apply it, or use
 **Turn Off** in the device's context menu. Effects from other devices fall back to solid color on LampArray and
 RGB Fusion devices.
@@ -133,6 +146,14 @@ Windows controls when SysMate can write to a LampArray. Use **Settings > Persona
 Windows 11 to enable it, and keep SysMate in the foreground for control. SysMate only requests control when you
 apply a change or enable telemetry sync. It shows the last color it applied, not the color set by another app;
 before an apply, the picker shows a starting color.
+
+The USB keyboards, mice and RGB Fusion boards are read and written on one background thread, a request at a time, so
+the window never waits on them. A device's status shows **Reading device state...** while its state is read and
+**Applying lighting...** while a change is sent; then it says what happened. A failed read or change names its reason
+there, and the status line counts the devices that could not take a change. A device takes no change until its state has
+been read once, and the preview then shows that state. A result that a newer request for the same
+device has overtaken is dropped. Where a device cannot be opened, it is unavailable and says why; a later refresh tries it
+again, two seconds or more after the last try.
 
 **Motherboard and case lights.** SysMate detects the USB lighting controller, not the motherboard's model name.
 Supported [RGB Fusion 2.0](https://github.com/liquidctl/liquidctl/blob/main/docs/gigabyte-rgb-fusion2-guide.md)
@@ -165,8 +186,9 @@ backend. A separate device can still be controlled if it exposes a compatible La
   `ask_kill`, `ask_close` and `sm_answered` ask and act; `sm_tree_of` and `open_above_matches` keep the trees' open
   rows.
 - [src/model.c](../src/model.c): `sm_process_rates` makes the per-process rates from two readings;
-  `sm_table_finish` links a tree table's rows to their parents, cutting any loop, and lists them depth first; the
-  `sm_expansion` functions remember which rows are open.
+  `sm_counter_delta` and `sm_counter_rate` make every counter's rate; `sm_cell_number` and `sm_compare_cells` order the
+  cells; `sm_table_finish` links a tree table's rows to their parents, cutting any loop, and lists them depth first, or
+  fails the table where the arena refuses it; the `sm_expansion` functions remember which rows are open.
 - [src/views.c](../src/views.c): the cards' charts, `main_heard`'s timer and menu keys, `copy_focused_row`,
   `empty_text`, `sm_views_process_network_status`, the trees' `reveal_selected` and `toggled`, the links'
   `sm_views_reveal` and `sm_views_clear_filter`, and the finder's `finder_pointer` and `finder_track`.
@@ -177,7 +199,8 @@ backend. A separate device can still be controlled if it exposes a compatible La
   `sm_process_sampling_stop`. [AGENTS.md](../AGENTS.md#rules) says who owns what crosses that thread.
 - [src/native_win_finder.c](../src/native_win_finder.c): the finder's search under the pointer and its frame,
   `sm_finder_track` and `sm_finder_stop`; the other backends say they cannot find windows.
-- [src/native_win_lighting.c](../src/native_win_lighting.c): Windows HID discovery and direct protocol I/O.
+- [src/native_win_lighting.c](../src/native_win_lighting.c): Windows HID discovery, the background strand that does each
+  read and change, and the requests' currency that drops an overtaken result.
 - [src/native_win_lamparray.c](../src/native_win_lamparray.c): asynchronous Windows LampArray connections and color.
   (EVision V1 keyboards and Xenta 1D57 wireless mice); platform-neutral codecs live in
   [src/native_common.c](../src/native_common.c) and non-Windows stubs in `native_linux.c` / `native_macos.c`.

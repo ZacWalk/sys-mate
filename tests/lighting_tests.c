@@ -334,6 +334,27 @@ static void test_rgb_fusion_sync(dd_test* t)
 	DD_EXPECT_EQ_U64(t, 0, mapped.brightness);
 }
 
+static void test_a_draft_follows_the_first_read(dd_test* t)
+{
+	sm_lighting_device before = {.state = {.mode = 6, .color = {0, 180, 255, 0}, .brightness = 4, .speed = 3},
+	                             .state_pending = true};
+	sm_lighting_device after = {.state = {.mode = 2, .color = {10, 20, 30, 0}, .brightness = 2, .speed = 5}};
+	sm_lighting_state draft = before.state;
+	draft.color.r = 200;
+	DD_EXPECT(t, sm_lighting_draft_outdated(&before, &after, &draft));
+
+	/* Still being read: the edit stays until there is a state to replace it. */
+	after.state_pending = true;
+	DD_EXPECT(t, !sm_lighting_draft_outdated(&before, &after, &draft));
+
+	/* A state that was read keeps the edit made to it, and an unedited draft follows a new reading. */
+	before.state_pending = false;
+	after.state_pending = false;
+	DD_EXPECT(t, !sm_lighting_draft_outdated(&before, &after, &draft));
+	draft = before.state;
+	DD_EXPECT(t, sm_lighting_draft_outdated(&before, &after, &draft));
+}
+
 static void test_load_band_hysteresis(dd_test* t)
 {
 	const sm_rgb_color c0 = sm_lighting_load_color(0);
@@ -367,6 +388,7 @@ static const dd_test_case lighting_cases[] = {
 	{"lamparray_solid_and_sync", test_lamparray_solid_and_sync},
 	{"rgb_fusion_reports", test_rgb_fusion_reports},
 	{"rgb_fusion_sync", test_rgb_fusion_sync},
+	{"a_draft_follows_the_first_read", test_a_draft_follows_the_first_read},
 	{"load_band_hysteresis", test_load_band_hysteresis},
 };
 

@@ -1,7 +1,7 @@
-/* SysMate's macOS monitoring: sysctl, Mach host statistics, IOKit, libproc and getifaddrs. Everything it opens
-   goes through libdesktop's sys layer. Every string and record it returns lives in the arena its caller gives; the one
-   monitor is a static of this file. Built on macOS only, where it cannot be run from the other systems. Other
-   programs' windows are Windows's alone: none are listed here. */
+/* SysMate's macOS monitoring: sysctl (the routing table's interface records among them), Mach host statistics, IOKit and
+   libproc. Everything it opens goes through libdesktop's sys layer. Every string and record it returns lives in the arena
+   its caller gives; the one monitor is a static of this file. Built on macOS only, where it cannot be run from the other
+   systems. Other programs' windows are Windows's alone: none are listed here. */
 
 #ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE 1
@@ -13,13 +13,13 @@
 #include <IOKit/IOKitLib.h>
 #include <arpa/inet.h>
 #include <errno.h>
-#include <ifaddrs.h>
 #include <inttypes.h>
 #include <libproc.h>
 #include <mach/mach.h>
 #include <mach/mach_host.h>
 #include <mach/mach_time.h>
 #include <net/if.h>
+#include <net/route.h>
 #include <netinet/in.h>
 #include <netinet/tcp_fsm.h>
 #include <signal.h>
@@ -37,8 +37,17 @@
 
 enum
 {
-	SM_MAX_REGIONS = 16384
+	SM_MAX_REGIONS = 16384,
+	SM_MAX_INTERFACES = 64
 };
+
+/* One interface's cumulative bytes, as the system's interface records give them, kept apart from the others. */
+typedef struct sm_interface_bytes
+{
+	uint32_t index;
+	uint64_t received;
+	uint64_t sent;
+} sm_interface_bytes;
 
 static struct
 {
@@ -48,9 +57,13 @@ static struct
 	bool initialized;
 	uint64_t prev_cpu_active;
 	uint64_t prev_cpu_total;
+	uint64_t prev_cpu_ns; /* monotonic, when prev_cpu_* was read */
 	bool has_cpu_prev;
-	uint64_t prev_net_bytes;
-	struct timespec prev_net_time;
+	double cpu_percent; /* the share and rate last measured, which a sample too soon to measure repeats */
+	double network_rate;
+	sm_interface_bytes prev_net[SM_MAX_INTERFACES];
+	size_t prev_net_count;
+	uint64_t prev_net_ns; /* monotonic, when prev_net was read */
 	bool has_net_prev;
 } monitor;
 
@@ -228,28 +241,83 @@ static bool read_cpu_ticks(uint64_t* active, uint64_t* total)
 	return true;
 }
 
-static uint64_t read_network_bytes(void)
+static uint64_t monotonic_ns(void)
 {
-	struct ifaddrs* list = NULL;
-	if (getifaddrs(&list) != 0 || list == NULL)
+	struct timespec now;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+}
+
+/* Every interface but loopback, as the system's 64-bit interface records give its bytes, in scratch. The kernel wraps
+   these at 4 GiB for a program it does not sign, so each interface is kept apart and read by its own wrap. False when
+   the records cannot be read, or there are more interfaces than out holds. */
+static bool read_interface_bytes(dd_arena* scratch, sm_interface_bytes* out, size_t* count)
+{
+	int mib[6] = {CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0};
+	size_t size = 0;
+	size_t offset = 0;
+	dd_slice_u8 buffer;
+	*count = 0;
+	if (sysctl(mib, 6, NULL, &size, NULL, 0) != 0 || size == 0)
 	{
-		return 0;
+		return false;
 	}
+	buffer = dd_arena_bytes(scratch, size);
+	if (buffer.p == NULL || sysctl(mib, 6, buffer.p, &size, NULL, 0) != 0)
+	{
+		return false;
+	}
+	while (offset < size)
+	{
+		uint16_t length = 0;
+		if (size - offset < sizeof length)
+		{
+			return false;
+		}
+		memcpy(&length, buffer.p + offset, sizeof length);
+		if (length == 0 || length > size - offset)
+		{
+			return false;
+		}
+		if (length >= sizeof(struct if_msghdr2) &&
+		    buffer.p[offset + offsetof(struct if_msghdr2, ifm_type)] == RTM_IFINFO2)
+		{
+			struct if_msghdr2 record;
+			memcpy(&record, buffer.p + offset, sizeof record);
+			if ((record.ifm_flags & IFF_LOOPBACK) == 0)
+			{
+				if (*count == SM_MAX_INTERFACES)
+				{
+					return false;
+				}
+				out[*count].index = record.ifm_index;
+				out[*count].received = record.ifm_data.ifi_ibytes;
+				out[*count].sent = record.ifm_data.ifi_obytes;
+				++*count;
+			}
+		}
+		offset += length;
+	}
+	return true;
+}
+
+/* The bytes the interfaces moved since the baseline, each interface counted against its own earlier reading. */
+static uint64_t interface_delta(const sm_interface_bytes* current, const size_t count, const sm_interface_bytes* before,
+                                const size_t before_count)
+{
 	uint64_t total = 0;
-	for (const struct ifaddrs* current = list; current != NULL; current = current->ifa_next)
+	for (size_t i = 0; i < count; ++i)
 	{
-		if (current->ifa_addr == NULL || current->ifa_addr->sa_family != AF_LINK)
+		for (size_t j = 0; j < before_count; ++j)
 		{
-			continue;
+			if (before[j].index == current[i].index)
+			{
+				total += sm_counter_delta(current[i].received, before[j].received) +
+				         sm_counter_delta(current[i].sent, before[j].sent);
+				break;
+			}
 		}
-		if ((current->ifa_flags & IFF_LOOPBACK) != 0 || current->ifa_data == NULL)
-		{
-			continue;
-		}
-		const struct if_data* data = (const struct if_data*)current->ifa_data;
-		total += (uint64_t)data->ifi_ibytes + (uint64_t)data->ifi_obytes;
 	}
-	freeifaddrs(list);
 	return total;
 }
 
@@ -369,9 +437,12 @@ bool sm_monitor_initialize(const dd_allocator* alloc)
 	system_monitor_read_disk();
 
 	monitor.has_cpu_prev = read_cpu_ticks(&monitor.prev_cpu_active, &monitor.prev_cpu_total);
-	monitor.prev_net_bytes = read_network_bytes();
-	clock_gettime(CLOCK_MONOTONIC, &monitor.prev_net_time);
-	monitor.has_net_prev = true;
+	monitor.prev_cpu_ns = monotonic_ns();
+	dd_arena scratch;
+	dd_arena_init_growable(&scratch, alloc, 0);
+	monitor.has_net_prev = read_interface_bytes(&scratch, monitor.prev_net, &monitor.prev_net_count);
+	dd_arena_free(&scratch);
+	monitor.prev_net_ns = monotonic_ns();
 	monitor.initialized = true;
 	return true;
 }
@@ -393,18 +464,27 @@ void sm_monitor_sample(sm_sample* out)
 	memset(out, 0, sizeof *out);
 	uint64_t active = 0;
 	uint64_t total = 0;
+	const uint64_t now_ns = monotonic_ns();
 	if (read_cpu_ticks(&active, &total))
 	{
-		if (monitor.has_cpu_prev && total > monitor.prev_cpu_total)
+		/* As the network's rates: CPU time is a share of the ticks over an interval of at least SM_MIN_RATE_NS, and a
+		   closer reading leaves the baseline. */
+		const bool cpu_long_enough = monitor.has_cpu_prev && now_ns - monitor.prev_cpu_ns >= SM_MIN_RATE_NS;
+		if (cpu_long_enough && total > monitor.prev_cpu_total)
 		{
 			const double delta_active = (double)(active - monitor.prev_cpu_active);
 			const double delta_total = (double)(total - monitor.prev_cpu_total);
 			const double percent = delta_active * 100.0 / delta_total;
-			out->cpu_percent = percent < 0.0 ? 0.0 : percent > 100.0 ? 100.0 : percent;
+			monitor.cpu_percent = percent < 0.0 ? 0.0 : percent > 100.0 ? 100.0 : percent;
 		}
-		monitor.prev_cpu_active = active;
-		monitor.prev_cpu_total = total;
-		monitor.has_cpu_prev = true;
+		out->cpu_percent = monitor.cpu_percent;
+		if (!monitor.has_cpu_prev || cpu_long_enough)
+		{
+			monitor.prev_cpu_active = active;
+			monitor.prev_cpu_total = total;
+			monitor.prev_cpu_ns = now_ns;
+			monitor.has_cpu_prev = true;
+		}
 	}
 
 	out->memory_total_bytes = sysctl_u64("hw.memsize");
@@ -427,21 +507,41 @@ void sm_monitor_sample(sm_sample* out)
 		}
 	}
 
-	struct timespec now;
-	clock_gettime(CLOCK_MONOTONIC, &now);
-	const uint64_t net_bytes = read_network_bytes();
-	if (monitor.has_net_prev)
+	dd_arena scratch;
+	dd_arena_init_growable(&scratch, monitor.alloc, 0);
+	sm_interface_bytes current[SM_MAX_INTERFACES];
+	size_t current_count = 0;
+	if (read_interface_bytes(&scratch, current, &current_count))
 	{
-		const double elapsed = (double)(now.tv_sec - monitor.prev_net_time.tv_sec) +
-		                       (double)(now.tv_nsec - monitor.prev_net_time.tv_nsec) / 1e9;
-		if (elapsed > 0.05 && net_bytes >= monitor.prev_net_bytes)
+		/* The first reading, and one after a failed read, only sets the baseline. A reading closer than SM_MIN_RATE_NS
+		   to the baseline keeps the baseline too, so the next measures over a longer interval. */
+		if (!monitor.has_net_prev || now_ns - monitor.prev_net_ns >= SM_MIN_RATE_NS)
 		{
-			out->network_bytes_per_second = (double)(net_bytes - monitor.prev_net_bytes) / elapsed;
+			if (monitor.has_net_prev)
+			{
+				const uint64_t delta = interface_delta(current, current_count, monitor.prev_net,
+				                                       monitor.prev_net_count);
+				const double rate = sm_counter_rate(delta, now_ns - monitor.prev_net_ns);
+				if (rate >= 0.0)
+				{
+					monitor.network_rate = rate;
+				}
+			}
+			memcpy(monitor.prev_net, current, current_count * sizeof current[0]);
+			monitor.prev_net_count = current_count;
+			monitor.prev_net_ns = now_ns;
+			monitor.has_net_prev = true;
 		}
+		out->network_bytes_per_second = monitor.network_rate;
 	}
-	monitor.prev_net_bytes = net_bytes;
-	monitor.prev_net_time = now;
-	monitor.has_net_prev = true;
+	else
+	{
+		/* No baseline across a failed read: the next good one starts a new interval rather than measuring the
+		   counters' whole total as one. */
+		monitor.has_net_prev = false;
+		monitor.network_rate = 0.0;
+	}
+	dd_arena_free(&scratch);
 
 	out->handle_count = sysctl_u64("kern.num_files");
 	uint64_t disk_total = 0;
@@ -464,6 +564,8 @@ static void read_process_usage(sm_process* p, const mach_timebase_info_data_t* t
 		p->io_bytes = info.ri_diskio_bytesread + info.ri_diskio_byteswritten;
 		if (timebase->denom != 0)
 		{
+			/* xnu fills ri_user_time and ri_system_time from the task's Mach absolute time: ticks, which are
+			   nanoseconds on Intel (1/1) and 125/3 ns on Apple Silicon's 24 MHz timebase. */
 			const uint64_t ticks = info.ri_user_time + info.ri_system_time;
 			p->cpu_ns = ticks / timebase->denom * timebase->numer +
 			            ticks % timebase->denom * timebase->numer / timebase->denom;
@@ -530,7 +632,7 @@ dd_status sm_snapshot_processes(dd_arena* arena, const bool usage, sm_process_sl
 				                                            : sm_text(arena, all.pbsd.pbi_comm);
 				process.path = process_path_for(arena, pid);
 				process.working_set = (uint64_t)all.ptinfo.pti_resident_size;
-				process.counters |= SM_PROCESS_HAS_MEMORY;
+				process.counters |= SM_PROCESS_HAS_MEMORY | SM_PROCESS_HAS_WORKING_SET;
 			}
 			process.memory_bytes = process.working_set;
 			if (usage)
@@ -567,10 +669,22 @@ dd_status sm_snapshot_modules(const uint32_t pid, dd_arena* arena, sm_module_sli
 	{
 		struct proc_regionwithpathinfo region;
 		memset(&region, 0, sizeof region);
+		errno = 0;
 		const int bytes = proc_pidinfo((int)pid, PROC_PIDREGIONPATHINFO, address, &region, sizeof region);
 		if (bytes <= 0)
 		{
-			break;
+			/* EINVAL is the walk's end, no region at or above the address; a process that is denied or gone
+			   fails the listing rather than answer the regions read so far, or none, as its modules. */
+			const int reason = errno;
+			if (reason == EINVAL)
+			{
+				break;
+			}
+			return reason == EPERM || reason == EACCES ? DD_ACCESS_DENIED : reason == ESRCH ? DD_NOT_FOUND : DD_IO;
+		}
+		if (bytes != (int)sizeof region)
+		{
+			return DD_IO;
 		}
 
 		const uint64_t next = region.prp_prinfo.pri_address + region.prp_prinfo.pri_size;
@@ -587,12 +701,16 @@ dd_status sm_snapshot_modules(const uint32_t pid, dd_arena* arena, sm_module_sli
 				sm_module* module = sm_list_push(arena, &result);
 				if (module == NULL)
 				{
-					break;
+					return DD_NO_MEMORY;
 				}
 				module->path = dd_arena_string(arena, path);
 				const char* slash = strrchr(region.prp_vip.vip_path, '/');
 				module->name = sm_text(arena, slash == NULL ? region.prp_vip.vip_path : slash + 1);
 				module->size = (uint64_t)region.prp_vip.vip_vi.vi_stat.vst_size;
+				if (module->path.len == 0 || module->name.len == 0)
+				{
+					return DD_NO_MEMORY;
+				}
 			}
 		}
 		if (next <= address)
@@ -608,16 +726,17 @@ dd_status sm_snapshot_modules(const uint32_t pid, dd_arena* arena, sm_module_sli
 		if (exe.len != 0)
 		{
 			sm_module* module = sm_list_push(arena, &result);
-			if (module != NULL)
+			if (module == NULL)
 			{
-				size_t slash = exe.len;
-				while (slash > 0 && exe.p[slash - 1] != '/')
-				{
-					--slash;
-				}
-				module->name = dd_arena_string(arena, dd_string_make(exe.p + slash, exe.len - slash));
-				module->path = exe;
+				return DD_NO_MEMORY;
 			}
+			size_t slash = exe.len;
+			while (slash > 0 && exe.p[slash - 1] != '/')
+			{
+				--slash;
+			}
+			module->name = dd_arena_string(arena, dd_string_make(exe.p + slash, exe.len - slash));
+			module->path = exe;
 		}
 	}
 	out->p = (sm_module*)result.items;
@@ -625,124 +744,184 @@ dd_status sm_snapshot_modules(const uint32_t pid, dd_arena* arena, sm_module_sli
 	return DD_OK;
 }
 
+/* Adds id to seen, kept sorted, and says whether it was new. A descriptor duplicated in one process, or inherited by
+   another, is the same kernel socket: it is listed once, for the first process found holding it. */
+static dd_status socket_first_seen(dd_arena* arena, sm_list* seen, const uint64_t id, bool* first)
+{
+	const uint64_t* ids = (const uint64_t*)seen->items;
+	size_t low = 0;
+	size_t high = seen->count;
+	while (low < high)
+	{
+		const size_t middle = low + (high - low) / 2;
+		if (ids[middle] < id)
+		{
+			low = middle + 1;
+		}
+		else
+		{
+			high = middle;
+		}
+	}
+	if (low < seen->count && ids[low] == id)
+	{
+		*first = false;
+		return DD_OK;
+	}
+	if (sm_list_push(arena, seen) == NULL)
+	{
+		return DD_NO_MEMORY;
+	}
+	uint64_t* grown = (uint64_t*)seen->items;
+	memmove(grown + low + 1, grown + low, (seen->count - 1 - low) * sizeof *grown);
+	grown[low] = id;
+	*first = true;
+	return DD_OK;
+}
+
+/* The TCP and UDP sockets over IPv4 and IPv6 one process holds, into result. A process that exits or is denied while
+   it is read is passed over, as one that closed its sockets. */
+static dd_status process_connections(const pid_t pid, dd_arena* arena, dd_arena* scratch, dd_arena* seen_arena,
+                                     sm_list* seen, sm_list* result)
+{
+	const int fd_bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+	if (fd_bytes <= 0)
+	{
+		return DD_OK;
+	}
+	struct proc_fdinfo* fds = dd_arena_alloc(scratch, (size_t)fd_bytes, _Alignof(struct proc_fdinfo));
+	if (fds == NULL)
+	{
+		return DD_NO_MEMORY;
+	}
+	const int actual = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, fd_bytes);
+	if (actual <= 0)
+	{
+		return DD_OK;
+	}
+	const size_t fd_count = (size_t)actual / sizeof(struct proc_fdinfo);
+	dd_string process_name = dd_string_make(NULL, 0);
+	for (size_t f = 0; f < fd_count; ++f)
+	{
+		if (fds[f].proc_fdtype != PROX_FDTYPE_SOCKET)
+		{
+			continue;
+		}
+		struct socket_fdinfo sock;
+		memset(&sock, 0, sizeof sock);
+		if (proc_pidfdinfo(pid, fds[f].proc_fd, PROC_PIDFDSOCKETINFO, &sock, sizeof sock) != (int)sizeof sock)
+		{
+			continue;
+		}
+
+		const int family = sock.psi.soi_family;
+		if (family != AF_INET && family != AF_INET6)
+		{
+			continue;
+		}
+		const int kind = sock.psi.soi_kind;
+		if (kind != SOCKINFO_TCP && kind != SOCKINFO_IN)
+		{
+			continue;
+		}
+		/* soi_so is the kernel's socket, the same for every descriptor that refers to it. */
+		if (sock.psi.soi_so != 0)
+		{
+			bool first = false;
+			const dd_status status = socket_first_seen(seen_arena, seen, (uint64_t)sock.psi.soi_so, &first);
+			if (status != DD_OK)
+			{
+				return status;
+			}
+			if (!first)
+			{
+				continue;
+			}
+		}
+
+		if (process_name.len == 0)
+		{
+			char name_buffer[MAXCOMLEN + 1];
+			memset(name_buffer, 0, sizeof name_buffer);
+			if (proc_name(pid, name_buffer, sizeof name_buffer) > 0)
+			{
+				process_name = dd_arena_string(arena, dd_string_cstr(name_buffer));
+			}
+		}
+
+		const struct in_sockinfo* ini = kind == SOCKINFO_TCP ? &sock.psi.soi_proto.pri_tcp.tcpsi_ini
+		                                                     : &sock.psi.soi_proto.pri_in;
+		sm_connection connection;
+		memset(&connection, 0, sizeof connection);
+		connection.pid = (uint32_t)pid;
+		connection.process_name = process_name;
+		connection.protocol = sm_text(arena, kind == SOCKINFO_TCP ? (family == AF_INET6 ? "TCP6" : "TCP")
+		                                                          : (family == AF_INET6 ? "UDP6" : "UDP"));
+		const uint16_t local_port = ntohs((uint16_t)ini->insi_lport);
+		const uint16_t foreign_port = ntohs((uint16_t)ini->insi_fport);
+		if (family == AF_INET)
+		{
+			connection.local_address = format_socket_address(arena, AF_INET, &ini->insi_laddr.ina_46.i46a_addr4,
+			                                                 local_port);
+			connection.remote_address = format_socket_address(arena, AF_INET, &ini->insi_faddr.ina_46.i46a_addr4,
+			                                                  foreign_port);
+		}
+		else
+		{
+			connection.local_address = format_socket_address(arena, AF_INET6, &ini->insi_laddr.ina_6, local_port);
+			connection.remote_address = format_socket_address(arena, AF_INET6, &ini->insi_faddr.ina_6, foreign_port);
+		}
+		if (kind == SOCKINFO_TCP)
+		{
+			connection.state = sm_text(arena, tcp_state_name(sock.psi.soi_proto.pri_tcp.tcpsi_state));
+		}
+		sm_connection* slot = sm_list_push(arena, result);
+		if (slot == NULL)
+		{
+			return DD_NO_MEMORY;
+		}
+		*slot = connection;
+	}
+	return DD_OK;
+}
+
 dd_status sm_snapshot_network(dd_arena* arena, sm_connection_slice* out)
 {
 	sm_list result;
+	sm_list seen;
 	sm_list_init(&result, sizeof(sm_connection), _Alignof(sm_connection));
+	sm_list_init(&seen, sizeof(uint64_t), _Alignof(uint64_t));
 	out->p = NULL;
 	out->len = 0;
 	dd_arena scratch;
+	dd_arena seen_arena;
 	dd_arena_init_growable(&scratch, arena->alloc, 0);
+	dd_arena_init_growable(&seen_arena, arena->alloc, 0);
 	pid_t* pids = NULL;
 	size_t count = 0;
+	dd_status status = DD_OK;
 	if (list_all_pids(&scratch, &pids, &count))
 	{
-		for (size_t i = 0; i < count; ++i)
+		for (size_t i = 0; status == DD_OK && i < count; ++i)
 		{
-			const pid_t pid = pids[i];
-			if (pid <= 0)
+			if (pids[i] > 0)
 			{
-				continue;
+				const dd_arena_mark mark = dd_arena_save(&scratch);
+				status = process_connections(pids[i], arena, &scratch, &seen_arena, &seen, &result);
+				dd_arena_restore(&scratch, mark);
 			}
-			const int fd_bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
-			if (fd_bytes <= 0)
-			{
-				continue;
-			}
-			const dd_arena_mark mark = dd_arena_save(&scratch);
-			struct proc_fdinfo* fds = dd_arena_alloc(&scratch, (size_t)fd_bytes, _Alignof(struct proc_fdinfo));
-			if (fds == NULL)
-			{
-				dd_arena_free(&scratch);
-				return DD_NO_MEMORY;
-			}
-			const int actual = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, fd_bytes);
-			if (actual > 0)
-			{
-				const size_t fd_count = (size_t)actual / sizeof(struct proc_fdinfo);
-				dd_string process_name = dd_string_make(NULL, 0);
-				for (size_t f = 0; f < fd_count; ++f)
-				{
-					if (fds[f].proc_fdtype != PROX_FDTYPE_SOCKET)
-					{
-						continue;
-					}
-					struct socket_fdinfo sock;
-					memset(&sock, 0, sizeof sock);
-					if (proc_pidfdinfo(pid, fds[f].proc_fd, PROC_PIDFDSOCKETINFO, &sock, sizeof sock) !=
-					    (int)sizeof sock)
-					{
-						continue;
-					}
-
-					const int family = sock.psi.soi_family;
-					if (family != AF_INET && family != AF_INET6)
-					{
-						continue;
-					}
-					const int kind = sock.psi.soi_kind;
-					if (kind != SOCKINFO_TCP && kind != SOCKINFO_IN)
-					{
-						continue;
-					}
-
-					if (process_name.len == 0)
-					{
-						char name_buffer[MAXCOMLEN + 1];
-						memset(name_buffer, 0, sizeof name_buffer);
-						if (proc_name(pid, name_buffer, sizeof name_buffer) > 0)
-						{
-							process_name = dd_arena_string(arena, dd_string_cstr(name_buffer));
-						}
-					}
-
-					const struct in_sockinfo* ini = kind == SOCKINFO_TCP ? &sock.psi.soi_proto.pri_tcp.tcpsi_ini
-					                                                     : &sock.psi.soi_proto.pri_in;
-					sm_connection connection;
-					memset(&connection, 0, sizeof connection);
-					connection.pid = (uint32_t)pid;
-					connection.process_name = process_name;
-					connection.protocol = sm_text(arena, kind == SOCKINFO_TCP ? (family == AF_INET6 ? "TCP6" : "TCP")
-					                                                          : (family == AF_INET6 ? "UDP6" : "UDP"));
-					const uint16_t local_port = ntohs((uint16_t)ini->insi_lport);
-					const uint16_t foreign_port = ntohs((uint16_t)ini->insi_fport);
-					if (family == AF_INET)
-					{
-						connection.local_address = format_socket_address(arena, AF_INET,
-						                                                 &ini->insi_laddr.ina_46.i46a_addr4,
-						                                                 local_port);
-						connection.remote_address = format_socket_address(arena, AF_INET,
-						                                                  &ini->insi_faddr.ina_46.i46a_addr4,
-						                                                  foreign_port);
-					}
-					else
-					{
-						connection.local_address = format_socket_address(arena, AF_INET6, &ini->insi_laddr.ina_6,
-						                                                 local_port);
-						connection.remote_address = format_socket_address(arena, AF_INET6, &ini->insi_faddr.ina_6,
-						                                                  foreign_port);
-					}
-					if (kind == SOCKINFO_TCP)
-					{
-						connection.state = sm_text(arena, tcp_state_name(sock.psi.soi_proto.pri_tcp.tcpsi_state));
-					}
-					sm_connection* slot = sm_list_push(arena, &result);
-					if (slot != NULL)
-					{
-						*slot = connection;
-					}
-				}
-			}
-			dd_arena_restore(&scratch, mark);
 		}
 	}
 	else
 	{
-		const dd_status status = scratch.failed ? DD_NO_MEMORY : DD_IO;
-		dd_arena_free(&scratch);
+		status = scratch.failed ? DD_NO_MEMORY : DD_IO;
+	}
+	dd_arena_free(&seen_arena);
+	dd_arena_free(&scratch);
+	if (status != DD_OK)
+	{
 		return status;
 	}
-	dd_arena_free(&scratch);
 	out->p = (sm_connection*)result.items;
 	out->len = result.count;
 	return DD_OK;
@@ -870,6 +1049,12 @@ dd_status sm_system_summary(const sm_hardware* hardware, dd_arena* arena, sm_sum
 	return DD_OK;
 }
 
+bool sm_lighting_initialize(const dd_allocator* alloc)
+{
+	(void)alloc;
+	return true;
+}
+
 bool sm_lighting_supported(void)
 {
 	return false;
@@ -886,6 +1071,10 @@ dd_status sm_lighting_snapshot(dd_arena* arena, sm_lighting_slice* out)
 bool sm_lighting_poll(void)
 {
 	return false;
+}
+
+void sm_lighting_rescan(void)
+{
 }
 
 void sm_lighting_stop(void)

@@ -78,12 +78,13 @@ static void test_sort_special_and_overflow(dd_test* t)
 	DD_EXPECT(t, !less("nan-dummy.exe", "7-dummy.exe"));
 	DD_EXPECT(t, less("7-dummy.exe", "inf.exe"));
 	DD_EXPECT(t, !less("inf.exe", "7-dummy.exe"));
-	DD_EXPECT(t, !sm_leading_number(text("1e999"), &huge));
-	DD_EXPECT(t, !sm_leading_number(text("-1e999"), &huge));
-	DD_EXPECT(t, !sm_leading_number(text("1e999-dummy.exe"), &huge));
-	DD_EXPECT(t, !sm_leading_number(text("-1e999-dummy.exe"), &huge));
-	DD_EXPECT(t, !sm_leading_number(text("+5"), &huge));
-	DD_EXPECT(t, !sm_leading_number(text(",1"), &huge));
+	DD_EXPECT(t, !sm_cell_number(text("1e999"), &huge));
+	DD_EXPECT(t, !sm_cell_number(text("-1e999"), &huge));
+	DD_EXPECT(t, !sm_cell_number(text("1e999 MB"), &huge));
+	DD_EXPECT(t, !sm_cell_number(text("1e999-dummy.exe"), &huge));
+	DD_EXPECT(t, !sm_cell_number(text("-1e999-dummy.exe"), &huge));
+	DD_EXPECT(t, !sm_cell_number(text("+5"), &huge));
+	DD_EXPECT(t, !sm_cell_number(text(",1"), &huge));
 }
 
 static void test_sort_strict_weak_ordering(dd_test* t)
@@ -246,6 +247,29 @@ static void test_sort_number_prefix(dd_test* t)
 	DD_EXPECT_NEAR(t, 0.5, value, 1e-9);
 	DD_EXPECT_EQ_U64(t, 0, sm_number_prefix(text("."), &value));
 	DD_EXPECT_EQ_U64(t, 0, sm_number_prefix(text(""), &value));
+}
+
+static void test_sort_units(dd_test* t)
+{
+	double value = 0.0;
+	/* Sizes and rates order by their value, not by their leading digits as text would. */
+	DD_EXPECT(t, less("9 KB", "10 MB"));
+	DD_EXPECT(t, less("900 MB", "1.5 GB"));
+	DD_EXPECT(t, less("900 KB/s", "1.5 MB/s"));
+	DD_EXPECT(t, less("9%", "12.5%"));
+	DD_EXPECT(t, !less("1.5 MB", "1 KB"));
+	/* Equal values fall back to the folded text, so the order stays total. */
+	DD_EXPECT(t, less("1 KB", "1024 B"));
+	DD_EXPECT(t, !less("1024 B", "1 KB"));
+	DD_EXPECT(t, sm_cell_number(text("1.5 MB"), &value));
+	DD_EXPECT_NEAR(t, 1572864.0, value, 1e-6);
+	DD_EXPECT(t, sm_cell_number(text("900 KB/s"), &value));
+	DD_EXPECT_NEAR(t, 921600.0, value, 1e-6);
+	DD_EXPECT(t, sm_cell_number(text("12.5%"), &value));
+	DD_EXPECT_NEAR(t, 12.5, value, 1e-9);
+	DD_EXPECT(t, !sm_cell_number(text("127.0.0.1:443"), &value));
+	DD_EXPECT(t, !sm_cell_number(text("1 x 1"), &value));
+	DD_EXPECT(t, !sm_cell_number(text("n/a"), &value));
 }
 
 static void test_process_rates(dd_test* t)
@@ -574,6 +598,44 @@ static void test_plain_row_without_payload(dd_test* t)
 	sm_table_free(&plain);
 }
 
+static void test_counter_wrap_and_rate(dd_test* t)
+{
+	/* A 32-bit counter that wrapped moved on by the distance across the wrap, a 64-bit one by its difference, and one
+	   that went back otherwise was reset and counts nothing. */
+	DD_EXPECT_EQ_U64(t, 0x20, sm_counter_delta(0x10, UINT64_C(0xFFFFFFF0)));
+	DD_EXPECT_EQ_U64(t, 5, sm_counter_delta(UINT64_C(0x100000005), UINT64_C(0x100000000)));
+	DD_EXPECT_EQ_U64(t, 0, sm_counter_delta(10, 1000));
+	DD_EXPECT_NEAR(t, 1000.0, sm_counter_rate(1000, UINT64_C(1000000000)), 1e-9);
+	DD_EXPECT_NEAR(t, 500.0, sm_counter_rate(1000, UINT64_C(2000000000)), 1e-9);
+	DD_EXPECT(t, sm_counter_rate(1000, SM_MIN_RATE_NS - 1) < 0.0);
+}
+
+static void test_process_fast_refresh(dd_test* t)
+{
+	const sm_process prior = {.pid = 42,
+	                          .created = 100,
+	                          .counters = SM_PROCESS_HAS_CPU,
+	                          .cpu_ns = UINT64_C(1000000000)};
+	sm_process current = prior;
+	const sm_process_usage shown = {50.0, 10.0, -1.0, -1.0};
+	sm_process_usage usage;
+	current.cpu_ns = UINT64_C(1500000000);
+
+	/* A refresh a few milliseconds after the last reading keeps what the row shows: a rate over that moment spikes. */
+	usage = sm_process_usage_next(&current, &prior, &shown, UINT64_C(5000000), 4);
+	DD_EXPECT_NEAR(t, 50.0, usage.cpu_percent, 1e-9);
+	DD_EXPECT_NEAR(t, 10.0, usage.bytes_per_second, 1e-9);
+	/* No interval at all (the first refresh after a tab opens) shows no rate, never the old one. */
+	usage = sm_process_usage_next(&current, &prior, &shown, 0, 4);
+	DD_EXPECT(t, usage.cpu_percent < 0.0 && usage.bytes_per_second < 0.0);
+	/* Past the minimum a rate is taken: 0.5 s of CPU in 1 s on 4 cores is 12.5%. */
+	usage = sm_process_usage_next(&current, &prior, &shown, UINT64_C(1000000000), 4);
+	DD_EXPECT_NEAR(t, 12.5, usage.cpu_percent, 1e-9);
+	/* With no earlier reading of the process there is nothing to keep. */
+	usage = sm_process_usage_next(&current, NULL, &shown, UINT64_C(5000000), 4);
+	DD_EXPECT(t, usage.cpu_percent < 0.0);
+}
+
 /* ---- Formatting and helper cases --------------------------------------------------------------------------------- */
 
 static void test_format_bytes_and_rate(dd_test* t)
@@ -642,7 +704,7 @@ static void add_child_row(sm_table* table, uint64_t id, const char* name, uint32
 	}
 }
 
-static bool tree_shows(dd_test* t, const sm_table* table, const uint64_t* ids, const uint8_t* depths, size_t count)
+static bool tree_shows(dd_test* t, const sm_table* table, const uint64_t* ids, const uint32_t* depths, size_t count)
 {
 	bool same = DD_EXPECT_EQ_U64(t, count, sm_table_shown_count(table));
 	for (size_t i = 0; same && i < count; ++i)
@@ -657,9 +719,9 @@ static bool tree_shows(dd_test* t, const sm_table* table, const uint64_t* ids, c
 static void test_tree_depth_first_sorted(dd_test* t)
 {
 	static const uint64_t ascending[] = {5, 1, 3, 4, 2};
-	static const uint8_t ascending_depths[] = {0, 0, 1, 2, 1};
+	static const uint32_t ascending_depths[] = {0, 0, 1, 2, 1};
 	static const uint64_t descending[] = {1, 2, 3, 4, 5};
-	static const uint8_t descending_depths[] = {0, 1, 1, 2, 0};
+	static const uint32_t descending_depths[] = {0, 1, 1, 2, 0};
 	sm_table table;
 	memset(&table, 0, sizeof table);
 	table.sort_column = -1;
@@ -681,7 +743,7 @@ static void test_tree_depth_first_sorted(dd_test* t)
 static void test_tree_filter_shows_ancestors(dd_test* t)
 {
 	static const uint64_t vim[] = {1, 3, 4};
-	static const uint8_t vim_depths[] = {0, 1, 2};
+	static const uint32_t vim_depths[] = {0, 1, 2};
 	sm_table table;
 	memset(&table, 0, sizeof table);
 	table.sort_column = SM_PROCESS_NAME;
@@ -732,6 +794,37 @@ static void test_tree_reused_pid_and_loops(dd_test* t)
 		}
 		DD_EXPECT_EQ_U64(t, 0x3Eu, seen);
 		DD_EXPECT_EQ_U64(t, 1, deep); /* one of the loop's two rows under the other */
+	}
+	sm_table_free(&table);
+}
+
+/* A chain deeper than a byte can count keeps each row one level below its parent, so the deepest rows still nest. */
+static void test_tree_deep_chain(dd_test* t)
+{
+	enum
+	{
+		CHAIN = 300
+	};
+	sm_table table;
+	memset(&table, 0, sizeof table);
+	table.sort_column = -1;
+	table.tree = true;
+	sm_table_begin(&table, t->alloc);
+	for (uint32_t i = 0; i < CHAIN; ++i)
+	{
+		add_child_row(&table, i + 1, "link", i + 1, i, i + 1);
+	}
+	sm_table_finish(&table, dd_string_make(NULL, 0));
+	if (DD_EXPECT_EQ_U64(t, CHAIN, sm_table_shown_count(&table)))
+	{
+		for (uint32_t i = 0; i < CHAIN; ++i)
+		{
+			const sm_row* row = sm_table_shown_row(&table, i);
+			if (!DD_EXPECT_EQ_U64(t, i + 1, row->id) || !DD_EXPECT_EQ_U64(t, i, row->depth))
+			{
+				break;
+			}
+		}
 	}
 	sm_table_free(&table);
 }
@@ -827,8 +920,71 @@ static void test_network_groups(dd_test* t)
 	dd_test_refuse_each(t, group_connections, NULL);
 }
 
+static void test_identity_hashes_whole_text(dd_test* t)
+{
+	/* Keys that differ only past a buffer's length still differ, and pieces of a key hash as one text. */
+	char left[600];
+	char right[600];
+	memset(left, 'x', sizeof left - 1);
+	left[sizeof left - 1] = '\0';
+	memcpy(right, left, sizeof left);
+	right[590] = 'y';
+	DD_EXPECT(t, sm_identity(text(left)) != sm_identity(text(right)));
+	DD_EXPECT_EQ_U64(t, sm_identity(text("abc")),
+	                 sm_identity_end(sm_identity_add(sm_identity_add(sm_identity_begin(), text("ab")), text("c"))));
+}
+
+static void test_currency_latest_request(dd_test* t)
+{
+	sm_currency currency;
+	uint64_t number = 0;
+	uint64_t key;
+	memset(&currency, 0, sizeof currency);
+	DD_EXPECT(t, sm_currency_next(&currency, 5, &number) && number == 1);
+	DD_EXPECT(t, sm_currency_next(&currency, 5, &number) && number == 2);
+	DD_EXPECT(t, !sm_currency_is_latest(&currency, 5, 1));
+	DD_EXPECT(t, sm_currency_is_latest(&currency, 5, 2));
+	DD_EXPECT(t, sm_currency_next(&currency, 6, &number) && number == 1);
+	DD_EXPECT(t, sm_currency_is_latest(&currency, 6, 1));
+	for (key = 7; key < UINT64_C(7) + SM_CURRENCY_KEYS - 2; ++key)
+	{
+		DD_EXPECT(t, sm_currency_next(&currency, key, &number));
+	}
+	DD_EXPECT(t, !sm_currency_next(&currency, 99, &number));
+	DD_EXPECT(t, sm_currency_next(&currency, 5, &number) && number == 3);
+}
+
+/* A table of rows listed and sorted as a refresh lists one: whole, or failed with no row in view. */
+static dd_status list_rows(dd_test* t, const dd_allocator* alloc, void* ctx)
+{
+	const size_t rows = 40;
+	sm_table table = {.sort_column = -1};
+	size_t i;
+	bool whole;
+	(void)ctx;
+	sm_table_begin(&table, alloc);
+	for (i = 0; i < rows; ++i)
+	{
+		add_sample_row(&table, i + 1, "app.exe", (uint64_t)(i + 1) * 1024, (uint32_t)(i + 1));
+	}
+	sm_table_finish(&table, dd_string_make(NULL, 0));
+	whole = !table.failed && table.rows.count == rows && sm_table_shown_count(&table) == rows;
+	if (!whole)
+	{
+		DD_EXPECT(t, table.failed && sm_table_shown_count(&table) == 0);
+	}
+	sm_table_free(&table);
+	return whole ? DD_OK : DD_NO_MEMORY;
+}
+
+static void test_table_refusal_fails_whole(dd_test* t)
+{
+	dd_test_refuse_each(t, list_rows, NULL);
+}
+
 static const dd_test_case model_cases[] = {
 	{"network_groups", test_network_groups},
+	{"table_refusal_fails_whole", test_table_refusal_fails_whole},
 	{"sort_magnitude", test_sort_magnitude},
 	{"sort_case_folded", test_sort_case_folded},
 	{"sort_special_and_overflow", test_sort_special_and_overflow},
@@ -837,8 +993,11 @@ static const dd_test_case model_cases[] = {
 	{"sort_table_keeps_selection", test_sort_table_keeps_selection},
 	{"sort_table_stability_and_unsorted", test_sort_table_stability_and_unsorted},
 	{"sort_number_prefix", test_sort_number_prefix},
+	{"sort_units", test_sort_units},
+	{"counter_wrap_and_rate", test_counter_wrap_and_rate},
 	{"process_rates", test_process_rates},
 	{"process_rate_sort", test_process_rate_sort},
+	{"process_fast_refresh", test_process_fast_refresh},
 	{"process_memory_sort", test_process_memory_sort},
 	{"filter_matches_any_cell", test_filter_matches_any_cell},
 	{"filter_case_insensitive", test_filter_case_insensitive},
@@ -853,9 +1012,12 @@ static const dd_test_case model_cases[] = {
 	{"format_bytes_and_rate", test_format_bytes_and_rate},
 	{"format_numbers", test_format_numbers},
 	{"identity_and_list_push", test_identity_and_list_push},
+	{"identity_hashes_whole_text", test_identity_hashes_whole_text},
+	{"currency_latest_request", test_currency_latest_request},
 	{"tree_depth_first_sorted", test_tree_depth_first_sorted},
 	{"tree_filter_shows_ancestors", test_tree_filter_shows_ancestors},
 	{"tree_reused_pid_and_loops", test_tree_reused_pid_and_loops},
+	{"tree_deep_chain", test_tree_deep_chain},
 	{"tree_expansion_set", test_tree_expansion_set},
 };
 

@@ -77,7 +77,11 @@ static struct
 	dd_arena strings; /* the hardware's text */
 	bool initialized;
 	bool has_cpu;
+	double cpu_percent; /* the shares and rate last measured, which a sample too soon to measure repeats */
+	double disk_percent;
+	double network_rate;
 	sm_cpu_times cpu;
+	struct timespec cpu_at; /* when cpu was read */
 	sm_disk_busy disks[SM_MAX_DISKS];
 	size_t disk_count;
 	bool has_network;
@@ -157,7 +161,8 @@ static dd_string read_link(dd_arena* arena, const char* path)
 {
 	char target[SM_PATH_BYTES * 4];
 	const ssize_t length = readlink(path, target, sizeof target);
-	if (length <= 0)
+	/* A link that fills the buffer may have been cut short: that is no path at all, rather than a wrong one. */
+	if (length <= 0 || (size_t)length >= sizeof target)
 	{
 		return dd_string_make(NULL, 0);
 	}
@@ -363,15 +368,16 @@ static void sort_pid_values(sm_pid_value* items, const size_t count)
 	}
 }
 
-/* Every process id, in order, in arena. */
-static bool process_ids(dd_arena* arena, sm_list* pids)
+/* Every process id, in order, in arena. A list the arena cannot hold whole is DD_NO_MEMORY, never a shorter list. */
+static dd_status process_ids(dd_arena* arena, sm_list* pids)
 {
 	sm_list_init(pids, sizeof(sm_pid_value), _Alignof(sm_pid_value));
 	DIR* const proc = opendir("/proc");
 	if (proc == NULL)
 	{
-		return false;
+		return file_error(errno);
 	}
+	dd_status status = DD_OK;
 	const struct dirent* entry;
 	while ((entry = readdir(proc)) != NULL)
 	{
@@ -382,14 +388,20 @@ static bool process_ids(dd_arena* arena, sm_list* pids)
 			continue;
 		}
 		sm_pid_value* slot = sm_list_push(arena, pids);
-		if (slot != NULL)
+		if (slot == NULL)
 		{
-			slot->pid = (uint32_t)pid;
+			status = DD_NO_MEMORY;
+			break;
 		}
+		slot->pid = (uint32_t)pid;
 	}
 	closedir(proc);
+	if (status != DD_OK)
+	{
+		return status;
+	}
 	sort_pid_values((sm_pid_value*)pids->items, pids->count);
-	return true;
+	return DD_OK;
 }
 
 typedef struct sm_process_stat
@@ -1039,6 +1051,7 @@ bool sm_monitor_initialize(const dd_allocator* alloc)
 	monitor.disk_count = read_disk_busy(&scratch, monitor.disks);
 	monitor.has_network = read_network_bytes(&scratch, &monitor.network_bytes);
 	clock_gettime(CLOCK_MONOTONIC, &monitor.sampled);
+	monitor.cpu_at = monitor.sampled;
 	dd_arena_free(&scratch);
 	monitor.initialized = true;
 	return monitor.has_cpu;
@@ -1056,9 +1069,12 @@ void sm_monitor_shutdown(void)
 	memset(&monitor, 0, sizeof monitor);
 }
 
-static double seconds_since(const struct timespec then, const struct timespec now)
+/* The nanoseconds from then to now, zero where the clock went back. */
+static uint64_t elapsed_between(const struct timespec then, const struct timespec now)
 {
-	return (double)(now.tv_sec - then.tv_sec) + (double)(now.tv_nsec - then.tv_nsec) / 1e9;
+	const int64_t total = ((int64_t)now.tv_sec - (int64_t)then.tv_sec) * INT64_C(1000000000) +
+	                      ((int64_t)now.tv_nsec - (int64_t)then.tv_nsec);
+	return total > 0 ? (uint64_t)total : 0;
 }
 
 void sm_monitor_sample(sm_sample* out)
@@ -1073,25 +1089,36 @@ void sm_monitor_sample(sm_sample* out)
 
 	struct timespec now;
 	clock_gettime(CLOCK_MONOTONIC, &now);
-	const double seconds = seconds_since(monitor.sampled, now);
-	monitor.sampled = now;
+	const uint64_t elapsed_ns = elapsed_between(monitor.sampled, now);
+	/* The rates measure from the baseline, which only moves when they are taken: a sample closer than SM_MIN_RATE_NS to it
+	   leaves the baseline, so the first sample after start-up and a fast refresh never measure a moment. */
+	const bool long_enough = elapsed_ns >= SM_MIN_RATE_NS;
+	const bool rebase = long_enough || !monitor.has_network;
 
 	sm_cpu_times times;
 	if (read_cpu_times(&scratch, &times))
 	{
-		if (monitor.has_cpu && times.total > monitor.cpu.total)
+		/* CPU time is a share of the ticks over an interval of at least SM_MIN_RATE_NS, from the reading that last set
+		   the baseline: a sample closer than that to it leaves the baseline, so it never measures a moment. */
+		const bool cpu_long_enough = monitor.has_cpu && elapsed_between(monitor.cpu_at, now) >= SM_MIN_RATE_NS;
+		if (cpu_long_enough && times.total > monitor.cpu.total)
 		{
 			const uint64_t busy = times.busy - (times.busy < monitor.cpu.busy ? times.busy : monitor.cpu.busy);
-			out->cpu_percent = (double)busy * 100.0 / (double)(times.total - monitor.cpu.total);
+			monitor.cpu_percent = (double)busy * 100.0 / (double)(times.total - monitor.cpu.total);
 		}
-		monitor.cpu = times;
-		monitor.has_cpu = true;
+		out->cpu_percent = monitor.cpu_percent;
+		if (!monitor.has_cpu || cpu_long_enough)
+		{
+			monitor.cpu = times;
+			monitor.cpu_at = now;
+			monitor.has_cpu = true;
+		}
 	}
 
 	/* The busiest disk's share of the time it was doing I/O. */
 	sm_disk_busy disks[SM_MAX_DISKS];
 	const size_t disk_count = read_disk_busy(&scratch, disks);
-	if (seconds > 0.0)
+	if (long_enough)
 	{
 		for (size_t i = 0; i < disk_count; ++i)
 		{
@@ -1101,26 +1128,51 @@ void sm_monitor_sample(sm_sample* out)
 				{
 					continue;
 				}
-				const double percent = (double)(disks[i].busy_ms - monitor.disks[j].busy_ms) / (seconds * 10.0);
+				const double busy_ns_per_second = sm_counter_rate((disks[i].busy_ms - monitor.disks[j].busy_ms) *
+				                                                      UINT64_C(1000000),
+				                                                  elapsed_ns);
+				const double percent = busy_ns_per_second / 1e9 * 100.0;
 				if (percent > out->disk_percent)
 				{
 					out->disk_percent = percent;
 				}
 			}
 		}
+		monitor.disk_percent = out->disk_percent;
 	}
-	memcpy(monitor.disks, disks, sizeof disks[0] * disk_count);
-	monitor.disk_count = disk_count;
+	else
+	{
+		out->disk_percent = monitor.disk_percent;
+	}
 
 	uint64_t bytes = 0;
 	if (read_network_bytes(&scratch, &bytes))
 	{
-		if (monitor.has_network && bytes >= monitor.network_bytes && seconds > 0.0)
+		if (long_enough)
 		{
-			out->network_bytes_per_second = (double)(bytes - monitor.network_bytes) / seconds;
+			monitor.network_rate = monitor.has_network && bytes >= monitor.network_bytes
+			                           ? sm_counter_rate(bytes - monitor.network_bytes, elapsed_ns)
+			                           : 0.0;
 		}
-		monitor.network_bytes = bytes;
-		monitor.has_network = true;
+		out->network_bytes_per_second = monitor.network_rate;
+		if (rebase)
+		{
+			monitor.network_bytes = bytes;
+			monitor.has_network = true;
+		}
+	}
+	else
+	{
+		/* No baseline across a failed read: the next good one starts a new interval rather than measuring the
+		   counters' whole total as one. */
+		monitor.has_network = false;
+		monitor.network_rate = 0.0;
+	}
+	if (rebase)
+	{
+		memcpy(monitor.disks, disks, sizeof disks[0] * disk_count);
+		monitor.disk_count = disk_count;
+		monitor.sampled = now;
 	}
 
 	read_gpu_temperature(&scratch, out);
@@ -1586,7 +1638,7 @@ dd_status sm_snapshot_processes(dd_arena* arena, const bool usage, sm_process_sl
 	dd_arena_init_growable(&scratch, arena->alloc, 0);
 	const long page_size = sysconf(_SC_PAGESIZE);
 	const long ticks = usage ? sysconf(_SC_CLK_TCK) : 0;
-	dd_status status = process_ids(&scratch, &pids) ? DD_OK : DD_IO;
+	dd_status status = process_ids(&scratch, &pids);
 	const bool has_drm = usage && access("/sys/class/drm", F_OK) == 0;
 	sm_list sockets;
 	struct stat own_net;
@@ -1611,7 +1663,10 @@ dd_status sm_snapshot_processes(dd_arena* arena, const bool usage, sm_process_sl
 			process.name = dd_arena_string(arena, process_name(&scratch, pid, process.path, stat.name));
 			process.working_set = page_size > 0 ? stat.resident_pages * (uint64_t)page_size : 0;
 			process.memory_bytes = process.working_set;
-			process.counters |= SM_PROCESS_HAS_MEMORY;
+			if (page_size > 0)
+			{
+				process.counters |= SM_PROCESS_HAS_MEMORY | SM_PROCESS_HAS_WORKING_SET;
+			}
 			if (usage)
 			{
 				if (stat.has_cpu && ticks > 0)
@@ -1782,10 +1837,11 @@ dd_status sm_snapshot_network(dd_arena* arena, sm_connection_slice* out)
 
 	dd_arena scratch;
 	dd_arena_init_growable(&scratch, arena->alloc, 0);
-	if (!process_ids(&scratch, &pids))
+	const dd_status listed = process_ids(&scratch, &pids);
+	if (listed != DD_OK)
 	{
 		dd_arena_free(&scratch);
-		return DD_IO;
+		return listed;
 	}
 	socket_owners(&scratch, &pids, &owners);
 	if (scratch.failed)
@@ -2116,6 +2172,12 @@ dd_status sm_system_summary(const sm_hardware* hardware, dd_arena* arena, sm_sum
 	return DD_OK;
 }
 
+bool sm_lighting_initialize(const dd_allocator* alloc)
+{
+	(void)alloc;
+	return true;
+}
+
 bool sm_lighting_supported(void)
 {
 	return false;
@@ -2132,6 +2194,10 @@ dd_status sm_lighting_snapshot(dd_arena* arena, sm_lighting_slice* out)
 bool sm_lighting_poll(void)
 {
 	return false;
+}
+
+void sm_lighting_rescan(void)
+{
 }
 
 void sm_lighting_stop(void)

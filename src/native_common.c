@@ -338,20 +338,18 @@ const char* sm_show_process(const sm_process* process)
 	{
 		return "The process path is unavailable.";
 	}
-	(void)sys_reveal_path(process->path, &error);
-	return NULL;
+	return sys_reveal_path(process->path, &error) == DD_OK ? NULL : "The file could not be shown.";
 }
 
-/* A module's "Show in" reveals its file, and does nothing where the module has no path. */
+/* A module's "Show in" reveals its file, which must have a path. */
 const char* sm_show_module(const sm_module* module)
 {
 	dd_error error = {0};
 	if (module->path.len == 0)
 	{
-		return NULL;
+		return "The module's path is unavailable.";
 	}
-	(void)sys_reveal_path(module->path, &error);
-	return NULL;
+	return sys_reveal_path(module->path, &error) == DD_OK ? NULL : "The file could not be shown.";
 }
 
 const char* sm_open_url(const char* url)
@@ -707,6 +705,19 @@ bool sm_lighting_state_is_off(const sm_lighting_device* device, const sm_lightin
 {
 	const sm_lighting_profile* profile = lighting_profile(device->protocol);
 	return profile != NULL && (state->mode == profile->off_mode || (profile->zero_is_off && state->brightness == 0));
+}
+
+static bool same_lighting_state(const sm_lighting_state* left, const sm_lighting_state* right)
+{
+	return left->mode == right->mode && left->color.r == right->color.r && left->color.g == right->color.g &&
+	       left->color.b == right->color.b && left->brightness == right->brightness && left->speed == right->speed &&
+	       left->direction == right->direction && left->random_color == right->random_color;
+}
+
+bool sm_lighting_draft_outdated(const sm_lighting_device* before, const sm_lighting_device* after,
+                                const sm_lighting_state* draft)
+{
+	return (before->state_pending && !after->state_pending) || same_lighting_state(draft, &before->state);
 }
 
 void sm_lighting_state_off(const sm_lighting_device* device, sm_lighting_state* state)

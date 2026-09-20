@@ -101,6 +101,11 @@ static bool is_digit(const uint8_t c)
 	return c >= '0' && c <= '9';
 }
 
+static bool is_letter(const uint8_t c)
+{
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
 /* The number a text starts with, as from_chars reads one: an optional minus sign, digits with an optional point,
    and an optional exponent. No sign of plus, no hexadecimal, nothing that overflows or is not finite: those are text.
    The digits are summed as they come and scaled once by the power of ten the point and the exponent make, which is
@@ -182,17 +187,75 @@ size_t sm_number_prefix(const dd_string text, double* value)
 	return i;
 }
 
-bool sm_leading_number(const dd_string text, double* value)
+/* The scale of a size unit - B, KB, MB, GB, TB or PB, without regard to case - in bytes. False for any other word. */
+static bool unit_scale(const dd_string unit, double* scale)
 {
-	return sm_number_prefix(text, value) != 0;
+	static const char* const names[] = {"B", "KB", "MB", "GB", "TB", "PB"};
+	double factor = 1.0;
+	size_t i;
+	for (i = 0; i < sizeof names / sizeof names[0]; ++i)
+	{
+		if (sm_compare_folded(unit, dd_string_cstr(names[i])) == 0)
+		{
+			*scale = factor;
+			return true;
+		}
+		factor *= 1024.0;
+	}
+	return false;
+}
+
+bool sm_cell_number(const dd_string text, double* value)
+{
+	double number = 0.0;
+	size_t i = sm_number_prefix(text, &number);
+	if (i == 0)
+	{
+		return false;
+	}
+	while (i < text.len && text.p[i] == ' ')
+	{
+		++i;
+	}
+	if (i < text.len && text.p[i] == '%')
+	{
+		++i;
+	}
+	else
+	{
+		const size_t unit = i;
+		double scale = 0.0;
+		while (i < text.len && is_letter(text.p[i]))
+		{
+			++i;
+		}
+		if (i != unit)
+		{
+			if (!unit_scale(dd_string_make(text.p + unit, i - unit), &scale))
+			{
+				return false;
+			}
+			number *= scale;
+			if (i + 2 <= text.len && text.p[i] == '/' && (text.p[i + 1] == 's' || text.p[i + 1] == 'S'))
+			{
+				i += 2;
+			}
+		}
+	}
+	if (i != text.len || !isfinite(number))
+	{
+		return false;
+	}
+	*value = number;
+	return true;
 }
 
 int32_t sm_compare_cells(const dd_string left, const dd_string right)
 {
 	double left_number = 0.0;
 	double right_number = 0.0;
-	const bool left_is_number = sm_leading_number(left, &left_number);
-	const bool right_is_number = sm_leading_number(right, &right_number);
+	const bool left_is_number = sm_cell_number(left, &left_number);
+	const bool right_is_number = sm_cell_number(right, &right_number);
 	if (left_is_number != right_is_number)
 	{
 		return left_is_number ? -1 : 1;
@@ -225,15 +288,90 @@ bool sm_contains_folded(const dd_string text, const dd_string needle)
 	return false;
 }
 
-uint64_t sm_identity(const dd_string text)
+uint64_t sm_identity_begin(void)
 {
-	uint64_t hash = UINT64_C(14695981039346656037);
+	return UINT64_C(14695981039346656037);
+}
+
+uint64_t sm_identity_add(uint64_t hash, const dd_string text)
+{
 	for (size_t i = 0; i < text.len; ++i)
 	{
 		hash ^= text.p[i];
 		hash *= UINT64_C(1099511628211);
 	}
+	return hash;
+}
+
+uint64_t sm_identity_end(const uint64_t hash)
+{
 	return hash != 0 ? hash : 1;
+}
+
+uint64_t sm_identity(const dd_string text)
+{
+	return sm_identity_end(sm_identity_add(sm_identity_begin(), text));
+}
+
+uint64_t sm_counter_delta(const uint64_t now, const uint64_t before)
+{
+	const uint64_t top = UINT32_MAX;
+	if (now >= before)
+	{
+		return now - before;
+	}
+	if (before > top / 2 && before <= top && now <= top / 2)
+	{
+		return (uint64_t)(uint32_t)(now - before);
+	}
+	return 0;
+}
+
+double sm_counter_rate(const uint64_t delta, const uint64_t elapsed_ns)
+{
+	if (elapsed_ns < SM_MIN_RATE_NS)
+	{
+		return -1.0;
+	}
+	return (double)delta * 1e9 / (double)elapsed_ns;
+}
+
+static size_t currency_slot(const sm_currency* currency, const uint64_t key)
+{
+	size_t i;
+	for (i = 0; i < currency->count; ++i)
+	{
+		if (currency->keys[i] == key)
+		{
+			return i;
+		}
+	}
+	return currency->count;
+}
+
+bool sm_currency_next(sm_currency* currency, const uint64_t key, uint64_t* number)
+{
+	const size_t slot = currency_slot(currency, key);
+	if (slot < currency->count)
+	{
+		*number = ++currency->latest[slot];
+		return true;
+	}
+	if (currency->count == SM_CURRENCY_KEYS)
+	{
+		return false;
+	}
+	currency->keys[currency->count] = key;
+	currency->latest[currency->count] = 1;
+	++currency->count;
+	*number = 1;
+	return true;
+}
+
+bool sm_currency_is_latest(const sm_currency* currency, const uint64_t key, const uint64_t number)
+{
+	const size_t slot = currency_slot(currency, key);
+	return slot < currency->count && currency->latest[slot] == number;
 }
 
 dd_string sm_text(dd_arena* arena, const char* text)
@@ -317,6 +455,15 @@ void sm_table_free(sm_table* table)
 	memset(&table->arena, 0, sizeof table->arena);
 	sm_list_init(&table->rows, sizeof(sm_row), _Alignof(sm_row));
 	sm_list_init(&table->shown, sizeof(uint32_t), _Alignof(uint32_t));
+	table->failed = false;
+}
+
+void sm_table_fail(sm_table* table)
+{
+	table->rows.count = 0;
+	table->shown.count = 0;
+	table->selected = 0;
+	table->failed = true;
 }
 
 sm_row* sm_table_add(sm_table* table, const sm_kind kind)
@@ -436,15 +583,20 @@ static double gpu_rate(const sm_process* current, const sm_process* previous, co
 	return percent > 100.0 ? 100.0 : percent;
 }
 
-static double network_delta(const sm_process* current, const sm_process* previous)
+/* The bytes a process moved between two readings: the whole counter where neither reading names sockets, else the sum
+   over the sockets both name. False where a counter went back, so that no rate is taken. */
+static bool network_delta(const sm_process* current, const sm_process* previous, uint64_t* bytes)
 {
 	if (current->socket_count == 0 && previous->socket_count == 0)
 	{
-		return current->network_bytes >= previous->network_bytes
-		           ? (double)(current->network_bytes - previous->network_bytes)
-		           : -1.0;
+		if (current->network_bytes < previous->network_bytes)
+		{
+			return false;
+		}
+		*bytes = current->network_bytes - previous->network_bytes;
+		return true;
 	}
-	double bytes = 0.0;
+	uint64_t sum = 0;
 	size_t i = 0;
 	size_t j = 0;
 	while (i < current->socket_count && j < previous->socket_count)
@@ -461,10 +613,17 @@ static double network_delta(const sm_process* current, const sm_process* previou
 		}
 		if (a.id == b.id && a.bytes >= b.bytes)
 		{
-			bytes += (double)(a.bytes - b.bytes);
+			sum += a.bytes - b.bytes;
 		}
 	}
-	return bytes;
+	*bytes = sum;
+	return true;
+}
+
+static bool same_process(const sm_process* current, const sm_process* previous)
+{
+	return previous != NULL && current->created != 0 && current->pid == previous->pid &&
+	       current->created == previous->created;
 }
 
 sm_process_usage sm_process_rates(const sm_process* current, const sm_process* previous, const uint64_t elapsed_ns,
@@ -472,32 +631,44 @@ sm_process_usage sm_process_rates(const sm_process* current, const sm_process* p
 {
 	sm_process_usage result = {-1.0, -1.0, (current->counters & SM_PROCESS_HAS_GPU) != 0 ? current->gpu_percent : -1.0,
 	                           -1.0};
-	if (previous == NULL || elapsed_ns == 0 || current->created == 0 || current->pid != previous->pid ||
-	    current->created != previous->created)
+	uint64_t bytes = 0;
+	if (!same_process(current, previous) || elapsed_ns < SM_MIN_RATE_NS)
 	{
 		return result;
 	}
 	const uint32_t shared = current->counters & previous->counters;
-	const double interval = (double)elapsed_ns;
 	if ((shared & SM_PROCESS_HAS_CPU) != 0 && logical_cores != 0 && current->cpu_ns >= previous->cpu_ns)
 	{
-		const double percent = (double)(current->cpu_ns - previous->cpu_ns) / interval * 100.0 / (double)logical_cores;
+		const double percent = sm_counter_rate(current->cpu_ns - previous->cpu_ns, elapsed_ns) / 1e9 * 100.0 /
+		                       (double)logical_cores;
 		result.cpu_percent = percent > 100.0 ? 100.0 : percent;
 	}
 	if ((shared & SM_PROCESS_HAS_IO) != 0 && current->io_bytes >= previous->io_bytes)
 	{
-		result.bytes_per_second = (double)(current->io_bytes - previous->io_bytes) / interval * 1e9;
+		result.bytes_per_second = sm_counter_rate(current->io_bytes - previous->io_bytes, elapsed_ns);
 	}
 	if ((current->counters & SM_PROCESS_HAS_GPU) == 0)
 	{
-		result.gpu_percent = gpu_rate(current, previous, interval);
+		result.gpu_percent = gpu_rate(current, previous, (double)elapsed_ns);
 	}
-	if ((shared & SM_PROCESS_HAS_NETWORK) != 0)
+	if ((shared & SM_PROCESS_HAS_NETWORK) != 0 && network_delta(current, previous, &bytes))
 	{
-		const double bytes = network_delta(current, previous);
-		if (bytes >= 0.0)
+		result.network_bytes_per_second = sm_counter_rate(bytes, elapsed_ns);
+	}
+	return result;
+}
+
+sm_process_usage sm_process_usage_next(const sm_process* current, const sm_process* previous,
+                                       const sm_process_usage* shown, const uint64_t elapsed_ns,
+                                       const uint32_t logical_cores)
+{
+	sm_process_usage result = sm_process_rates(current, previous, elapsed_ns, logical_cores);
+	if (shown != NULL && elapsed_ns != 0 && elapsed_ns < SM_MIN_RATE_NS && same_process(current, previous))
+	{
+		result = *shown;
+		if ((current->counters & SM_PROCESS_HAS_GPU) != 0)
 		{
-			result.network_bytes_per_second = bytes / interval * 1e9;
+			result.gpu_percent = current->gpu_percent;
 		}
 	}
 	return result;
@@ -547,19 +718,19 @@ static bool before(const sm_table* table, const uint32_t a, const uint32_t b)
 	return table->sort_ascending ? result < 0 : result > 0;
 }
 
-static void sort_shown(sm_table* table)
+static bool sort_shown(sm_table* table)
 {
 	const size_t n = table->shown.count;
 	if (table->sort_column < 0 || n < 2)
 	{
-		return;
+		return true;
 	}
 	const dd_arena_mark mark = dd_arena_save(&table->arena);
 	uint32_t* scratch = (uint32_t*)dd_arena_array(&table->arena, n, sizeof(uint32_t), _Alignof(uint32_t));
 	if (scratch == NULL)
 	{
 		dd_arena_restore(&table->arena, mark);
-		return;
+		return false;
 	}
 	uint32_t* order = (uint32_t*)table->shown.items;
 	for (size_t width = 1; width < n; width *= 2)
@@ -594,6 +765,7 @@ static void sort_shown(sm_table* table)
 		memcpy(order, scratch, n * sizeof(uint32_t));
 	}
 	dd_arena_restore(&table->arena, mark);
+	return true;
 }
 
 /* ---- Trees ------------------------------------------------------------------------------------------------------- */
@@ -744,8 +916,8 @@ bool sm_group_connections(sm_table* table, dd_arena* scratch)
 }
 
 /* Links each row to its parent's index, the first row of the parent's key, then cuts every link that closes a loop:
-   the rows make a forest. Where the arena refuses the scratch this takes, no row has a parent. */
-static void tree_link(sm_table* table)
+   the rows make a forest. False, the links not made, where the arena refuses the scratch this takes. */
+static bool tree_link(sm_table* table)
 {
 	sm_row* rows = (sm_row*)table->rows.items;
 	const uint32_t n = (uint32_t)table->rows.count;
@@ -760,7 +932,7 @@ static void tree_link(sm_table* table)
 	if (links == NULL || stamps == NULL)
 	{
 		dd_arena_restore(&table->arena, mark);
-		return;
+		return false;
 	}
 	const size_t mask = capacity - 1;
 	for (uint32_t i = 0; i < n; ++i)
@@ -806,6 +978,7 @@ static void tree_link(sm_table* table)
 		}
 	}
 	dd_arena_restore(&table->arena, mark);
+	return true;
 }
 
 /* Whether a listed row's parent is listed too: else it shows as a root. */
@@ -816,8 +989,8 @@ static bool tree_under(const sm_row* rows, const uint32_t r)
 }
 
 /* Puts the sorted shown rows in depth-first order, each row's children and the roots keeping their sorted order, and
-   gives each row its depth. Where the arena refuses the scratch this takes, the rows stay sorted and flat. */
-static void tree_order(sm_table* table)
+   gives each row its depth. False, the order unchanged, where the arena refuses the scratch this takes. */
+static bool tree_order(sm_table* table)
 {
 	sm_row* rows = (sm_row*)table->rows.items;
 	const uint32_t n = (uint32_t)table->rows.count;
@@ -825,7 +998,7 @@ static void tree_order(sm_table* table)
 	uint32_t* order = (uint32_t*)table->shown.items;
 	if (m == 0)
 	{
-		return;
+		return true;
 	}
 	const dd_arena_mark mark = dd_arena_save(&table->arena);
 	uint32_t* first = (uint32_t*)dd_arena_array(&table->arena, n, sizeof(uint32_t), _Alignof(uint32_t));
@@ -835,7 +1008,7 @@ static void tree_order(sm_table* table)
 	if (first == NULL || next == NULL || stack == NULL || out == NULL)
 	{
 		dd_arena_restore(&table->arena, mark);
-		return;
+		return false;
 	}
 	for (uint32_t i = 0; i < n; ++i)
 	{
@@ -864,11 +1037,12 @@ static void tree_order(sm_table* table)
 		while (top != 0 && count < m)
 		{
 			const uint32_t r = stack[--top];
-			const uint8_t depth = rows[r].depth;
+			const uint32_t depth = rows[r].depth;
 			out[count++] = r;
 			for (uint32_t c = first[r]; c != SM_NO_PARENT && top < m; c = next[c])
 			{
-				rows[c].depth = depth < UINT8_MAX ? (uint8_t)(depth + 1) : UINT8_MAX;
+				/* A row's depth is below the m rows shown, so it never wraps. */
+				rows[c].depth = depth + 1;
 				stack[top++] = c;
 			}
 		}
@@ -885,10 +1059,12 @@ static void tree_order(sm_table* table)
 		}
 	}
 	dd_arena_restore(&table->arena, mark);
+	return true;
 }
 
-/* A tree table's rows in view: those the filter matches, with their ancestors, in depth-first order. */
-static void tree_finish(sm_table* table, const dd_string filter)
+/* A tree table's rows in view: those the filter matches, with their ancestors, in depth-first order. False where the
+   arena refuses what that takes. */
+static bool tree_finish(sm_table* table, const dd_string filter)
 {
 	sm_row* rows = (sm_row*)table->rows.items;
 	const uint32_t n = (uint32_t)table->rows.count;
@@ -898,7 +1074,10 @@ static void tree_finish(sm_table* table, const dd_string filter)
 		rows[i].marks = 0;
 		rows[i].parent = SM_NO_PARENT;
 	}
-	tree_link(table);
+	if (!tree_link(table))
+	{
+		return false;
+	}
 	/* A row's ancestors show with it: a climb ends at a row already shown, whose ancestors are. */
 	for (uint32_t i = 0; i < n; ++i)
 	{
@@ -919,38 +1098,49 @@ static void tree_finish(sm_table* table, const dd_string filter)
 		uint32_t* slot = (uint32_t*)sm_list_push(&table->arena, &table->shown);
 		if (slot == NULL)
 		{
-			break;
+			return false;
 		}
 		*slot = i;
 		rows[i].marks |= SM_MARK_LISTED;
 	}
-	sort_shown(table);
-	tree_order(table);
+	return sort_shown(table) && tree_order(table);
 }
 
+/* Sets the rows in view, sorted. Where the arena refuses what that takes, the table fails: none is in view, and failed
+   says so. A failed table stays failed until it is begun again. */
 void sm_table_finish(sm_table* table, const dd_string filter)
 {
+	bool listed = !table->failed && !table->arena.failed;
 	table->shown.count = 0;
-	if (table->tree && table->rows.count < SM_TREE_ROWS)
+	if (listed && table->rows.count != 0)
 	{
-		tree_finish(table, filter);
-	}
-	else
-	{
-		for (uint32_t i = 0; i < (uint32_t)table->rows.count; ++i)
+		if (table->tree && table->rows.count < SM_TREE_ROWS)
 		{
-			if (!row_matches(row_at(table, i), filter))
-			{
-				continue;
-			}
-			uint32_t* slot = (uint32_t*)sm_list_push(&table->arena, &table->shown);
-			if (slot == NULL)
-			{
-				break;
-			}
-			*slot = i;
+			listed = tree_finish(table, filter);
 		}
-		sort_shown(table);
+		else
+		{
+			for (uint32_t i = 0; listed && i < (uint32_t)table->rows.count; ++i)
+			{
+				if (!row_matches(row_at(table, i), filter))
+				{
+					continue;
+				}
+				uint32_t* slot = (uint32_t*)sm_list_push(&table->arena, &table->shown);
+				if (slot == NULL)
+				{
+					listed = false;
+					break;
+				}
+				*slot = i;
+			}
+			listed = listed && sort_shown(table);
+		}
+	}
+	if (!listed)
+	{
+		sm_table_fail(table);
+		return;
 	}
 	if (table->selected != 0 && !shown_contains(table, table->selected))
 	{

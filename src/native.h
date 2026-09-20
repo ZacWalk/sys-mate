@@ -79,7 +79,8 @@ enum
 	SM_PROCESS_HAS_IO = 2,
 	SM_PROCESS_HAS_GPU = 4,
 	SM_PROCESS_HAS_NETWORK = 8,
-	SM_PROCESS_HAS_MEMORY = 16
+	SM_PROCESS_HAS_MEMORY = 16,
+	SM_PROCESS_HAS_WORKING_SET = 32
 };
 
 typedef struct sm_socket_bytes
@@ -105,8 +106,9 @@ typedef struct sm_process
 	uint64_t created;
 	dd_string name;
 	dd_string path;
-	uint64_t working_set;  /* Total resident bytes, as reported by the agent. */
-	uint64_t memory_bytes; /* Processes column: private working set on Windows, resident size elsewhere. */
+	uint64_t working_set;  /* Total resident bytes, as reported by the agent; valid with SM_PROCESS_HAS_WORKING_SET. */
+	uint64_t memory_bytes; /* Processes column: private working set on Windows, resident size elsewhere; valid with
+	                          SM_PROCESS_HAS_MEMORY. */
 	uint64_t cpu_ns;
 	uint64_t io_bytes;
 	uint64_t network_bytes;       /* Windows: cumulative bytes observed by the trace */
@@ -396,6 +398,8 @@ typedef struct sm_lighting_device
 	bool supports_direction;
 	bool supports_random_color;
 	bool high_nibble_mode; /* true on 1D57:FA60 variants, false on 1D57:FA61 (Rapture Cobra) */
+	bool state_pending;    /* state is a placeholder: the device's first read has not finished */
+	bool busy;             /* the last apply was refused only because a request for the device was in flight */
 	sm_lighting_state state;
 } sm_lighting_device;
 
@@ -422,6 +426,10 @@ dd_string sm_lighting_mode_label(sm_lighting_protocol protocol, uint8_t code);
 const sm_rgb_color* sm_lighting_palette(size_t* count);
 bool sm_lighting_mode_is_off(sm_lighting_protocol protocol, uint8_t mode);
 bool sm_lighting_state_is_off(const sm_lighting_device* device, const sm_lighting_state* state);
+/* True when a draft made from before must be made again from after: before was a placeholder that after has replaced, or
+   the draft was never edited. An edit made to a state that was really read is kept. */
+bool sm_lighting_draft_outdated(const sm_lighting_device* before, const sm_lighting_device* after,
+                                const sm_lighting_state* draft);
 void sm_lighting_state_off(const sm_lighting_device* device, sm_lighting_state* state);
 void sm_lighting_state_solid(const sm_lighting_device* device, sm_lighting_state* state);
 
@@ -447,14 +455,20 @@ bool sm_xenta_decode_lighting_report(const uint8_t* report, size_t len, bool hig
 bool sm_rgb_fusion_build_reports(const sm_lighting_state* state,
                                  uint8_t out[SM_RGB_FUSION_REPORT_COUNT][SM_RGB_FUSION_REPORT_SIZE]);
 
-/* Platform lighting operations. Scan, poll, apply and stop on the same thread. */
+/* Platform lighting operations. Scan, poll, apply and stop on the same thread, the application's. Direct HID I/O and its
+   waits run on a background strand that initialize starts and stop ends; poll applies what it finished. */
+bool sm_lighting_initialize(const dd_allocator* alloc);
 bool sm_lighting_supported(void);
 dd_status sm_lighting_snapshot(dd_arena* arena, sm_lighting_slice* out);
-/* Advances OS-owned asynchronous discovery and writes without waiting. True when the listing changed. */
+/* Advances OS-owned asynchronous discovery and writes, and applies the background work finished, without waiting. True
+   when the listing or a device changed. */
 bool sm_lighting_poll(void);
+/* Has the next snapshot read every device's state again, as another app may have changed it. */
+void sm_lighting_rescan(void);
 void sm_lighting_stop(void);
-/* Returns null when applied or queued, else a literal error message. Updates status_text; CONNECTING means queued,
-   and state changes only after a write succeeds. */
+/* Returns null when applied or queued, else a literal error message. CONNECTING means queued: the state changes, and
+   the status says why, only once poll applies the result. A device with a change queued, or whose state is not yet read, refuses it and is
+   busy: the same change can be tried again. */
 const char* sm_lighting_apply(sm_lighting_device* device, const sm_lighting_state* state);
 
 #endif

@@ -1,7 +1,11 @@
 /* SysMate's Windows USB HID lighting backend: EVision V1 keyboards (e.g., SPC Gear GK530 Tournament,
    VID 0x0C45 PID 0x8508, UsagePage 0xFF1C Usage 0x0092), Xenta 1D57 wireless mice (e.g., Rapture Cobra Wireless,
    VID 0x1D57 PID 0xFA61, UsagePage 0x000B), and Gigabyte RGB Fusion motherboard controllers. Never opens Sonix ISP
-   bootloader interfaces (MI_00). Zero C runtime allocations: fixed stack buffers and caller arenas only. */
+   bootloader interfaces (MI_00). Zero C runtime allocations: fixed stack buffers and caller arenas only.
+
+   The UI thread enumerates devices and reads their descriptors, which return at once. Every feature report, and every
+   wait those reports make, runs on a background strand: a read or an apply is a request with a number, its result is
+   applied by poll only while that number is still the device's latest, and a failure is the status the device shows. */
 
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -10,6 +14,9 @@
 #endif
 
 #include "native_internal.h"
+
+#include "libdesktop/sys/atomic.h"
+#include "libdesktop/sys/tasks.h"
 
 #include <windows.h>
 #include <setupapi.h>
@@ -40,18 +47,80 @@ enum
 
 	SM_HID_PATH_CHARS = 512,
 	SM_HID_DETAIL_BYTES = 2048,
-	SM_HID_FEATURE_MAX = 512
+	SM_HID_FEATURE_MAX = 512,
+	SM_HID_JOBS = 8 /* requests queued or running at once: one past them is refused */,
+	SM_HID_RETRY_MS = 2000 /* a read that could not be made is tried again no sooner than this after it began */
 };
 
-typedef struct sm_rgb_fusion_applied
+typedef enum sm_hid_op
 {
-	uint64_t path_key;
-	sm_lighting_state state;
-} sm_rgb_fusion_applied;
+	SM_HID_NONE = 0,
+	SM_HID_READ,
+	SM_HID_APPLY
+} sm_hid_op;
 
-/* No color readback: remember a bounded number of successful requests in this process only. */
-static sm_rgb_fusion_applied fusion_applied[8];
-static size_t fusion_replace;
+/* What a request asks of a device: plain values copied when it is made, never a string an arena owns. */
+typedef struct sm_hid_request
+{
+	sm_hid_op op;
+	uint32_t protocol; /* sm_lighting_protocol */
+	uint16_t vendor_id;
+	uint16_t product_id;
+	bool high_nibble_mode;
+	sm_lighting_state state; /* what an apply sets */
+	wchar_t path[SM_HID_PATH_CHARS];
+} sm_hid_request;
+
+/* What the worker answers: the state the device holds afterwards, whether a readback gave it, and the literal reason a
+   request failed, or null. */
+typedef struct sm_hid_outcome
+{
+	sm_lighting_state state;
+	bool high_nibble_mode;
+	bool verified;
+	const char* error;
+} sm_hid_outcome;
+
+/* A request in a slot. The UI thread fills request and clears ready; the worker writes outcome, then sets ready with
+   sys_atomic, so the UI thread reads outcome only once it sees ready. */
+typedef struct sm_hid_job
+{
+	uint32_t ready;
+	bool queued;
+	uint64_t key;
+	uint64_t number;
+	sm_hid_request request;
+	sm_hid_outcome outcome;
+} sm_hid_job;
+
+/* What the backend knows of one device, from its latest completed request. Only the UI thread reads or writes it. */
+typedef struct sm_hid_device
+{
+	uint64_t key;
+	sm_hid_op pending; /* the request not yet completed, or none */
+	bool known;        /* state came from the device, or was applied to it */
+	bool tried;        /* a request for the device has completed, whatever came of it */
+	bool stale;        /* a rescan asked for a known state to be read again */
+	bool failed;       /* the last request for the device failed: status says why */
+	bool high_nibble_mode;
+	uint64_t retry_at; /* GetTickCount64 from which a device not known may be read again */
+	sm_lighting_state state;
+	const char* status;
+} sm_hid_device;
+
+static struct
+{
+	const dd_allocator* alloc;
+	sys_tasks* tasks;
+	sys_strand strand;
+	sys_queue queue;
+	sys_queue* queues[1];
+	sys_task items[SM_HID_JOBS];
+	sm_hid_job jobs[SM_HID_JOBS];
+	sm_currency currency; /* each device's latest request number */
+	sm_hid_device devices[SM_CURRENCY_KEYS];
+	size_t device_count;
+} hid;
 
 static size_t wide_len(const wchar_t* text, const size_t capacity)
 {
@@ -206,7 +275,7 @@ static bool evision_exchange(const HANDLE handle, const uint8_t request[SM_EVISI
 	return false;
 }
 
-static bool read_evision_state(const wchar_t* path, sm_lighting_state* state_out)
+static bool read_evision_state(const wchar_t* path, sm_lighting_state* state_out, const char** error_out)
 {
 	const HANDLE handle = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
 	                                  OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
@@ -216,6 +285,7 @@ static bool read_evision_state(const wchar_t* path, sm_lighting_state* state_out
 	bool ok;
 	if (handle == INVALID_HANDLE_VALUE)
 	{
+		*error_out = "Could not open keyboard HID interface.";
 		return false;
 	}
 	sm_evision_build_packet(0x05, 0, 8, NULL, 0, req);
@@ -229,9 +299,8 @@ static bool read_evision_state(const wchar_t* path, sm_lighting_state* state_out
 	return true;
 }
 
-static const char* apply_evision_device(sm_lighting_device* device, const sm_lighting_state* state)
+static void apply_evision(const sm_hid_request* request, sm_hid_outcome* out)
 {
-	wchar_t wpath[SM_HID_PATH_CHARS];
 	HANDLE handle;
 	uint8_t pkt[SM_EVISION_PACKET_SIZE];
 	uint8_t reply[SM_EVISION_PACKET_SIZE];
@@ -239,70 +308,67 @@ static const char* apply_evision_device(sm_lighting_device* device, const sm_lig
 	const char* err = NULL;
 	const char* ignored = NULL;
 
-	if (!utf8_to_wide_buf(device->transport_path, wpath, SM_HID_PATH_CHARS))
-	{
-		return "Device transport path is invalid.";
-	}
-	handle = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
-	                     FILE_FLAG_OVERLAPPED, NULL);
+	handle = CreateFileW(request->path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+	                     OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
 	if (handle == INVALID_HANDLE_VALUE)
 	{
-		return "Could not open keyboard HID interface.";
+		out->error = "Could not open keyboard HID interface.";
+		return;
 	}
 
 	sm_evision_build_packet(0x01, 0, 0, NULL, 0, pkt);
 	if (!evision_exchange(handle, pkt, reply, &err))
 	{
 		CloseHandle(handle);
-		return err;
+		out->error = err;
+		return;
 	}
 
-	if (state->mode == SM_EVISION_MODE_CUSTOM && state->brightness > 0)
+	if (request->state.mode == SM_EVISION_MODE_CUSTOM && request->state.brightness > 0)
 	{
 		size_t c;
 		for (c = 0; c < SM_EVISION_CUSTOM_CHUNKS; ++c)
 		{
-			sm_evision_build_custom_fill_packet(state->color, c, pkt);
+			sm_evision_build_custom_fill_packet(request->state.color, c, pkt);
 			if (!evision_exchange(handle, pkt, reply, &err))
 			{
 				sm_evision_build_packet(0x02, 0, 0, NULL, 0, pkt);
 				(void)evision_exchange(handle, pkt, reply, &ignored);
 				CloseHandle(handle);
-				return err;
+				out->error = err;
+				return;
 			}
 		}
 	}
 
-	sm_evision_encode_config(state, encoded);
+	sm_evision_encode_config(&request->state, encoded);
 	sm_evision_build_packet(0x06, 0, SM_EVISION_CONFIG_SIZE, encoded, sizeof encoded, pkt);
 	if (!evision_exchange(handle, pkt, reply, &err))
 	{
 		sm_evision_build_packet(0x02, 0, 0, NULL, 0, pkt);
 		(void)evision_exchange(handle, pkt, reply, &ignored);
 		CloseHandle(handle);
-		return err;
+		out->error = err;
+		return;
 	}
 
 	sm_evision_build_packet(0x02, 0, 0, NULL, 0, pkt);
 	if (!evision_exchange(handle, pkt, reply, &err))
 	{
 		CloseHandle(handle);
-		return err;
+		out->error = err;
+		return;
 	}
 
 	/* Read back active register block to verify the keyboard stored our update. */
 	sm_evision_build_packet(0x05, 0, 8, NULL, 0, pkt);
+	out->state = request->state;
 	if (evision_exchange(handle, pkt, reply, &ignored))
 	{
-		device->state = sm_evision_decode_config(reply + 8, SM_EVISION_CONFIG_SIZE);
-	}
-	else
-	{
-		device->state = *state;
+		out->state = sm_evision_decode_config(reply + 8, SM_EVISION_CONFIG_SIZE);
+		out->verified = true;
 	}
 	CloseHandle(handle);
-	device->status_text = dd_string_cstr("Applied");
-	return NULL;
 }
 
 static bool xenta_read_lighting_raw(const HANDLE handle, const size_t feature_len,
@@ -376,10 +442,37 @@ static bool query_feature_length(const HANDLE handle, size_t* feature_len_out)
 	return *feature_len_out > 0;
 }
 
-static const char* apply_xenta_device(sm_lighting_device* device, const sm_lighting_state* state)
+static void read_xenta(const sm_hid_request* request, sm_hid_outcome* out)
 {
-	wchar_t wpath[SM_HID_PATH_CHARS];
-	HANDLE handle;
+	const HANDLE handle = CreateFileW(request->path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+	                                  NULL, OPEN_EXISTING, 0, NULL);
+	size_t feature_len = 0;
+	uint8_t raw[SM_XENTA_LIGHT_REPORT_SIZE];
+	const char* read_err = NULL;
+	bool high_nibble = request->high_nibble_mode;
+	out->high_nibble_mode = high_nibble;
+	if (handle == INVALID_HANDLE_VALUE)
+	{
+		out->error = "Could not open mouse HID interface.";
+		return;
+	}
+	memset(raw, 0, sizeof raw);
+	if (query_feature_length(handle, &feature_len) && xenta_read_lighting_raw(handle, feature_len, raw, &read_err))
+	{
+		if (raw[3] > 0x0Fu && (raw[3] & 0x0Fu) == 0)
+		{
+			high_nibble = true;
+		}
+		out->high_nibble_mode = high_nibble;
+		out->verified = sm_xenta_decode_lighting_report(raw, sizeof raw, high_nibble, &out->state);
+	}
+	CloseHandle(handle);
+}
+
+static void apply_xenta(const sm_hid_request* request, sm_hid_outcome* out)
+{
+	const HANDLE handle = CreateFileW(request->path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+	                                  NULL, OPEN_EXISTING, 0, NULL);
 	size_t feature_len = 0;
 	uint8_t base_raw[SM_XENTA_LIGHT_REPORT_SIZE];
 	uint8_t report[SM_XENTA_LIGHT_REPORT_SIZE];
@@ -389,53 +482,47 @@ static const char* apply_xenta_device(sm_lighting_device* device, const sm_light
 	bool has_base;
 	sm_lighting_state verified;
 
-	if (!utf8_to_wide_buf(device->transport_path, wpath, SM_HID_PATH_CHARS))
-	{
-		return "Device transport path is invalid.";
-	}
-	handle = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
-	                     0, NULL);
+	out->high_nibble_mode = request->high_nibble_mode;
+	out->state = request->state;
 	if (handle == INVALID_HANDLE_VALUE)
 	{
-		return "Could not open mouse HID interface.";
+		out->error = "Could not open mouse HID interface.";
+		return;
 	}
 
 	if (!query_feature_length(handle, &feature_len) || feature_len < SM_XENTA_LIGHT_REPORT_SIZE ||
 	    feature_len > sizeof wire)
 	{
 		CloseHandle(handle);
-		return "Could not read mouse HID feature capabilities.";
+		out->error = "Could not read mouse HID feature capabilities.";
+		return;
 	}
 
 	/* Read-modify-write so onboard sleep and debounce timers stay untouched. */
 	memset(base_raw, 0, sizeof base_raw);
 	has_base = xenta_read_lighting_raw(handle, feature_len, base_raw, &read_err);
-	sm_xenta_build_lighting_report(state, has_base ? base_raw : NULL, has_base ? sizeof base_raw : 0,
-	                               device->high_nibble_mode, report);
+	sm_xenta_build_lighting_report(&request->state, has_base ? base_raw : NULL, has_base ? sizeof base_raw : 0,
+	                               request->high_nibble_mode, report);
 
 	memset(wire, 0, feature_len);
 	memcpy(wire, report, sizeof report);
 	if (!HidD_SetFeature(handle, wire, (ULONG)feature_len))
 	{
 		CloseHandle(handle);
-		return "Could not write mouse lighting report.";
+		out->error = "Could not write mouse lighting report.";
+		return;
 	}
 
 	Sleep(80);
 	memset(verify_raw, 0, sizeof verify_raw);
 	memset(&verified, 0, sizeof verified);
 	if (xenta_read_lighting_raw(handle, feature_len, verify_raw, &read_err) &&
-	    sm_xenta_decode_lighting_report(verify_raw, sizeof verify_raw, device->high_nibble_mode, &verified))
+	    sm_xenta_decode_lighting_report(verify_raw, sizeof verify_raw, request->high_nibble_mode, &verified))
 	{
-		device->state = verified;
-	}
-	else
-	{
-		device->state = *state;
+		out->state = verified;
+		out->verified = true;
 	}
 	CloseHandle(handle);
-	device->status_text = dd_string_cstr("Applied");
-	return NULL;
 }
 
 static bool is_rgb_fusion(const HIDD_ATTRIBUTES* attrs, const HIDP_CAPS* caps, PHIDP_PREPARSED_DATA preparsed)
@@ -449,26 +536,14 @@ static bool is_rgb_fusion(const HIDD_ATTRIBUTES* attrs, const HIDP_CAPS* caps, P
 	           HIDP_STATUS_SUCCESS;
 }
 
-static sm_rgb_fusion_applied* find_fusion_applied(const uint64_t path_key)
-{
-	for (size_t i = 0; i < ARRAYSIZE(fusion_applied); ++i)
-	{
-		if (fusion_applied[i].path_key == path_key)
-		{
-			return &fusion_applied[i];
-		}
-	}
-	return NULL;
-}
-
-static const char* write_rgb_fusion(const HANDLE handle, const sm_lighting_device* device,
+static const char* write_rgb_fusion(const HANDLE handle, const sm_hid_request* request,
                                     uint8_t reports[SM_RGB_FUSION_REPORT_COUNT][SM_RGB_FUSION_REPORT_SIZE])
 {
 	HIDD_ATTRIBUTES attrs = {.Size = sizeof attrs};
 	PHIDP_PREPARSED_DATA preparsed = NULL;
 	HIDP_CAPS caps = {0};
-	if (!HidD_GetAttributes(handle, &attrs) || attrs.VendorID != device->vendor_id ||
-	    attrs.ProductID != device->product_id || !HidD_GetPreparsedData(handle, &preparsed) || preparsed == NULL)
+	if (!HidD_GetAttributes(handle, &attrs) || attrs.VendorID != request->vendor_id ||
+	    attrs.ProductID != request->product_id || !HidD_GetPreparsedData(handle, &preparsed) || preparsed == NULL)
 	{
 		return "RGB Fusion controller changed or is no longer available. Rescan lighting devices.";
 	}
@@ -490,42 +565,239 @@ static const char* write_rgb_fusion(const HANDLE handle, const sm_lighting_devic
 	return NULL;
 }
 
-static const char* apply_rgb_fusion(sm_lighting_device* device, const sm_lighting_state* state)
+static void apply_fusion(const sm_hid_request* request, sm_hid_outcome* out)
 {
-	wchar_t path[SM_HID_PATH_CHARS];
 	uint8_t reports[SM_RGB_FUSION_REPORT_COUNT][SM_RGB_FUSION_REPORT_SIZE];
-	if (!sm_rgb_fusion_build_reports(state, reports))
+	if (!sm_rgb_fusion_build_reports(&request->state, reports))
 	{
-		return "RGB Fusion supports only solid color, off and brightness from 0 to 100.";
+		out->error = "RGB Fusion supports only solid color, off and brightness from 0 to 100.";
+		return;
 	}
-	if (!utf8_to_wide_buf(device->transport_path, path, ARRAYSIZE(path)))
-	{
-		return "RGB Fusion device path is invalid.";
-	}
-	const HANDLE handle = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0,
-	                                  NULL);
+	const HANDLE handle = CreateFileW(request->path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+	                                  OPEN_EXISTING, 0, NULL);
 	if (handle == INVALID_HANDLE_VALUE)
 	{
-		return "Could not open the RGB Fusion controller for lighting control.";
+		out->error = "Could not open the RGB Fusion controller for lighting control.";
+		return;
 	}
-	const char* error = write_rgb_fusion(handle, device, reports);
+	out->error = write_rgb_fusion(handle, request, reports);
 	CloseHandle(handle);
-	if (error != NULL)
+	/* There is no color readback: the state written is the state held. */
+	out->state = request->state;
+}
+
+/* ---- The background strand: the worker's side, which may wait; the UI thread's side follows --------------------------- */
+
+static void execute_hid(const sm_hid_request* request, sm_hid_outcome* out)
+{
+	memset(out, 0, sizeof *out);
+	out->state = request->state;
+	out->high_nibble_mode = request->high_nibble_mode;
+	switch ((sm_lighting_protocol)request->protocol)
 	{
-		return error;
+	case SM_LIGHTING_EVISION_V1:
+		if (request->op == SM_HID_READ)
+		{
+			sm_lighting_state state;
+			memset(&state, 0, sizeof state);
+			out->verified = read_evision_state(request->path, &state, &out->error);
+			if (out->verified)
+			{
+				out->state = state;
+			}
+		}
+		else
+		{
+			apply_evision(request, out);
+		}
+		break;
+	case SM_LIGHTING_XENTA_1D57:
+		if (request->op == SM_HID_READ)
+		{
+			read_xenta(request, out);
+		}
+		else
+		{
+			apply_xenta(request, out);
+		}
+		break;
+	case SM_LIGHTING_RGB_FUSION:
+		if (request->op == SM_HID_APPLY)
+		{
+			apply_fusion(request, out);
+		}
+		break;
+	case SM_LIGHTING_LAMP_ARRAY: out->error = "Windows lighting devices are not HID requests."; break;
 	}
-	const uint64_t path_key = sm_identity(device->transport_path);
-	sm_rgb_fusion_applied* applied = find_fusion_applied(path_key);
-	if (applied == NULL)
+}
+
+/* Runs on the strand: the payload is the slot the request waits in. Only the outcome and ready are written here. */
+static void run_hid_job(void* ctx, dd_view_u8 payload)
+{
+	sm_hid_job* job;
+	(void)ctx;
+	if (payload.p == NULL || payload.len != 1 || payload.p[0] >= SM_HID_JOBS)
 	{
-		applied = &fusion_applied[fusion_replace];
-		fusion_replace = (fusion_replace + 1) % ARRAYSIZE(fusion_applied);
+		return;
 	}
-	*applied = (sm_rgb_fusion_applied){.path_key = path_key, .state = *state};
-	device->state = *state;
-	device->control = SM_LIGHTING_READY;
-	device->status_text = dd_string_cstr("Applied (color not read)");
+	job = &hid.jobs[payload.p[0]];
+	execute_hid(&job->request, &job->outcome);
+	sys_atomic_store_u32(&job->ready, 1);
+}
+
+/* ---- The UI thread's side: what the backend keeps of each device, and the requests made for it ---------------------- */
+
+static sm_hid_device* hid_device_for(const uint64_t key, const bool add)
+{
+	for (size_t i = 0; i < hid.device_count; ++i)
+	{
+		if (hid.devices[i].key == key)
+		{
+			return &hid.devices[i];
+		}
+	}
+	if (!add || hid.device_count == ARRAYSIZE(hid.devices))
+	{
+		return NULL;
+	}
+	sm_hid_device* device = &hid.devices[hid.device_count++];
+	memset(device, 0, sizeof *device);
+	device->key = key;
+	device->status = "";
+	return device;
+}
+
+/* The request for op on the device dev describes, from its own path and what the backend keeps of it. False where the
+   path cannot be read as UTF-16. */
+static bool hid_request(sm_hid_request* request, const sm_lighting_device* dev, const sm_hid_device* device,
+                        const sm_hid_op op)
+{
+	memset(request, 0, sizeof *request);
+	request->op = op;
+	request->protocol = (uint32_t)dev->protocol;
+	request->vendor_id = dev->vendor_id;
+	request->product_id = dev->product_id;
+	request->high_nibble_mode = device->high_nibble_mode;
+	request->state = device->state;
+	return utf8_to_wide_buf(dev->transport_path, request->path, SM_HID_PATH_CHARS);
+}
+
+/* Records why a request could not be queued for its device, so the device shows that reason, and returns it. */
+static const char* refuse(sm_hid_device* device, const char* reason)
+{
+	device->failed = true;
+	device->status = reason;
+	return reason;
+}
+
+/* Queues request for its device, which makes it the device's latest: a result for an older request is then stale, and
+   is dropped. Null when queued, else the literal reason, which the device shows. */
+static const char* hid_queue(const sm_hid_request* request, sm_hid_device* device)
+{
+	size_t slot = 0;
+	uint64_t number = 0;
+	uint8_t index;
+	sm_hid_job* job;
+	if (hid.tasks == NULL)
+	{
+		return refuse(device, "Lighting control is not running.");
+	}
+	while (slot < SM_HID_JOBS && hid.jobs[slot].queued)
+	{
+		++slot;
+	}
+	if (slot == SM_HID_JOBS)
+	{
+		return refuse(device, "Lighting is busy with other devices. Try again.");
+	}
+	if (!sm_currency_next(&hid.currency, device->key, &number))
+	{
+		return refuse(device, "Too many RGB devices to track.");
+	}
+	job = &hid.jobs[slot];
+	job->queued = true;
+	job->ready = 0;
+	job->key = device->key;
+	job->number = number;
+	job->request = *request;
+	index = (uint8_t)slot;
+	device->pending = request->op;
+	if (sys_queue_post(&hid.queue, run_hid_job, NULL, dd_view_u8_make(&index, 1)) != DD_OK)
+	{
+		job->queued = false;
+		device->pending = SM_HID_NONE;
+		return refuse(device, "Could not start the lighting change. Rescan lighting devices.");
+	}
 	return NULL;
+}
+
+/* True while the device's first read is in flight: its state is a placeholder. A device that never answers counts as read
+   once it has been asked, so its later reads do not refuse changes. */
+static bool hid_first_read(const sm_hid_device* device)
+{
+	return device->pending == SM_HID_READ && !device->known && !device->tried;
+}
+
+/* A device's row from what the backend keeps: a request in flight, a failure, or the state a request last read. */
+static void hid_describe(sm_lighting_device* dev, const sm_hid_device* device)
+{
+	dev->state = device->state;
+	dev->high_nibble_mode = device->high_nibble_mode;
+	dev->state_pending = hid_first_read(device);
+	if (device->pending == SM_HID_APPLY)
+	{
+		dev->control = SM_LIGHTING_CONNECTING;
+		dev->status_text = dd_string_cstr("Applying lighting...");
+	}
+	else if (device->pending == SM_HID_READ)
+	{
+		dev->control = SM_LIGHTING_DISCOVERED;
+		dev->status_text = dd_string_cstr("Reading device state...");
+	}
+	else if (device->failed)
+	{
+		dev->control = SM_LIGHTING_UNAVAILABLE;
+		dev->status_text = dd_string_cstr(device->status);
+	}
+	else
+	{
+		dev->control = device->known ? SM_LIGHTING_READY : SM_LIGHTING_DISCOVERED;
+		dev->status_text = dd_string_cstr(device->status);
+	}
+}
+
+/* Fills dev from the backend. A device whose state is not known, with no request for it pending, is asked to read it
+   when read is set, and again after a failed read once SM_HID_RETRY_MS has passed; a known one is asked again after a
+   rescan. The listing shows "Reading device state..." until the answer arrives, never a wait. */
+static void hid_snapshot(sm_lighting_device* dev, const bool read)
+{
+	const uint64_t key = sm_identity(dev->transport_path);
+	sm_hid_device* device = hid_device_for(key, false);
+	if (device == NULL)
+	{
+		device = hid_device_for(key, true);
+		if (device == NULL)
+		{
+			dev->control = SM_LIGHTING_DISCOVERED;
+			dev->status_text = dd_string_cstr("Not read");
+			return;
+		}
+		device->state = dev->state;
+		device->high_nibble_mode = dev->high_nibble_mode;
+		device->status = dev->protocol == SM_LIGHTING_RGB_FUSION ? "Color not read" : "Not read";
+	}
+	const bool wanted = device->known ? device->stale : GetTickCount64() >= device->retry_at;
+	if (read && wanted && device->pending == SM_HID_NONE)
+	{
+		sm_hid_request request;
+		device->stale = false;
+		device->retry_at = GetTickCount64() + SM_HID_RETRY_MS;
+		if (hid_request(&request, dev, device, SM_HID_READ))
+		{
+			(void)hid_queue(&request, device);
+		}
+	}
+	hid_describe(dev, device);
 }
 
 static bool add_rgb_fusion(dd_arena* arena, sm_list* devices, const wchar_t* path, const HIDD_ATTRIBUTES* attrs)
@@ -551,13 +823,8 @@ static bool add_rgb_fusion(dd_arena* arena, sm_list* devices, const wchar_t* pat
 	dev->vendor_id = attrs->VendorID;
 	dev->product_id = attrs->ProductID;
 	dev->max_brightness = 100;
-	const sm_rgb_fusion_applied* applied = find_fusion_applied(path_key);
-	dev->state = applied != NULL ? applied->state
-	                             : (sm_lighting_state){.mode = SM_LIGHTING_SOLID_STATIC,
-	                                                   .color = {0, 180, 255, 0},
-	                                                   .brightness = 100};
-	dev->control = applied != NULL ? SM_LIGHTING_READY : SM_LIGHTING_DISCOVERED;
-	dev->status_text = applied != NULL ? dd_string_cstr("Applied (color not read)") : dd_string_cstr("Color not read");
+	dev->state = (sm_lighting_state){.mode = SM_LIGHTING_SOLID_STATIC, .color = {0, 180, 255, 0}, .brightness = 100};
+	hid_snapshot(dev, false);
 	return true;
 }
 
@@ -718,9 +985,7 @@ dd_status sm_lighting_snapshot(dd_arena* arena, sm_lighting_slice* out)
 					dev->vendor_label = dd_string_cstr("EVision / Sonix");
 				}
 
-				dev->status_text = read_evision_state(detail->DevicePath, &dev->state)
-				                       ? dd_string_cstr("Connected")
-				                       : dd_string_cstr("Connected (default state)");
+				hid_snapshot(dev, true);
 			}
 			CloseHandle(probe);
 			continue;
@@ -733,10 +998,6 @@ dd_status sm_lighting_snapshot(dd_arena* arena, sm_lighting_slice* out)
 			sm_lighting_device* dev = (sm_lighting_device*)sm_list_push(arena, &list);
 			if (dev != NULL)
 			{
-				HANDLE rw;
-				uint8_t raw[SM_XENTA_LIGHT_REPORT_SIZE];
-				const char* read_err = NULL;
-
 				(void)snprintf(id_buf, sizeof id_buf, "%04X:%04X:%" PRIu32, (unsigned)attrs.VendorID,
 				               (unsigned)attrs.ProductID, xenta_index++);
 				dev->id = sm_text(arena, id_buf);
@@ -767,25 +1028,7 @@ dd_status sm_lighting_snapshot(dd_arena* arena, sm_lighting_slice* out)
 					dev->vendor_label = dd_string_cstr("Xenta 1D57");
 				}
 
-				dev->status_text = dd_string_cstr("Connected (default state)");
-				rw = CreateFileW(detail->DevicePath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-				                 NULL, OPEN_EXISTING, 0, NULL);
-				if (rw != INVALID_HANDLE_VALUE)
-				{
-					memset(raw, 0, sizeof raw);
-					if (xenta_read_lighting_raw(rw, caps.FeatureReportByteLength, raw, &read_err))
-					{
-						if (raw[3] > 0x0Fu && (raw[3] & 0x0Fu) == 0)
-						{
-							dev->high_nibble_mode = true;
-						}
-						if (sm_xenta_decode_lighting_report(raw, sizeof raw, dev->high_nibble_mode, &dev->state))
-						{
-							dev->status_text = dd_string_cstr("Connected");
-						}
-					}
-					CloseHandle(rw);
-				}
+				hid_snapshot(dev, true);
 			}
 		}
 
@@ -809,17 +1052,59 @@ dd_status sm_lighting_snapshot(dd_arena* arena, sm_lighting_slice* out)
 	return DD_OK;
 }
 
+/* Queues a change for an HID device. The state changes, and the status says why, once poll applies the result. */
+static const char* hid_apply(sm_lighting_device* device, const sm_lighting_state* state)
+{
+	uint8_t reports[SM_RGB_FUSION_REPORT_COUNT][SM_RGB_FUSION_REPORT_SIZE];
+	sm_hid_device* entry;
+	sm_hid_request request;
+	const char* error;
+	if (device->protocol == SM_LIGHTING_RGB_FUSION && !sm_rgb_fusion_build_reports(state, reports))
+	{
+		return "RGB Fusion supports only solid color, off and brightness from 0 to 100.";
+	}
+	entry = hid_device_for(sm_identity(device->transport_path), true);
+	if (entry == NULL)
+	{
+		return "Too many RGB devices to track.";
+	}
+	if (hid_first_read(entry))
+	{
+		device->busy = true;
+		return "Still reading this device's state. Try again.";
+	}
+	if (entry->pending == SM_HID_APPLY)
+	{
+		device->busy = true;
+		return "A lighting change for this device is already pending.";
+	}
+	if (!hid_request(&request, device, entry, SM_HID_APPLY))
+	{
+		return "Device transport path is invalid.";
+	}
+	request.state = *state;
+	error = hid_queue(&request, entry);
+	if (error != NULL)
+	{
+		return error;
+	}
+	device->control = SM_LIGHTING_CONNECTING;
+	device->status_text = dd_string_cstr("Applying lighting...");
+	return NULL;
+}
+
 const char* sm_lighting_apply(sm_lighting_device* device, const sm_lighting_state* state)
 {
 	if (device == NULL || state == NULL || device->transport_path.len == 0)
 	{
 		return "Device transport path is unavailable.";
 	}
+	device->busy = false;
 	switch (device->protocol)
 	{
-	case SM_LIGHTING_EVISION_V1: return apply_evision_device(device, state);
-	case SM_LIGHTING_XENTA_1D57: return apply_xenta_device(device, state);
-	case SM_LIGHTING_RGB_FUSION: return apply_rgb_fusion(device, state);
+	case SM_LIGHTING_EVISION_V1:
+	case SM_LIGHTING_XENTA_1D57:
+	case SM_LIGHTING_RGB_FUSION: return hid_apply(device, state);
 	case SM_LIGHTING_LAMP_ARRAY:
 	{
 		wchar_t path[SM_HID_PATH_CHARS];
@@ -831,4 +1116,116 @@ const char* sm_lighting_apply(sm_lighting_device* device, const sm_lighting_stat
 	}
 	}
 	return "Unsupported lighting device protocol.";
+}
+
+/* Applies a finished request to its device, if the request is still the device's latest: an older one is stale, and
+   dropped. True when the device's listing changed. */
+static bool hid_finish(const sm_hid_job* job)
+{
+	sm_hid_device* device = hid_device_for(job->key, false);
+	const sm_hid_outcome* outcome = &job->outcome;
+	if (device == NULL || !sm_currency_is_latest(&hid.currency, job->key, job->number))
+	{
+		return false;
+	}
+	device->pending = SM_HID_NONE;
+	device->tried = true;
+	device->high_nibble_mode = outcome->high_nibble_mode;
+	if (job->request.op == SM_HID_READ && !outcome->verified)
+	{
+		device->retry_at = GetTickCount64() + SM_HID_RETRY_MS;
+	}
+	if (outcome->error != NULL)
+	{
+		device->failed = true;
+		device->status = outcome->error;
+	}
+	else if (job->request.op == SM_HID_READ)
+	{
+		if (outcome->verified)
+		{
+			device->known = true;
+			device->state = outcome->state;
+		}
+		device->failed = false;
+		device->status = outcome->verified ? "Connected" : "Connected (default state)";
+	}
+	else
+	{
+		device->known = true;
+		device->stale = false;
+		device->state = outcome->state;
+		device->failed = false;
+		device->status = job->request.protocol == SM_LIGHTING_RGB_FUSION ? "Applied (color not read)" : "Applied";
+	}
+	return true;
+}
+
+static bool poll_hid(void)
+{
+	bool changed = false;
+	for (size_t i = 0; i < SM_HID_JOBS; ++i)
+	{
+		sm_hid_job* job = &hid.jobs[i];
+		if (!job->queued || sys_atomic_load_u32(&job->ready) == 0)
+		{
+			continue;
+		}
+		const bool applied = hid_finish(job);
+		changed = changed || applied;
+		job->queued = false;
+		sys_atomic_store_u32(&job->ready, 0);
+	}
+	return changed;
+}
+
+bool sm_lighting_initialize(const dd_allocator* alloc)
+{
+	const sys_tasks_config config = {.threads = 1, .max_strands = 1};
+	const sys_strand_options options = {.priority = SYS_PRIORITY_BACKGROUND, .max_concurrency = 1};
+	if (hid.tasks != NULL)
+	{
+		return true;
+	}
+	if (sys_tasks_create(&config, alloc, &hid.tasks, NULL) != DD_OK)
+	{
+		hid.tasks = NULL;
+		return false;
+	}
+	hid.alloc = alloc;
+	sys_queue_init(&hid.queue, hid.tasks, (sys_task_slice){hid.items, SM_HID_JOBS});
+	hid.queues[0] = &hid.queue;
+	if (sys_strand_start(hid.tasks, (sys_queue_list){hid.queues, 1}, &options, &hid.strand) != DD_OK)
+	{
+		sys_tasks_destroy(hid.tasks, alloc);
+		hid.tasks = NULL;
+		return false;
+	}
+	return true;
+}
+
+bool sm_lighting_poll(void)
+{
+	const bool hid_changed = poll_hid();
+	const bool lamp_changed = sm_win_lamp_poll();
+	return hid_changed || lamp_changed;
+}
+
+void sm_lighting_rescan(void)
+{
+	for (size_t i = 0; i < hid.device_count; ++i)
+	{
+		hid.devices[i].stale = true;
+	}
+}
+
+void sm_lighting_stop(void)
+{
+	if (hid.tasks != NULL)
+	{
+		sys_strand_stop(&hid.strand);
+		sys_tasks_destroy(hid.tasks, hid.alloc);
+	}
+	memset(&hid, 0, sizeof hid);
+	sm_win_lamp_stop();
 }

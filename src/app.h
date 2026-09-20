@@ -23,6 +23,7 @@ enum
 	SM_CHARTS = 6,
 	SM_HISTORY = 60,
 	SM_APP_ICON_SIZE = 120,
+	SM_LIGHTING_WAITING = 32,
 	SM_MIN_WIDTH = 800, /* a list tab's bar: its filter and four buttons */
 	SM_MIN_HEIGHT = 464,
 	SM_SAMPLE_MS = 1000, /* the performance and process sample period */
@@ -358,7 +359,7 @@ typedef enum sm_ask
 typedef struct sm_question
 {
 	uint32_t ask; /* sm_ask */
-	uint32_t reserved;
+	uint32_t cut; /* bit n set: text[n] was cut short to fit */
 	sm_process process;
 	sm_window window;
 	uint8_t text[2][512];
@@ -425,6 +426,8 @@ typedef struct sm_app
 	bool lighting_has_draft;
 	sm_reactive_source lighting_reactive;
 	int lighting_last_band;
+	uint64_t lighting_waiting[SM_LIGHTING_WAITING]; /* devices that were busy when the band was sent, to try again */
+	size_t lighting_waiting_count;
 	char lighting_status[SM_TEXT_BYTES];
 
 	const sm_hardware* hardware;
@@ -480,8 +483,9 @@ sm_table* sm_tab_table(sm_app* a, sm_tab tab);
 sm_expansion* sm_tree_of(sm_app* a, const sm_table* t);
 
 /* One listing into a table of the caller's, which it begins and the caller frees: from the system, or from the
-   fixtures, every row shown in the order read. False where the system's could not be read. The agent's tools read
-   their lists so, and the window's lists stay as they are. */
+   fixtures, every row shown in the order read. False where the system's could not be read, or the table's arena
+   refused a row: the table is then failed, and none of its rows are shown. The agent's tools read their lists so, and
+   the window's lists stay as they are. */
 bool sm_read_listing(sm_app* a, sm_listing listing, uint32_t pid, sm_table* t);
 
 /* Each list made again: from the system, or from the fixtures. A refresh keeps the sort and the selection where the
@@ -554,13 +558,9 @@ dd_string sm_title(const sm_app* a, dd_arena* arena);
 dd_status sm_views_open(sm_app* a, ui_window* w);
 /* The lists of a tab bound again after a refresh, and its empty texts and buttons with them. */
 void sm_views_rebind(sm_app* a, sm_tab tab);
-/* The individual lists, bound again. */
-void sm_views_rebind_processes(sm_app* a);
+/* One list (by its control id) bound again: its rows, selection, tree state and empty text. */
+void sm_views_rebind_list(sm_app* a, uint32_t id);
 void sm_views_process_network_status(sm_app* a, const dd_error* error);
-void sm_views_rebind_modules(sm_app* a);
-void sm_views_rebind_windows(sm_app* a);
-void sm_views_rebind_properties(sm_app* a);
-void sm_views_rebind_lighting(sm_app* a);
 void sm_views_sync_lighting(sm_app* a);
 /* The cards and charts after a sample. */
 void sm_views_sampled(sm_app* a);
@@ -568,8 +568,6 @@ void sm_views_sampled(sm_app* a);
 void sm_views_show_tab(sm_app* a);
 /* A tab's control in the strip: what tabs.selected holds and a tab's select names. */
 uint32_t sm_tab_control(sm_tab tab);
-/* The summary's list, bound again after the summary was made again. */
-void sm_views_rebind_summary(sm_app* a);
 /* The filter of the tab shown takes the keyboard. */
 void sm_views_focus_filter(sm_app* a);
 /* A tab's filter emptied, in its edit and in the table it filters. */
