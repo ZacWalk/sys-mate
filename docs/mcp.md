@@ -48,8 +48,8 @@ charts.
 
 | Tier | Allows in SysMate |
 |------|-------------------|
-| (none) | `status`, `diagnostics`, `help`, `list_windows`, `snapshot`, `wait_until_idle`, `log_read`, `job_wait`, `job_cancel`, `system_performance`, `system_processes`, `system_network`, `system_windows`, `system_info` |
-| `write` | `act`, `press`, `set_text`, `run_command` (Refresh, switching tabs, Focus Filter, Copy, Copy to Clipboard, Kill Process; on Windows alone `view_windows`, Close Window, and `process_go_to_window` and `window_go_to_process`, which link a process and its windows), `keys`, `type_text`, `resize_window`, `window_command` |
+| (none) | `status`, `diagnostics`, `help`, `list_windows`, `snapshot`, `wait_until_idle`, `log_read`, `job_wait`, `job_cancel`, `system_performance`, `system_processes`, `system_network`, `system_windows`, `system_lighting`, `system_info` |
+| `write` | `act`, `press`, `set_text`, `run_command` (Refresh, switching tabs, Focus Filter, Copy, Copy to Clipboard, Kill Process; on Windows alone `view_windows`, `view_lighting`, Close Window, `lighting_apply`, `lighting_sync_all`, `lighting_off`, and `process_go_to_window` and `window_go_to_process`), `system_lighting_set`, `keys`, `type_text`, `resize_window`, `window_command` |
 | `capture` | `screenshot` |
 | `launch` | `help_report_an_issue` (opening the issue URL in the browser) and `row_show` (Show in Explorer, Finder or File Manager: a process's or module's file, or a window's process); both run through `run_command` or a press, so need `write` too |
 | Refused | `file_exit` (left to a user watching `-mcp-ui:visible`; close stdin to end the session) |
@@ -62,10 +62,13 @@ charts.
 | `system_processes` | (none) | No | Running processes with optional `filter`, `sort` (`memory`, `name`, `pid`), `limit`, and optional `pid` to list loaded modules/DLLs |
 | `system_network` | (none) | No | Active TCP/UDP sockets with protocol, local/remote address, state, PID and process name, filtered by `filter`, at most `limit` |
 | `system_windows` | (none) | No | Visible top-level windows with title, class, PID, TID, handle, rect and styles (Windows alone; elsewhere `supported` is `false` and the list is empty) |
+| `system_lighting` | (none) | No | Detected compatible USB HID RGB peripherals with current mode, hex color, brightness, speed and supported modes (Windows alone; elsewhere `supported` is `false` and the list is empty) |
+| `system_lighting_set` | `write` | No | Updates mode, hex color (`#RRGGBB`), brightness, speed, direction, `random_color`, `sync_all` or telemetry `reactive_source` (`manual`, `cpu`, `gpu`) on compatible USB HID RGB peripherals |
 | `system_info` | (none) | No | The About tab's summary as labels and values: computer, OS, architecture, CPU, GPU, RAM, system drive and, on Windows and Linux, user and uptime |
 
 `act`, `press` and `set_text` also return SysMate's `view` state: the active `tab`, structured `performance` readings on
-the Performance tab, `summary` on About, and `filter`, `rows`, `selected` and `items` on Processes, Network and Windows.
+the Performance tab, `devices` and `reactive_source` on Lighting, `summary` on About, and `filter`, `rows`, `selected`
+and `items` on Processes, Network and Windows.
 Processes and Windows are trees: their `rows` and `items` count and list only the rows in view, leaving out those
 under a closed row, and the text indents each row two spaces a level. `system_windows` lists the top-level windows
 alone, where the Windows tab also shows their child windows. The Windows tab's finder follows the system's pointer,
@@ -92,8 +95,8 @@ tab shows the private working set. When you pass `pid`, use a positive 32-bit un
 ## Testing
 
 ```powershell
-.\dd.ps1 test -L headless               # the C suites (sys-mate-model, sys-mate-monitoring, sys-mate-ui), dd-h,
-                                        # sys_mate_alloc_sites, sys_mate_agent and sys_mate_mcp
+.\dd.ps1 test -L headless               # the C suites (sys-mate-model, sys-mate-monitoring, sys-mate-lighting,
+                                        # sys-mate-ui), dd-h, sys_mate_alloc_sites, sys_mate_agent and sys_mate_mcp
 ```
 
 `sys_mate_agent` runs libdesktop's smoke test of the agent session, and `sys_mate_mcp`

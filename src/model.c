@@ -615,7 +615,8 @@ static uint64_t tree_key(const sm_row* row)
 	case SM_KIND_NONE:
 	case SM_KIND_MODULE:
 	case SM_KIND_CONNECTION:
-	case SM_KIND_PROPERTY: return 0;
+	case SM_KIND_PROPERTY:
+	case SM_KIND_LIGHTING: return 0;
 	}
 	return 0;
 }
@@ -629,7 +630,8 @@ static uint64_t tree_parent_key(const sm_row* row)
 	case SM_KIND_NONE:
 	case SM_KIND_MODULE:
 	case SM_KIND_CONNECTION:
-	case SM_KIND_PROPERTY: return 0;
+	case SM_KIND_PROPERTY:
+	case SM_KIND_LIGHTING: return 0;
 	}
 	return 0;
 }

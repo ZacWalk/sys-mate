@@ -103,13 +103,23 @@ included, and the bar gives its handle, class and title. Let go to select the wi
 finder passes over SysMate's own windows, and where the list does not have the window, as one that has since hidden
 itself, it says so and keeps the selection. It follows the mouse, a pen or a finger alone: no key or agent starts it.
 
+## Peripheral RGB lighting
+
+The Lighting tab is there on Windows alone (and with `-fixtures` on every system for the tests), providing direct USB
+HID RGB control for EVision V1 / Sonix keyboards (e.g. SPC Gear GK530 Tournament, `VID 0x0C45 PID 0x8508`,
+`UsagePage 0xFF1C Usage 0x0092`, never touching the `MI_00` ISP bootloader) and Xenta 1D57 wireless mice (e.g. Rapture
+Cobra Wireless, `VID 0x1D57 PID 0xFA61`, `UsagePage 0x000B`, read-modify-write preserving sleep and debounce timers).
+Users can select a device, pick a quick palette swatch or custom HSV/hex color, choose an effect mode, adjust
+brightness and speed, toggle random color or reverse direction, sync the style across all connected peripherals via
+**Sync All**, or enable live CPU/GPU telemetry-reactive lighting (four load bands with ±3% hysteresis).
+
 ## Shortcuts
 
 | Shortcut | Action |
 | --- | --- |
 | <kbd>Menu</kbd> or <kbd>Shift</kbd>+<kbd>F10</kbd> | Open the app menu |
 | <kbd>F5</kbd> or <kbd>Ctrl</kbd>+<kbd>R</kbd> | Read the current tab again; Performance samples itself |
-| <kbd>Ctrl</kbd>+<kbd>1</kbd> through <kbd>Ctrl</kbd>+<kbd>5</kbd> | Performance, Processes, Network, Windows (on Windows alone), About |
+| <kbd>Ctrl</kbd>+<kbd>1</kbd> through <kbd>Ctrl</kbd>+<kbd>6</kbd> | Performance, Processes, Network, Windows (Windows alone), Lighting (Windows alone), About |
 | <kbd>Ctrl</kbd>+<kbd>Tab</kbd> or <kbd>Ctrl</kbd>+<kbd>Page Down</kbd> | Next tab |
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Tab</kbd> or <kbd>Ctrl</kbd>+<kbd>Page Up</kbd> | Previous tab |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | Focus the current tab's filter, on Processes, Network and Windows |
@@ -138,3 +148,6 @@ itself, it says so and keeps the selection. It follows the mouse, a pen or a fin
   `sm_process_sampling_stop`. [AGENTS.md](../AGENTS.md#rules) says who owns what crosses that thread.
 - [src/native_win_finder.c](../src/native_win_finder.c): the finder's search under the pointer and its frame,
   `sm_finder_track` and `sm_finder_stop`; the other backends say they cannot find windows.
+- [src/native_win_lighting.c](../src/native_win_lighting.c): Windows USB HID RGB peripheral discovery and protocol I/O
+  (EVision V1 keyboards and Xenta 1D57 wireless mice); platform-neutral codecs live in
+  [src/native_common.c](../src/native_common.c) and non-Windows stubs in `native_linux.c` / `native_macos.c`.

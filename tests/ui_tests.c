@@ -371,6 +371,11 @@ static void test_tabs_and_commands(dd_test* t)
 		DD_EXPECT_OK(t, select_tab(a, SM_TAB_WINDOWS));
 		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_WINDOWS, a->tab);
 
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_LIGHTING));
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_LIGHTING, a->tab);
+		DD_EXPECT_EQ_U64(t, SM_ID_TAB_LIGHTING, a->main_view.tabs.selected);
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_LIGHTING, a->main_view.pages.shown);
+
 		DD_EXPECT_OK(t, select_tab(a, SM_TAB_ABOUT));
 		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_ABOUT, a->tab);
 		DD_EXPECT(t, a->summary.len >= 3 && a->summary.len == sm_table_shown_count(&a->summary_table));
@@ -671,9 +676,11 @@ static void test_windows_tab_where_listed(dd_test* t)
 	sm_app* a = sm_app_state();
 	ui_window* w = pf_window_ui(SM_WINDOW);
 	const bool listed = sm_lists_windows();
+	const bool lighting = sm_lighting_supported();
 	const uint32_t view_windows = 1u << (SM_CMD_VIEW_WINDOWS - 1);
 	DD_EXPECT(t, pump_until(frame_drawn, NULL));
 	DD_EXPECT(t, listed == sm_shows_windows(a));
+	DD_EXPECT(t, lighting == sm_shows_lighting(a));
 
 	DD_EXPECT_STATUS(t, listed ? DD_OK : DD_NOT_FOUND, select_tab(a, SM_TAB_WINDOWS));
 	DD_EXPECT_EQ_U64(t, (uint64_t)(listed ? SM_TAB_WINDOWS : SM_TAB_PERFORMANCE), a->tab);
@@ -703,7 +710,7 @@ static void test_windows_tab_where_listed(dd_test* t)
 				windows_tab |= dd_string_eq(ui_snapshot_string(snap, nodes.p[i].name), dd_string_cstr("Windows"));
 			}
 		}
-		DD_EXPECT_EQ_U64(t, listed ? SM_TAB_COUNT : SM_TAB_COUNT - 1, tabs);
+		DD_EXPECT_EQ_U64(t, SM_TAB_COUNT - (listed ? 0u : 1u) - (lighting ? 0u : 1u), tabs);
 		DD_EXPECT(t, windows_tab == listed);
 		const ui_snapshot_node* menu = find_node(snap, a->main_view.view.index, SM_ID_MENU);
 		DD_EXPECT(t, menu != NULL);
@@ -1177,6 +1184,63 @@ static void test_pick_window(dd_test* t)
 	}
 }
 
+static void test_lighting_tab_and_sync(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		ui_window* w = pf_window_ui(SM_WINDOW);
+		const uint32_t view = a->main_view.view.index;
+		dd_pack pack = dd_pack_alloc(t->alloc);
+		const ui_snapshot* snap = NULL;
+		DD_EXPECT(t, pump_until(frame_drawn, NULL));
+
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_LIGHTING));
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_LIGHTING, a->tab);
+		DD_EXPECT_EQ_U64(t, 2, sm_table_shown_count(&a->lighting));
+		DD_EXPECT(t, sm_table_selected_row(&a->lighting) != NULL);
+		DD_EXPECT(t, a->lighting_has_draft);
+
+		if (DD_EXPECT_OK(t, ui_window_snapshot(w, &pack, &snap)) && snap != NULL)
+		{
+			const ui_snapshot_node* palette = find_node(snap, view, SM_ID_LIGHTING_PALETTE);
+			const ui_snapshot_node* mode = find_node(snap, view, SM_ID_LIGHTING_MODE);
+			const ui_snapshot_node* color = find_node(snap, view, SM_ID_LIGHTING_COLOR);
+			const ui_snapshot_node* hex = find_node(snap, view, SM_ID_LIGHTING_HEX);
+			const ui_snapshot_node* reactive = find_node(snap, view, SM_ID_LIGHTING_REACTIVE);
+			DD_EXPECT(t, palette != NULL && palette->width > 0 && palette->height > 0);
+			DD_EXPECT(t, mode != NULL && color != NULL && hex != NULL && reactive != NULL);
+			dd_block_free(&snap->block, t->alloc);
+		}
+
+		/* Typing a hex color updates the draft and Sync All propagates across both fixture devices. */
+		DD_EXPECT_OK(t, act(view, SM_ID_LIGHTING_HEX, UI_DO_SET_TEXT, 0, 0.0, dd_string_cstr("#FF6000")));
+		DD_EXPECT_EQ_U64(t, 255, a->lighting_draft.color.r);
+		DD_EXPECT_EQ_U64(t, 96, a->lighting_draft.color.g);
+		DD_EXPECT_EQ_U64(t, 0, a->lighting_draft.color.b);
+
+		DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_LIGHTING_SYNC_ALL, 0, UI_VIA_TEST));
+		DD_EXPECT_EQ_U64(t, 255, sm_table_shown_row(&a->lighting, 0)->data.lighting.state.color.r);
+		DD_EXPECT_EQ_U64(t, 255, sm_table_shown_row(&a->lighting, 1)->data.lighting.state.color.r);
+		DD_EXPECT_EQ_U64(t, 96, sm_table_shown_row(&a->lighting, 1)->data.lighting.state.color.g);
+
+		/* Switching telemetry sync updates reactive_source. */
+		DD_EXPECT_OK(t, act(view, SM_ID_LIGHTING_REACTIVE, UI_DO_SELECT, 0, (double)SM_ID_LIGHTING_REACTIVE_CPU,
+		                    dd_string_make(NULL, 0)));
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_REACTIVE_CPU_LOAD, (uint64_t)a->lighting_reactive);
+
+		/* Turning Off sets the selected fixture keyboard to Off with brightness 0. */
+		DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_LIGHTING_OFF, 0, UI_VIA_TEST));
+		DD_EXPECT_EQ_U64(t, SM_EVISION_MODE_OFF, sm_table_selected_row(&a->lighting)->data.lighting.state.mode);
+		DD_EXPECT_EQ_U64(t, 0, sm_table_selected_row(&a->lighting)->data.lighting.state.brightness);
+
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
 static const dd_test_case ui_cases[] = {
 	{"offscreen_startup_and_snapshot", test_offscreen_startup_and_snapshot},
 	{"cpu_rendering", test_cpu_rendering},
@@ -1193,6 +1257,7 @@ static const dd_test_case ui_cases[] = {
 	{"tree_collapse_expand", test_tree_collapse_expand},
 	{"links_between_processes_and_windows", test_links_between_processes_and_windows},
 	{"pick_window", test_pick_window},
+	{"lighting_tab_and_sync", test_lighting_tab_and_sync},
 	{"window_resize_and_close", test_window_resize_and_close},
 };
 

@@ -229,4 +229,172 @@ const char* sm_open_issue(void);
 /* The system summary the About page and the system_info tool show, in arena. */
 dd_status sm_system_summary(const sm_hardware* hardware, dd_arena* arena, sm_summary* out);
 
+/* ---- Peripheral RGB lighting ------------------------------------------------------------------------------------- */
+
+typedef struct sm_rgb_color
+{
+	uint8_t r;
+	uint8_t g;
+	uint8_t b;
+	uint8_t reserved;
+} sm_rgb_color;
+
+typedef enum sm_lighting_kind
+{
+	SM_LIGHTING_KEYBOARD = 0,
+	SM_LIGHTING_MOUSE
+} sm_lighting_kind;
+
+typedef enum sm_lighting_protocol
+{
+	SM_LIGHTING_EVISION_V1 = 0,
+	SM_LIGHTING_XENTA_1D57
+} sm_lighting_protocol;
+
+typedef enum sm_reactive_source
+{
+	SM_REACTIVE_MANUAL = 0,
+	SM_REACTIVE_CPU_LOAD,
+	SM_REACTIVE_GPU_LOAD
+} sm_reactive_source;
+
+/* EVision V1 wire mode codes (verified on SPC Gear GK530, VID 0x0C45 PID 0x8508). */
+enum
+{
+	SM_EVISION_MODE_OFF = 0x00,
+	SM_EVISION_MODE_WAVE_SHORT = 0x01,
+	SM_EVISION_MODE_WAVE_LONG = 0x02,
+	SM_EVISION_MODE_COLOR_WHEEL = 0x03,
+	SM_EVISION_MODE_SPECTRUM = 0x04,
+	SM_EVISION_MODE_BREATHING = 0x05,
+	SM_EVISION_MODE_STATIC = 0x06,
+	SM_EVISION_MODE_REACTIVE = 0x07,
+	SM_EVISION_MODE_RIPPLE = 0x08,
+	SM_EVISION_MODE_REACTIVE_LINE = 0x09,
+	SM_EVISION_MODE_STARLIGHT = 0x0A,
+	SM_EVISION_MODE_BLOOMING = 0x0B,
+	SM_EVISION_MODE_RAINBOW_VERTICAL = 0x0C,
+	SM_EVISION_MODE_HURRICANE = 0x0D,
+	SM_EVISION_MODE_ACCUMULATE = 0x0E,
+	SM_EVISION_MODE_DIGITAL_RAIN = 0x0F,
+	SM_EVISION_MODE_VISOR = 0x10,
+	SM_EVISION_MODE_SURMOUNT = 0x11,
+	SM_EVISION_MODE_RAINBOW_CIRCLE = 0x12,
+	SM_EVISION_MODE_CUSTOM = 0x14
+};
+
+/* Xenta 1D57 wire mode codes (verified on Rapture Cobra, VID 0x1D57 PID 0xFA61). */
+enum
+{
+	SM_XENTA_MODE_OFF = 0x00,
+	SM_XENTA_MODE_STATIC = 0x01,
+	SM_XENTA_MODE_BREATHING = 0x02,
+	SM_XENTA_MODE_NEON = 0x03,
+	SM_XENTA_MODE_COLOR_CYCLE = 0x04,
+	SM_XENTA_MODE_STATIC_DPI = 0x05,
+	SM_XENTA_MODE_BREATHING_DPI = 0x06
+};
+
+enum
+{
+	SM_EVISION_PACKET_SIZE = 64,
+	SM_EVISION_CONFIG_SIZE = 8,
+	SM_EVISION_CUSTOM_CHUNK_SIZE = 0x36, /* 54 bytes (18 RGB LEDs per packet) */
+	SM_EVISION_CUSTOM_LED_COUNT = 126,   /* 7 chunks x 18 LEDs = 378 bytes */
+	SM_EVISION_CUSTOM_CHUNKS = 7,
+	SM_XENTA_LIGHT_REPORT_SIZE = 15,
+	SM_XENTA_GRANT_REPORT_SIZE = 8,
+	SM_LIGHTING_PALETTE_COUNT = 16
+};
+
+typedef struct sm_lighting_mode_info
+{
+	uint64_t key; /* code + 1, non-zero for UI bindings */
+	uint8_t code;
+	bool uses_color;
+	bool uses_speed;
+	bool supports_random;
+	bool supports_direction;
+	dd_string id;
+	dd_string label;
+} sm_lighting_mode_info;
+
+typedef struct sm_lighting_state
+{
+	uint8_t mode;
+	sm_rgb_color color;
+	uint8_t brightness;
+	uint8_t speed; /* normalized 1 (slowest) .. 5 (fastest) */
+	uint8_t direction;
+	bool random_color;
+} sm_lighting_state;
+
+typedef struct sm_lighting_device
+{
+	dd_string id;
+	dd_string name;
+	dd_string vendor_label;
+	dd_string transport_path;
+	dd_string status_text;
+	sm_lighting_kind kind;
+	sm_lighting_protocol protocol;
+	uint16_t vendor_id;
+	uint16_t product_id;
+	uint8_t min_brightness;
+	uint8_t max_brightness;
+	uint8_t min_speed;
+	uint8_t max_speed;
+	bool supports_custom_fill;
+	bool supports_direction;
+	bool supports_random_color;
+	bool high_nibble_mode; /* true on 1D57:FA60 variants, false on 1D57:FA61 (Rapture Cobra) */
+	sm_lighting_state state;
+} sm_lighting_device;
+
+typedef struct sm_lighting_slice
+{
+	sm_lighting_device* p;
+	size_t len;
+} sm_lighting_slice;
+
+/* Color, naming, mode metadata, cross-device sync and telemetry load bands (native_common.c). */
+size_t sm_rgb_format_hex(sm_rgb_color color, char out[8]);
+bool sm_rgb_parse_hex(dd_string text, sm_rgb_color* out);
+sm_rgb_color sm_hsv_to_rgb(double hue_degrees, double saturation, double value);
+void sm_rgb_to_hsv(sm_rgb_color color, double* hue_degrees, double* saturation, double* value);
+
+dd_string sm_lighting_kind_label(sm_lighting_kind kind);
+dd_string sm_lighting_protocol_label(sm_lighting_protocol protocol);
+dd_string sm_reactive_source_label(sm_reactive_source source);
+
+const sm_lighting_mode_info* sm_lighting_modes(sm_lighting_protocol protocol, size_t* count);
+const sm_lighting_mode_info* sm_lighting_find_mode_code(sm_lighting_protocol protocol, uint8_t code);
+const sm_lighting_mode_info* sm_lighting_find_mode_id(sm_lighting_protocol protocol, dd_string id);
+dd_string sm_lighting_mode_label(sm_lighting_protocol protocol, uint8_t code);
+const sm_rgb_color* sm_lighting_palette(size_t* count);
+
+sm_lighting_state sm_lighting_map_synced(const sm_lighting_device* source, const sm_lighting_state* source_state,
+                                         const sm_lighting_device* target);
+int sm_lighting_load_band(double percent, int previous_band);
+sm_rgb_color sm_lighting_load_color(int band);
+
+/* EVision V1 wire-protocol framing. */
+void sm_evision_build_packet(uint8_t command, uint16_t offset, uint8_t length, const uint8_t* payload,
+                             size_t payload_len, uint8_t out[SM_EVISION_PACKET_SIZE]);
+void sm_evision_encode_config(const sm_lighting_state* state, uint8_t out[SM_EVISION_CONFIG_SIZE]);
+sm_lighting_state sm_evision_decode_config(const uint8_t* config_bytes, size_t len);
+void sm_evision_build_custom_fill_packet(sm_rgb_color color, size_t chunk_index, uint8_t out[SM_EVISION_PACKET_SIZE]);
+
+/* Xenta 1D57 wire-protocol framing. */
+void sm_xenta_build_read_grant(uint8_t report_id, uint8_t declared_length, uint8_t out[SM_XENTA_GRANT_REPORT_SIZE]);
+void sm_xenta_build_lighting_report(const sm_lighting_state* state, const uint8_t* base_report, size_t base_len,
+                                    bool high_nibble_mode, uint8_t out[SM_XENTA_LIGHT_REPORT_SIZE]);
+bool sm_xenta_decode_lighting_report(const uint8_t* report, size_t len, bool high_nibble_mode, sm_lighting_state* out);
+
+/* Platform-implemented HID lighting operations (native_win_lighting.c; stubs on Linux/macOS). */
+bool sm_lighting_supported(void);
+dd_status sm_lighting_snapshot(dd_arena* arena, sm_lighting_slice* out);
+/* Returns null when applied, else a literal error message. Updates device->state and status_text on success. */
+const char* sm_lighting_apply(sm_lighting_device* device, const sm_lighting_state* state);
+
 #endif

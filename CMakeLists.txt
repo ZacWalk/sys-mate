@@ -58,8 +58,9 @@ endif()
 # SysMate's monitoring is each system's own, in fenced files named for it; native_common.c is what they share.
 set(sys_mate_native_sources src/native_common.c)
 if(WIN32)
-    list(APPEND sys_mate_native_sources src/native_win.c src/native_win_finder.c src/native_win_network.c)
-    set(sys_mate_native_libraries pdh iphlpapi psapi ws2_32 advapi32 dwmapi shcore)
+    list(APPEND sys_mate_native_sources src/native_win.c src/native_win_finder.c src/native_win_network.c
+         src/native_win_lighting.c)
+    set(sys_mate_native_libraries pdh iphlpapi psapi ws2_32 advapi32 dwmapi shcore hid setupapi)
 elseif(APPLE)
     list(APPEND sys_mate_native_sources src/native_macos.c)
     set(sys_mate_native_libraries "-framework CoreFoundation" "-framework IOKit")
@@ -120,6 +121,7 @@ if(BUILD_TESTING)
         tests/sys_mate_tests_main.c
         tests/model_tests.c
         tests/monitoring_tests.c
+        tests/lighting_tests.c
         tests/ui_tests.c)
     dd_c_target(sys_mate_tests)
     target_include_directories(sys_mate_tests PRIVATE src include tests)
@@ -129,7 +131,7 @@ if(BUILD_TESTING)
     endif()
     set_target_properties(sys_mate_tests PROPERTIES DEBUG_POSTFIX d)
 
-    set(sys_mate_suites model monitoring ui)
+    set(sys_mate_suites model monitoring lighting ui)
     foreach(suite IN LISTS sys_mate_suites)
         add_test(NAME sys-mate-${suite}
             COMMAND sys_mate_tests --data "${PROJECT_SOURCE_DIR}/tests" "${suite}.*")

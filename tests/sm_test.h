@@ -9,6 +9,7 @@
 
 extern const dd_test_suite sm_model_suite;
 extern const dd_test_suite sm_monitoring_suite;
+extern const dd_test_suite sm_lighting_suite;
 extern const dd_test_suite sm_ui_suite;
 
 #endif

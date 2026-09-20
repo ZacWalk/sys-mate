@@ -2046,3 +2046,23 @@ dd_status sm_system_summary(const sm_hardware* hardware, dd_arena* arena, sm_sum
 	out->len = rows.count;
 	return DD_OK;
 }
+
+bool sm_lighting_supported(void)
+{
+	return false;
+}
+
+dd_status sm_lighting_snapshot(dd_arena* arena, sm_lighting_slice* out)
+{
+	(void)arena;
+	out->p = NULL;
+	out->len = 0;
+	return DD_OK;
+}
+
+const char* sm_lighting_apply(sm_lighting_device* device, const sm_lighting_state* state)
+{
+	(void)device;
+	(void)state;
+	return "USB HID RGB lighting control is supported on Windows alone.";
+}

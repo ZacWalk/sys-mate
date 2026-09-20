@@ -17,6 +17,10 @@ connections, desktop windows and system information.
 - **Windows**: on Windows alone, the visible top-level windows with their child windows beneath them, their
   properties, and closing a top-level one. Drag the finder onto any window to select it. **Go to Window** and
   **Go to Process** move between a process and its windows.
+- **Lighting**: on Windows alone, native USB HID RGB lighting control for compatible keyboards (EVision V1 / Sonix,
+  including SPC Gear GK530 Tournament) and wireless mice (Xenta 1D57, including Rapture Cobra Wireless), with quick-pick
+  palette, full color picker, effect/brightness/speed controls, cross-device **Sync All**, and optional CPU/GPU load
+  telemetry sync.
 - **About**: the computer, OS, CPU, GPU, RAM and system drive, and on Windows and Linux the user and uptime, with a
   copyable system summary.
 
