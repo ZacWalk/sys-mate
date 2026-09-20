@@ -9,12 +9,13 @@
 #include "app.h"
 
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
-static const char* const tab_names[SM_TAB_COUNT] = {"Performance", "Processes", "Network", "Windows", "Lighting",
-                                                    "About"};
-static const char* const chart_names[SM_CHARTS] = {"CPU", "Memory", "Disk", "Network", "GPU", "Handles"};
+static const char* const tab_names[SM_TAB_COUNT] = {"Performance", "Processes", "Network",
+                                                    "Windows",     "Lighting",  "About"};
+static const char* const chart_names[SM_CHARTS] = {"CPU", "Memory", "Disk", "Network", "GPU", "GPU Temp"};
 
 static dd_string cstr(const char* s)
 {
@@ -69,7 +70,7 @@ static size_t limit_of(const ui_agent_call* call, double fallback)
 {
 	double value = fallback;
 	(void)ui_agent_arg_number(call, cstr("limit"), &value);
-	return value >= 1.0 ? (size_t)value : 0;
+	return value >= (double)SIZE_MAX ? SIZE_MAX : value >= 1.0 ? (size_t)value : 0;
 }
 
 static const sm_row* row_at(const sm_table* t, size_t i)
@@ -271,7 +272,7 @@ static void run_processes(void* ctx, ui_agent_call* call)
 	if (has_pid)
 	{
 		if (!ui_agent_arg_number(call, cstr("pid"), &pid_value) ||
-		    !(pid_value >= 1.0 && pid_value <= (double)UINT32_MAX))
+		    !(pid_value >= 1.0 && pid_value <= (double)UINT32_MAX) || floor(pid_value) != pid_value)
 		{
 			ui_agent_result_fail(r, cstr("PID is outside the supported range."));
 			return;
@@ -280,7 +281,13 @@ static void run_processes(void* ctx, ui_agent_call* call)
 	}
 	memset(&processes, 0, sizeof processes);
 	memset(&modules, 0, sizeof modules);
-	(void)sm_read_listing(a, SM_LIST_PROCESSES, 0, &processes);
+	if (!sm_read_listing(a, SM_LIST_PROCESSES, 0, &processes))
+	{
+		sm_table_free(&processes);
+		dd_arena_restore(&a->agent_arena, mark);
+		ui_agent_result_fail(r, cstr("The process list could not be read."));
+		return;
+	}
 	if (has_pid)
 	{
 		modules_read = sm_read_listing(a, SM_LIST_MODULES, pid, &modules);
@@ -408,7 +415,13 @@ static void run_network(void* ctx, ui_agent_call* call)
 	int n;
 	(void)ctx;
 	memset(&t, 0, sizeof t);
-	(void)sm_read_listing(a, SM_LIST_CONNECTIONS, 0, &t);
+	if (!sm_read_listing(a, SM_LIST_CONNECTIONS, 0, &t))
+	{
+		sm_table_free(&t);
+		dd_arena_restore(&a->agent_arena, mark);
+		ui_agent_result_fail(r, cstr("The connection list could not be read."));
+		return;
+	}
 	for (i = 0; i < t.rows.count; ++i)
 	{
 		const sm_connection* c = &row_at(&t, i)->data.connection;
@@ -490,7 +503,13 @@ static void run_windows(void* ctx, ui_agent_call* call)
 	int n;
 	(void)ctx;
 	memset(&t, 0, sizeof t);
-	(void)sm_read_listing(a, SM_LIST_WINDOWS, 0, &t);
+	if (!sm_read_listing(a, SM_LIST_WINDOWS, 0, &t))
+	{
+		sm_table_free(&t);
+		dd_arena_restore(&a->agent_arena, mark);
+		ui_agent_result_fail(r, cstr("The window list could not be read."));
+		return;
+	}
 	for (i = 0; i < t.rows.count; ++i)
 	{
 		const sm_window* win = &row_at(&t, i)->data.window;
@@ -622,11 +641,18 @@ static void run_lighting(void* ctx, ui_agent_call* call)
 	char line[256];
 	size_t i;
 	int n;
+	dd_status status = DD_OK;
 	(void)ctx;
 
 	if (supported)
 	{
-		(void)sm_lighting_read(a, &a->agent_arena, &slice);
+		status = sm_lighting_read(a, &a->agent_arena, &slice);
+		if (status != DD_OK)
+		{
+			ui_agent_result_fail(r, cstr("Could not scan Windows lighting devices."));
+			dd_arena_restore(&a->agent_arena, mark);
+			return;
+		}
 	}
 	text = text_buffer(&a->agent_arena, 256 + slice.len * 192);
 
@@ -638,7 +664,7 @@ static void run_lighting(void* ctx, ui_agent_call* call)
 	txt_json_writer_array(w);
 	if (!supported)
 	{
-		ld_string_buf_add(&text, cstr("USB HID RGB lighting control is unavailable on this platform."));
+		ld_string_buf_add(&text, cstr("RGB lighting control is unavailable on this platform."));
 	}
 	else
 	{
@@ -662,8 +688,8 @@ static void run_lighting(void* ctx, ui_agent_call* call)
 		ld_string_buf_add(&text, mode_name);
 		ld_string_buf_add(&text, cstr(" "));
 		ld_string_buf_add(&text, dd_string_make((const uint8_t*)hex, hex_len));
-		n = snprintf(line, sizeof line, " (brightness %u/%u, speed %u/5)", (unsigned)dev->state.brightness,
-		             (unsigned)dev->max_brightness, (unsigned)dev->state.speed);
+		n = snprintf(line, sizeof line, " (brightness %u/%u; %.*s)", (unsigned)dev->state.brightness,
+		             (unsigned)dev->max_brightness, (int)dev->status_text.len, (const char*)dev->status_text.p);
 		add_printed(&text, line, n, sizeof line);
 	}
 	txt_json_writer_end_array(w);
@@ -686,13 +712,17 @@ static void run_lighting_set(void* ctx, ui_agent_call* call)
 	const bool has_speed = ui_agent_arg_has(call, cstr("speed"));
 	const bool has_direction = ui_agent_arg_has(call, cstr("direction"));
 	const bool has_random = ui_agent_arg_has(call, cstr("random_color"));
+	const bool change_devices = mode_arg.len != 0 || color_arg.len != 0 || has_brightness || has_speed ||
+	                            has_direction || has_random || sync_all;
 	double brightness_num = 0.0;
 	double speed_num = 0.0;
 	double direction_num = 0.0;
 	sm_rgb_color parsed_color = {0};
 	sm_lighting_slice slice = {0};
 	size_t applied = 0;
+	size_t pending = 0;
 	size_t matched = 0;
+	size_t sync_failed = 0;
 	size_t i;
 	txt_json_writer* w;
 	ld_string_buf text;
@@ -702,7 +732,7 @@ static void run_lighting_set(void* ctx, ui_agent_call* call)
 
 	if (!sm_shows_lighting(a))
 	{
-		ui_agent_result_fail(r, cstr("USB HID RGB lighting control is supported on Windows alone."));
+		ui_agent_result_fail(r, cstr("RGB lighting control is supported on Windows alone."));
 		dd_arena_restore(&a->agent_arena, mark);
 		return;
 	}
@@ -748,8 +778,13 @@ static void run_lighting_set(void* ctx, ui_agent_call* call)
 		(void)ui_agent_arg_number(call, cstr("direction"), &direction_num);
 	}
 
-	(void)sm_lighting_read(a, &a->agent_arena, &slice);
-	for (i = 0; i < slice.len; ++i)
+	if (sm_lighting_read(a, &a->agent_arena, &slice) != DD_OK)
+	{
+		ui_agent_result_fail(r, cstr("Could not scan Windows lighting devices."));
+		dd_arena_restore(&a->agent_arena, mark);
+		return;
+	}
+	for (i = 0; change_devices && i < slice.len; ++i)
 	{
 		sm_lighting_device* dev = &slice.p[i];
 		sm_lighting_state next;
@@ -777,7 +812,12 @@ static void run_lighting_set(void* ctx, ui_agent_call* call)
 		}
 		if (has_brightness)
 		{
-			int b = (int)brightness_num;
+			int b = brightness_num > 8.0 ? 8 : brightness_num > 0.0 ? (int)brightness_num : 0;
+			/* The existing tool accepts 0..8; devices with finer control scale that input to their range. */
+			if (dev->max_brightness > 8)
+			{
+				b = (b * (int)dev->max_brightness + 4) / 8;
+			}
 			if (b < (int)dev->min_brightness)
 			{
 				b = (int)dev->min_brightness;
@@ -817,7 +857,14 @@ static void run_lighting_set(void* ctx, ui_agent_call* call)
 			dd_arena_restore(&a->agent_arena, mark);
 			return;
 		}
-		++applied;
+		if (dev->control == SM_LIGHTING_CONNECTING)
+		{
+			++pending;
+		}
+		else
+		{
+			++applied;
+		}
 
 		if (sync_all)
 		{
@@ -829,18 +876,30 @@ static void run_lighting_set(void* ctx, ui_agent_call* call)
 				{
 					continue;
 				}
-				mapped = sm_lighting_map_synced(dev, &dev->state, &slice.p[j]);
+				mapped = sm_lighting_map_synced(dev, &next, &slice.p[j]);
 				err = sm_lighting_apply_device(a, &slice.p[j], &mapped);
 				if (err == NULL)
 				{
-					++applied;
+					if (slice.p[j].control == SM_LIGHTING_CONNECTING)
+					{
+						++pending;
+					}
+					else
+					{
+						++applied;
+					}
+				}
+				else
+				{
+					slice.p[j].status_text = cstr(err);
+					++sync_failed;
 				}
 			}
 			break;
 		}
 	}
 
-	if (matched == 0 && reactive_arg.len == 0)
+	if (change_devices && matched == 0)
 	{
 		ui_agent_result_fail(r, cstr("No matching RGB lighting device found."));
 		dd_arena_restore(&a->agent_arena, mark);
@@ -867,6 +926,17 @@ static void run_lighting_set(void* ctx, ui_agent_call* call)
 	txt_json_writer_end_object(w);
 	n = snprintf(line, sizeof line, "Updated %zu lighting device%s.", applied, applied == 1 ? "" : "s");
 	add_printed(&text, line, n, sizeof line);
+	if (pending != 0)
+	{
+		n = snprintf(line, sizeof line, " %zu pending; check system_lighting for completion.", pending);
+		add_printed(&text, line, n, sizeof line);
+	}
+	if (sync_failed != 0)
+	{
+		n = snprintf(line, sizeof line, " Could not sync %zu device%s; see the device statuses.", sync_failed,
+		             sync_failed == 1 ? "" : "s");
+		add_printed(&text, line, n, sizeof line);
+	}
 	ui_agent_result_say(r, ld_string_buf_text(&text));
 	dd_arena_restore(&a->agent_arena, mark);
 }
@@ -939,8 +1009,7 @@ static void view(void* ctx, ui_agent_out* out, size_t listed)
 		const size_t count = sm_table_shown_count(t);
 		const sm_row* selected = sm_table_selected_row(t);
 		txt_json_writer_member_integer(out->json, cstr("devices"), (int64_t)count);
-		txt_json_writer_member_text(out->json, cstr("reactive_source"),
-		                            sm_reactive_source_label(a->lighting_reactive));
+		txt_json_writer_member_text(out->json, cstr("reactive_source"), sm_reactive_source_label(a->lighting_reactive));
 		n = snprintf(line, sizeof line, ": %zu lighting devices", count);
 		add_printed(out->text, line, n, sizeof line);
 		if (selected != NULL)
@@ -1081,18 +1150,18 @@ static const ui_agent_tool tools[] = {
 	 .flags = UI_AGENT_TOOL_READ_ONLY,
 	 .run = run_windows},
 	{.name = DD_STR("system_lighting"),
-	 .title = DD_STR("List USB HID RGB lighting devices"),
-	 .description = DD_STR("Lists detected compatible USB HID RGB peripherals (EVision V1 keyboards and Xenta 1D57 "
-	                       "wireless mice) with their current mode, hex color, brightness, speed and supported modes "
+	 .title = DD_STR("List RGB lighting devices"),
+	 .description = DD_STR("Lists Windows Dynamic Lighting and compatible native HID devices with their status, "
+	                       "mode, hex color, brightness, speed and supported modes "
 	                       "(Windows only: elsewhere it answers supported false)."),
 	 .input_schema = DD_STR("{\"type\":\"object\",\"additionalProperties\":false}"),
 	 .tier = UI_AGENT_TIER_READ,
 	 .flags = UI_AGENT_TOOL_READ_ONLY,
 	 .run = run_lighting},
 	{.name = DD_STR("system_lighting_set"),
-	 .title = DD_STR("Configure USB HID RGB peripheral lighting"),
+	 .title = DD_STR("Configure RGB lighting"),
 	 .description = DD_STR("Sets mode, hex color (#RRGGBB), brightness, speed, direction, random_color, sync_all or "
-	                       "telemetry reactive_source (manual/cpu/gpu) on compatible USB HID RGB peripherals."),
+	                       "telemetry reactive_source (manual/cpu/gpu) on supported devices, where available."),
 	 .input_schema = DD_STR("{\"type\":\"object\",\"properties\":{\"device\":{\"type\":\"string\",\"description\":"
 	                        "\"Device id, name substring, keyboard, mouse or all (default all)\"},"
 	                        "\"mode\":{\"type\":\"string\",\"description\":\"Effect mode id or label (e.g. static, "
@@ -1110,7 +1179,7 @@ static const ui_agent_tool tools[] = {
 
 static const ui_agent_topic topics[] = {
 	{DD_STR("overview"),
-	 DD_STR("System inspection and peripheral lighting in SysMate over MCP:\n"
+	 DD_STR("System inspection and RGB lighting in SysMate over MCP:\n"
 	        "- system_performance returns CPU %, memory used/available/total, disk free/total, network throughput, "
 	        "GPU % and handle count.\n"
 	        "- system_processes lists running processes filtered by name/path/PID and sorted by memory, name or pid; "
@@ -1119,7 +1188,7 @@ static const ui_agent_topic topics[] = {
 	        "address, state (e.g. LISTEN), process name or PID.\n"
 	        "- system_windows lists visible top-level windows with title, class, PID, TID, handle, rect and styles "
 	        "(Windows only, where the Windows tab is).\n"
-	        "- system_lighting lists compatible USB HID RGB keyboards and mice with current state and modes (Windows "
+	        "- system_lighting lists compatible RGB devices with status and modes (Windows "
 	        "only); system_lighting_set (write tier) updates their color, mode, brightness, speed or reactive sync.\n"
 	        "- system_info returns OS, CPU, GPU, memory, disk and uptime summary.\n"
 	        "- run_command view_performance / view_processes / view_network / view_windows / view_lighting / "
@@ -1134,7 +1203,7 @@ static const ui_agent_app agent = {
                            "CPU/memory/disk/network/GPU/handles readings, system_processes to list/sort/filter running "
                            "processes and inspect a process's loaded modules, system_network to inspect active TCP/UDP "
                            "sockets and listening ports, system_windows to list top-level desktop windows and their "
-                           "properties, system_lighting to inspect compatible USB HID RGB peripherals (and "
+                           "properties, system_lighting to inspect compatible RGB devices (and "
                            "system_lighting_set with write tier to configure them), and system_info for hardware and "
                            "OS summary. The read-only tools also work standalone with -tool:<name>."),
 	.topics = topics,

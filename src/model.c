@@ -373,7 +373,7 @@ static bool row_matches(const sm_row* row, const dd_string filter)
 			return true;
 		}
 	}
-	return false;
+	return row->kind == SM_KIND_CONNECTION && sm_contains_folded(row->data.connection.process_name, filter);
 }
 
 static bool shown_contains(const sm_table* table, const uint64_t id)
@@ -612,6 +612,7 @@ static uint64_t tree_key(const sm_row* row)
 	{
 	case SM_KIND_PROCESS: return row->data.process.pid;
 	case SM_KIND_WINDOW: return row->data.window.window_id;
+	case SM_KIND_OWNER: return (uint64_t)row->data.connection.pid + 1;
 	case SM_KIND_NONE:
 	case SM_KIND_MODULE:
 	case SM_KIND_CONNECTION:
@@ -627,19 +628,24 @@ static uint64_t tree_parent_key(const sm_row* row)
 	{
 	case SM_KIND_PROCESS: return row->data.process.parent_pid;
 	case SM_KIND_WINDOW: return row->data.window.parent_id;
+	case SM_KIND_CONNECTION: return (uint64_t)row->data.connection.pid + 1;
 	case SM_KIND_NONE:
 	case SM_KIND_MODULE:
-	case SM_KIND_CONNECTION:
+	case SM_KIND_OWNER:
 	case SM_KIND_PROPERTY:
 	case SM_KIND_LIGHTING: return 0;
 	}
 	return 0;
 }
 
-/* Whether parent can be child's: another row of its kind and, for a process, one started no later. Windows gives an
+/* A connection belongs to its owner. Other rows nest within their kind, a process under one started no later. Windows gives an
    exited process's PID to another, so a child whose parent has gone may name a younger process. */
 static bool tree_fits(const sm_row* child, const sm_row* parent)
 {
+	if (child->kind == SM_KIND_CONNECTION)
+	{
+		return parent->kind == SM_KIND_OWNER;
+	}
 	if (child == parent || child->kind != parent->kind)
 	{
 		return false;
@@ -669,6 +675,72 @@ static size_t link_slot(const sm_link* links, const size_t mask, const uint64_t 
 		slot = (slot + 1) & mask;
 	}
 	return slot;
+}
+
+bool sm_group_connections(sm_table* table, dd_arena* scratch)
+{
+	const size_t count = table->rows.count;
+	if (count == 0 || count >= SM_TREE_ROWS / 2)
+	{
+		return count == 0;
+	}
+	size_t capacity = 16;
+	while (capacity < count * 2)
+	{
+		capacity *= 2;
+	}
+	const dd_arena_mark mark = dd_arena_save(scratch);
+	sm_link* links = dd_arena_array(scratch, capacity, sizeof(sm_link), _Alignof(sm_link));
+	if (links == NULL)
+	{
+		dd_arena_restore(scratch, mark);
+		return false;
+	}
+	/* Several sockets can share a local port, protocol and PID. Give each a distinct selection key. */
+	sm_row* rows = (sm_row*)table->rows.items;
+	for (size_t i = 0; i < count; ++i)
+	{
+		const uint64_t base = rows[i].id | (UINT64_C(1) << 63);
+		uint64_t id = base;
+		sm_link* first = &links[link_slot(links, capacity - 1, base)];
+		sm_link* slot = first;
+		while (slot->key != 0)
+		{
+			id = (base + ++first->index) | (UINT64_C(1) << 63);
+			slot = &links[link_slot(links, capacity - 1, id)];
+		}
+		rows[i].id = id;
+		slot->key = id;
+	}
+	memset(links, 0, capacity * sizeof *links);
+	bool ok = true;
+	for (size_t i = 0; ok && i < count; ++i)
+	{
+		/* Adding a parent can move the rows. Copy the owner's fields first. */
+		const sm_row* child = row_at(table, (uint32_t)i);
+		const uint64_t key = tree_parent_key(child);
+		sm_link* owner = &links[link_slot(links, capacity - 1, key)];
+		if (owner->key != 0)
+		{
+			continue;
+		}
+		owner->key = key;
+		const dd_string name = child->data.connection.process_name;
+		const dd_string pid = child->cells[4];
+		sm_row* parent = sm_table_add(table, SM_KIND_OWNER);
+		if (parent == NULL)
+		{
+			ok = false;
+			break;
+		}
+		parent->id = key;
+		parent->data.connection.pid = (uint32_t)(key - 1);
+		parent->cell_count = 6;
+		parent->cells[0] = name.len != 0 ? name : dd_string_cstr("Unknown process");
+		parent->cells[4] = pid;
+	}
+	dd_arena_restore(scratch, mark);
+	return ok;
 }
 
 /* Links each row to its parent's index, the first row of the parent's key, then cuts every link that closes a loop:

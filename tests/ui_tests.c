@@ -69,6 +69,12 @@ static int end(dd_test* t)
 
 typedef bool sm_ready_fn(sm_app* a, const void* ctx);
 
+/* The process table's Name column, which the user may size. */
+static ui_table_column* process_name_column(sm_app* a)
+{
+	return ui_table_column_of(&a->main_view.processes, (uint32_t)offsetof(sm_row, cells[SM_PROCESS_NAME]));
+}
+
 static bool pump_until(sm_ready_fn* ready, const void* ctx)
 {
 	sm_app* a = sm_app_state();
@@ -242,7 +248,8 @@ static bool click_swatch(dd_test* t, sm_app* a, size_t index)
 		const float row = (float)(index / 8);
 		const float x = b.x + col * (cell_w + gap) + cell_w * 0.5f;
 		const float y = b.y + grid_y + row * (cell_h + gap) + cell_h * 0.5f;
-		const double scale = info.scale > 0.0f ? (double)info.scale : 1.0;
+		const double reported_scale = (double)info.scale;
+		const double scale = reported_scale > 0.0 ? reported_scale : 1.0;
 		if (b.width <= 0.0f || b.height <= 0.0f || cell_w <= 0.0f || cell_h <= 0.0f)
 		{
 			return false;
@@ -282,7 +289,7 @@ static ld_rect header_ink(dd_image_slice shot, ld_rectf bounds, double scale)
 	return ink;
 }
 
-static void expect_chart_header_ink(dd_test* t, const sm_card* card)
+static void expect_header_ink(dd_test* t, const sm_main_view* view)
 {
 	pf_window_info info = {0};
 	if (!DD_EXPECT_OK(t, pf_window_get(SM_WINDOW, &info)) || info.size.width <= 0 || info.size.height <= 0)
@@ -303,11 +310,16 @@ static void expect_chart_header_ink(dd_test* t, const sm_card* card)
 	                       .format = DD_PIXEL_BGRA8};
 	if (DD_EXPECT_OK(t, pf_window_screenshot(SM_WINDOW, shot)))
 	{
+		const sm_card* card = &view->cards[SM_CHART_CPU];
 		const ld_rect name = header_ink(shot, card->name.control.bounds, info.scale);
 		const ld_rect value = header_ink(shot, card->value.control.bounds, info.scale);
 		DD_EXPECT(t, name.bottom > name.top && value.bottom > value.top);
 		DD_EXPECT(t, value.bottom - value.top > name.bottom - name.top);
 		DD_EXPECT_NEAR(t, (double)(name.top + name.bottom) * 0.5, (double)(value.top + value.bottom) * 0.5, 1.0);
+		const ld_rect close = header_ink(shot, view->caption_close.control.bounds, info.scale);
+		const ld_rect zoom = header_ink(shot, view->maximise.control.bounds, info.scale);
+		DD_EXPECT(t, close.bottom > close.top && close.bottom - close.top <= 13.0 * info.scale);
+		DD_EXPECT(t, zoom.bottom > zoom.top && zoom.bottom - zoom.top <= 13.0 * info.scale);
 	}
 	dd_free(t->alloc, pixels, bytes);
 }
@@ -331,17 +343,26 @@ static void test_offscreen_startup_and_snapshot(dd_test* t)
 		DD_EXPECT(t, info.size.width > 0 && info.size.height > 0);
 		const ld_rectf icon = a->main_view.app_icon.control.bounds;
 		const ld_rectf tabs = a->main_view.tabs.control.bounds;
-		DD_EXPECT_NEAR(t, icon.width, 96.0, 0.5);
-		DD_EXPECT_NEAR(t, icon.height, 96.0, 0.5);
+		const ld_rectf title = a->main_view.app_name.control.bounds;
+		const ld_rectf menu = a->main_view.menu.control.bounds;
+		DD_EXPECT_NEAR(t, title.y + title.height * 0.5f, menu.y + menu.height * 0.5f, 1.0);
+		DD_EXPECT(t, title.x >= icon.x + icon.width && title.x + title.width <= menu.x);
+		DD_EXPECT_NEAR(t, icon.width, 120.0, 0.5);
+		DD_EXPECT_NEAR(t, icon.height, 120.0, 0.5);
 		DD_EXPECT_NEAR(t, icon.x, a->main_view.cards[SM_CHART_CPU].box.control.bounds.x, 0.5);
 		DD_EXPECT(t, icon.x + icon.width <= tabs.x && tabs.y + tabs.height <= icon.y + icon.height);
 		DD_EXPECT_NEAR(t, icon.y + icon.height, a->main_view.pages.control.bounds.y, 0.5);
 		const uint32_t last = a->history_count - 1;
 		a->history[SM_CHART_CPU][last].value = 29.5;
 		a->history[SM_CHART_DISK][last].value = 29.4;
+		a->sample.gpu_temperature_c = 0.0;
+		DD_EXPECT_STR(t, "n/a", sm_chart_value(a, SM_CHART_GPU_TEMP, true, &a->scratch));
+		a->sample.gpu_available = false;
+		a->sample.gpu_temperature_c = 48.9;
+		a->history[SM_CHART_GPU_TEMP][last].value = a->sample.gpu_temperature_c;
 		sm_views_sampled(a);
 		DD_EXPECT(t, pump_until(frame_drawn, &info.frames));
-		expect_chart_header_ink(t, &a->main_view.cards[SM_CHART_CPU]);
+		expect_header_ink(t, &a->main_view);
 		if (DD_EXPECT_OK(t, ui_window_snapshot(pf_window_ui(SM_WINDOW), &pack, &snap)) && snap != NULL)
 		{
 			uint32_t c;
@@ -359,6 +380,15 @@ static void test_offscreen_startup_and_snapshot(dd_test* t)
 			}
 			const ui_snapshot_node* cpu = find_node(snap, a->main_view.view.index, SM_ID_CARD_VALUE + SM_CHART_CPU);
 			const ui_snapshot_node* disk = find_node(snap, a->main_view.view.index, SM_ID_CARD_VALUE + SM_CHART_DISK);
+			const ui_snapshot_node* temp = find_node(snap, a->main_view.view.index,
+			                                         SM_ID_CARD_VALUE + SM_CHART_GPU_TEMP);
+			if (DD_EXPECT(t, temp != NULL))
+			{
+				DD_EXPECT_STR(t,
+				              "49\xC2\xB0"
+				              "C",
+				              ui_snapshot_string(snap, temp->name));
+			}
 			if (DD_EXPECT(t, cpu != NULL && disk != NULL))
 			{
 				DD_EXPECT_STR(t, "30%", ui_snapshot_string(snap, cpu->name));
@@ -395,6 +425,16 @@ static void test_tabs_and_commands(dd_test* t)
 		sm_app* a = sm_app_state();
 		ui_window* w = pf_window_ui(SM_WINDOW);
 		DD_EXPECT(t, pump_until(frame_drawn, NULL));
+		for (int i = 0; i < SM_TAB_COUNT; ++i)
+		{
+			pf_window_info info;
+			if (i != 0 && DD_EXPECT_OK(t, pf_window_get(SM_WINDOW, &info)))
+			{
+				DD_EXPECT_OK(t, select_tab(a, (sm_tab)i));
+				DD_EXPECT(t, pump_until(frame_drawn, &info.frames));
+			}
+			DD_EXPECT(t, a->tab_texture[i].generation != 0);
+		}
 
 		DD_EXPECT_OK(t, select_tab(a, SM_TAB_PROCESSES));
 		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_PROCESSES, a->tab);
@@ -415,6 +455,27 @@ static void test_tabs_and_commands(dd_test* t)
 		DD_EXPECT_OK(t, select_tab(a, SM_TAB_ABOUT));
 		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_ABOUT, a->tab);
 		DD_EXPECT(t, a->summary.len >= 3 && a->summary.len == sm_table_shown_count(&a->summary_table));
+		dd_pack pack = dd_pack_alloc(t->alloc);
+		const ui_snapshot* snap = NULL;
+		if (DD_EXPECT_OK(t, ui_window_snapshot(w, &pack, &snap)) && snap != NULL)
+		{
+			const ui_snapshot_node* support = find_node(snap, a->main_view.view.index, SM_ID_ABOUT_SUPPORT);
+			const ui_snapshot_node* author = find_node(snap, a->main_view.view.index, SM_ID_ABOUT_COPYRIGHT);
+			if (DD_EXPECT(t, author != NULL))
+			{
+				DD_EXPECT_EQ_U64(t, UI_ROLE_LINK, author->role);
+				DD_EXPECT_EQ_U64(t, SM_CMD_AUTHOR, author->command);
+				DD_EXPECT_EQ_U64(t, UI_AGENT_TIER_LAUNCH, a->commands[SM_CMD_AUTHOR - 1].tier);
+			}
+			const ui_snapshot_node* issue = find_node(snap, a->main_view.view.index, SM_ID_ABOUT_REPORT);
+			if (DD_EXPECT(t, support != NULL && issue != NULL))
+			{
+				DD_EXPECT_EQ_U64(t, SM_CMD_SUPPORT, support->command);
+				DD_EXPECT_EQ_U64(t, SM_CMD_REPORT_ISSUE, issue->command);
+				DD_EXPECT_EQ_U64(t, UI_AGENT_TIER_LAUNCH, a->commands[SM_CMD_SUPPORT - 1].tier);
+			}
+			dd_block_free(&snap->block, t->alloc);
+		}
 
 		DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_NEXT_TAB, 0, UI_VIA_TEST));
 		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_PERFORMANCE, a->tab);
@@ -465,7 +526,7 @@ static void test_fixture_rows_and_sort(dd_test* t)
 		DD_EXPECT_STR(t, "4.0 MB", sm_table_shown_row(&a->processes, 0)->cells[SM_PROCESS_MEMORY]);
 
 		DD_EXPECT_OK(t, select_tab(a, SM_TAB_NETWORK));
-		DD_EXPECT_EQ_U64(t, 1, sm_table_shown_count(&a->network));
+		DD_EXPECT_EQ_U64(t, 7, sm_table_shown_count(&a->network));
 		DD_EXPECT_EQ_U64(t, 41001, sm_table_shown_row(&a->network, 0)->data.connection.pid);
 
 		DD_EXPECT_OK(t, select_tab(a, SM_TAB_WINDOWS));
@@ -511,6 +572,7 @@ static void test_live_process_sort_and_resize(dd_test* t)
 		dd_block_free(&snap->block, t->alloc);
 	}
 	ld_rect name = {0};
+	float resized_width = 0;
 	if (header_bounds(t, SM_ID_PROCESSES, "Name", &name))
 	{
 		const int32_t edge = name.right - 1;
@@ -521,6 +583,7 @@ static void test_live_process_sort_and_resize(dd_test* t)
 		DD_EXPECT_EQ_U64(t, sample_ns, a->process_sample_ns);
 		pointer(PF_IN_POINTER_MOVE, edge + 35, y);
 		pointer(PF_IN_POINTER_UP, edge + 35, y);
+		resized_width = process_name_column(a)->width;
 		ld_rect wider;
 		if (header_bounds(t, SM_ID_PROCESSES, "Name", &wider))
 		{
@@ -553,7 +616,7 @@ static void test_live_process_sort_and_resize(dd_test* t)
 	DD_EXPECT_STR(t, "25.3%", sm_table_shown_row(&a->processes, 0)->cells[SM_PROCESS_CPU]);
 	DD_EXPECT_NEAR(t, 2097152.0, sm_table_shown_row(&a->processes, 0)->usage.bytes_per_second, 1e-9);
 	DD_EXPECT_NEAR(t, 262144.0, sm_table_shown_row(&a->processes, 0)->usage.network_bytes_per_second, 1e-9);
-	DD_EXPECT_NEAR(t, (double)(name.right - name.left + 35), (double)a->main_view.processes.widths[0], 1e-9);
+	DD_EXPECT_NEAR(t, (double)resized_width, (double)process_name_column(a)->width, 1e-9);
 	DD_EXPECT_EQ_I64(t, 0, end(t));
 }
 
@@ -597,6 +660,45 @@ static void test_process_network_status(dd_test* t)
 	DD_EXPECT_EQ_I64(t, 0, end(t));
 }
 
+static bool names_ready(sm_app* a, const void* ctx)
+{
+	(void)ctx;
+	const sm_row* rows = (const sm_row*)a->network.rows.items;
+	return a->network.rows.count >= 4 && rows[0].cells[5].len != 0 && rows[3].cells[5].len != 0;
+}
+
+static void test_network_names(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	sm_app* a = sm_app_state();
+	const uint32_t view = a->main_view.view.index;
+	const dd_string empty = {0};
+	DD_EXPECT(t, pump_until(frame_drawn, NULL));
+	DD_EXPECT_OK(t, select_tab(a, SM_TAB_NETWORK));
+	DD_EXPECT(t, !a->dns.enabled && a->dns.tasks == NULL);
+	DD_EXPECT_OK(t, act(view, SM_ID_NETWORK_RESOLVE, UI_DO_TOGGLE, 0, 1, empty));
+	sm_refresh_network(a);
+	if (DD_EXPECT(t, pump_until(names_ready, NULL)))
+	{
+		const sm_row* rows = (const sm_row*)a->network.rows.items;
+		DD_EXPECT_STR(t, "127.0.0.1:443", rows[0].cells[2]);
+		DD_EXPECT_STR(t, "localhost", rows[0].cells[5]);
+		DD_EXPECT(t, rows[0].dns_slot == rows[1].dns_slot && rows[0].dns_slot != rows[3].dns_slot);
+		DD_EXPECT_EQ_U64(t, 0, rows[2].dns_slot);
+		DD_EXPECT_STR(t, "::1", dd_string_cstr(a->dns.entries[rows[3].dns_slot - 1].address));
+		DD_EXPECT_OK(t, act(view, SM_ID_NETWORK_FILTER, UI_DO_SET_TEXT, 0, 0, dd_string_cstr("localhost")));
+		DD_EXPECT_EQ_U64(t, 5, sm_table_shown_count(&a->network));
+		sm_refresh_network(a);
+		DD_EXPECT(t, names_ready(a, NULL));
+	}
+	DD_EXPECT_OK(t, act(view, SM_ID_NETWORK_RESOLVE, UI_DO_TOGGLE, 0, 0, empty));
+	DD_EXPECT(t, !a->dns.enabled && !names_ready(a, NULL));
+	DD_EXPECT_EQ_I64(t, 0, end(t));
+}
+
 static void test_network_failed_text(dd_test* t)
 {
 	if (!begin(t))
@@ -607,7 +709,7 @@ static void test_network_failed_text(dd_test* t)
 	DD_EXPECT(t, pump_until(frame_drawn, NULL));
 	DD_EXPECT_OK(t, select_tab(a, SM_TAB_NETWORK));
 	/* The listing a failed read leaves: empty, and marked as failed. */
-	sm_table_begin(&a->network, a->alloc);
+	a->network.rows.count = 0;
 	sm_table_finish(&a->network, dd_string_make(NULL, 0));
 	a->network_failed = true;
 	sm_views_rebind(a, SM_TAB_NETWORK);
@@ -667,9 +769,9 @@ static void test_flat_application_menu(dd_test* t)
 		const ui_snapshot_node* tabs = find_node(snap, a->main_view.view.index, SM_ID_TABS);
 		if (DD_EXPECT(t, menu != NULL && tabs != NULL))
 		{
-			DD_EXPECT_STR(t, "...", ui_snapshot_string(snap, menu->name));
-			DD_EXPECT(t, menu->x >= tabs->x + tabs->width);
-			DD_EXPECT_NEAR(t, tabs->y + tabs->height * 0.5, menu->y + menu->height * 0.5, 1.0);
+			DD_EXPECT_STR(t, "Menu", ui_snapshot_string(snap, menu->name));
+			DD_EXPECT(t, menu->y + menu->height <= tabs->y);
+			DD_EXPECT(t, menu->x > tabs->x + tabs->width / 2);
 			click(menu->x + menu->width / 2, menu->y + menu->height / 2);
 		}
 		dd_block_free(&snap->block, t->alloc);
@@ -955,9 +1057,62 @@ static void test_window_resize_and_close(dd_test* t)
 				DD_EXPECT(t, (tabs->state & UI_STATE_SCROLLABLE) == 0);
 			}
 			DD_EXPECT(t, pages != NULL && pages->width > 0 && pages->height > 0);
+			const ui_snapshot_node* maximise = find_node(snap, a->main_view.view.index, SM_ID_MAXIMISE);
+			const ui_snapshot_node* close = find_node(snap, a->main_view.view.index, SM_ID_CAPTION_CLOSE);
+			if (DD_EXPECT(t, maximise != NULL && close != NULL && tabs != NULL))
+			{
+				DD_EXPECT_NEAR(t, tabs->x + tabs->width, close->x + close->width, 1.0);
+				DD_EXPECT(t, close->y + close->height <= tabs->y);
+				const ld_point zoom = {maximise->x + maximise->width / 2, maximise->y + maximise->height / 2};
+				const ld_point drag = {tabs->x + 10, zoom.y};
+				const ld_point artwork = {tabs->x / 2, zoom.y};
+				DD_EXPECT_EQ_U64(t, PF_HIT_MAXIMISE, pf_window_hit(SM_WINDOW, zoom));
+				DD_EXPECT_EQ_U64(t, PF_HIT_CAPTION, pf_window_hit(SM_WINDOW, drag));
+				DD_EXPECT_EQ_U64(t, PF_HIT_CAPTION, pf_window_hit(SM_WINDOW, artwork));
+			}
 			dd_block_free(&snap->block, t->alloc);
 		}
 
+		DD_EXPECT_OK(t, pf_window_get(SM_WINDOW, &info));
+		const ld_point corner = {info.size.width - 1, info.size.height - 1};
+		DD_EXPECT_EQ_U64(t, PF_HIT_RESIZE_BOTTOM_RIGHT, pf_window_hit(SM_WINDOW, corner));
+		for (sm_tab tab = SM_TAB_PROCESSES; tab <= SM_TAB_WINDOWS; ++tab)
+		{
+			DD_EXPECT_OK(t, pf_window_get(SM_WINDOW, &info));
+			DD_EXPECT_OK(t, select_tab(a, tab));
+			DD_EXPECT(t, pump_until(frame_drawn, &info.frames));
+			const sm_main_view* v = &a->main_view;
+			const sm_bar* bar = tab == SM_TAB_PROCESSES ? &v->processes_bar
+			                    : tab == SM_TAB_NETWORK ? &v->network_bar
+			                                            : &v->windows_bar;
+			const ld_rectf row = bar->row.control.bounds;
+			const ld_rectf last = bar->buttons[tab == SM_TAB_NETWORK ? 0 : 3].control.bounds;
+			DD_EXPECT(t, row.height > 0 && row.x >= 12 && row.y + row.height <= v->root.control.bounds.height - 12);
+			DD_EXPECT(t, last.x + last.width <= v->root.control.bounds.width - 12);
+			const ld_point filter = {(int32_t)((double)bar->filter.control.bounds.x * info.scale) + 1,
+			                         (int32_t)((double)(row.y + row.height - 1) * info.scale)};
+			DD_EXPECT_EQ_U64(t, PF_HIT_CLIENT, pf_window_hit(SM_WINDOW, filter));
+		}
+
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_PROCESSES));
+		const sm_main_view* main_view = &a->main_view;
+		const int32_t widths[] = {800, 480, 1000};
+		for (size_t i = 0; i < sizeof widths / sizeof widths[0]; ++i)
+		{
+			ui_window_resize(w, (ld_size){widths[i], 700}, 1.0f);
+			if (DD_EXPECT_OK(t, ui_window_snapshot(w, &pack, &snap)) && snap != NULL)
+			{
+				const sm_bar* bar = &main_view->processes_bar;
+				const ld_rectf kill = bar->buttons[3].control.bounds;
+				DD_EXPECT(t, (main_view->app_name.control.bounds.width > 0) == (i != 1));
+				DD_EXPECT(t, main_view->app_icon.control.bounds.width > 0 && main_view->menu.control.bounds.width > 0);
+				DD_EXPECT(t, bar->buttons[1].control.bounds.width > 0 && bar->buttons[2].control.bounds.width > 0);
+				DD_EXPECT(t, (kill.y > bar->buttons[0].control.bounds.y) == (i == 1));
+				DD_EXPECT(t, bar->filter.control.bounds.width >= 100 && kill.width > 0 &&
+				                 kill.x + kill.width <= (float)widths[i]);
+				dd_block_free(&snap->block, t->alloc);
+			}
+		}
 		ui_window_resize(w, (ld_size){0, 0}, 1.0f);
 		(void)pf_pump(10);
 		DD_EXPECT_OK(t, pf_window_close(SM_WINDOW));
@@ -1021,6 +1176,22 @@ static void test_tree_collapse_expand(dd_test* t)
 		DD_EXPECT_OK(t, act(view, SM_ID_PROCESSES, UI_DO_EXPAND, zeta_id, 0.0, none));
 		DD_EXPECT(t, sm_expansion_is_open(&a->process_tree, zeta_id));
 		DD_EXPECT_EQ_U64(t, 3, rows_in_view(&a->main_view.processes));
+
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_NETWORK));
+		const sm_row* owner = sm_table_shown_row(&a->network, 0);
+		if (DD_EXPECT(t, owner != NULL && owner->kind == SM_KIND_OWNER))
+		{
+			const uint64_t id = owner->id;
+			DD_EXPECT_EQ_U64(t, 1, sm_table_shown_row(&a->network, 1)->depth);
+			DD_EXPECT_EQ_U64(t, 1, sm_table_shown_row(&a->network, 2)->depth);
+			DD_EXPECT_STR(t, "Unknown process", sm_table_shown_row(&a->network, 3)->cells[0]);
+			DD_EXPECT_OK(t, act(view, SM_ID_NETWORK, UI_DO_COLLAPSE, id, 0.0, none));
+			DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_REFRESH, 0, UI_VIA_TEST));
+			DD_EXPECT_EQ_U64(t, 5, rows_in_view(&a->main_view.network));
+			DD_EXPECT_OK(t, act(view, SM_ID_NETWORK_FILTER, UI_DO_SET_TEXT, 0, 0.0, dd_string_cstr(":80")));
+			DD_EXPECT_EQ_U64(t, 2, rows_in_view(&a->main_view.network));
+			DD_EXPECT_EQ_U64(t, id, sm_table_shown_row(&a->network, 0)->id);
+		}
 
 		DD_EXPECT_OK(t, select_tab(a, SM_TAB_WINDOWS));
 		row = sm_table_shown_row(&a->windows, 0);
@@ -1239,9 +1410,29 @@ static void test_lighting_tab_and_sync(dd_test* t)
 
 		DD_EXPECT_OK(t, select_tab(a, SM_TAB_LIGHTING));
 		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_LIGHTING, a->tab);
-		DD_EXPECT_EQ_U64(t, 2, sm_table_shown_count(&a->lighting));
+		DD_EXPECT_EQ_U64(t, 3, sm_table_shown_count(&a->lighting));
 		DD_EXPECT(t, sm_table_selected_row(&a->lighting) != NULL);
 		DD_EXPECT(t, a->lighting_has_draft);
+		const sm_row* keyboard_row = sm_table_shown_row(&a->lighting, 0);
+		const sm_row* mouse_row = sm_table_shown_row(&a->lighting, 1);
+		const sm_row* chassis_row = sm_table_shown_row(&a->lighting, 2);
+		if (DD_EXPECT(t, keyboard_row != NULL && mouse_row != NULL && chassis_row != NULL))
+		{
+			DD_EXPECT(t, keyboard_row->icon != 0 && mouse_row->icon != 0 && chassis_row->icon != 0);
+			DD_EXPECT(t, keyboard_row->icon != mouse_row->icon && keyboard_row->icon != chassis_row->icon &&
+			                 mouse_row->icon != chassis_row->icon);
+			const uint64_t keyboard_id = keyboard_row->id;
+			const uint64_t mouse_id = mouse_row->id;
+			sm_select_lighting(a, mouse_id);
+			sm_refresh_lighting(a);
+			DD_EXPECT_EQ_U64(t, mouse_id, a->lighting.selected);
+			const sm_row* selected = sm_table_selected_row(&a->lighting);
+			if (DD_EXPECT(t, selected != NULL))
+			{
+				DD_EXPECT_STR(t, "Connected (fixture)", selected->data.lighting.status_text);
+			}
+			sm_select_lighting(a, keyboard_id);
+		}
 
 		if (DD_EXPECT_OK(t, ui_window_snapshot(w, &pack, &snap)) && snap != NULL)
 		{
@@ -1252,24 +1443,32 @@ static void test_lighting_tab_and_sync(dd_test* t)
 			const ui_snapshot_node* reactive = find_node(snap, view, SM_ID_LIGHTING_REACTIVE);
 			DD_EXPECT(t, palette_node != NULL && palette_node->width > 0 && palette_node->height > 0);
 			DD_EXPECT(t, mode != NULL && color != NULL && hex != NULL && reactive != NULL);
+			DD_EXPECT(t, find_node(snap, view, SM_ID_LIGHTING_RESCAN) != NULL);
+			DD_EXPECT(t, find_node(snap, view, SM_ID_LIGHTING_APPLY) != NULL);
+			DD_EXPECT(t, find_node(snap, view, SM_ID_LIGHTING_SYNC) != NULL);
+			DD_EXPECT(t, find_node(snap, view, SM_ID_LIGHTING_OFF) == NULL);
 			dd_block_free(&snap->block, t->alloc);
 		}
 
-		/* A real pointer click on a quick-pick swatch applies its colour to the selected device at once. */
+		/* A real pointer click changes only the draft until the Apply command. */
 		DD_EXPECT(t, palette_count == SM_LIGHTING_PALETTE_COUNT);
 		if (DD_EXPECT(t, click_swatch(t, a, 10)))
 		{
 			keyboard = sm_table_selected_row(&a->lighting);
 			if (DD_EXPECT(t, keyboard != NULL))
 			{
+				DD_EXPECT(t, keyboard->data.lighting.state.color.r != palette[10].r ||
+				                 keyboard->data.lighting.state.color.g != palette[10].g ||
+				                 keyboard->data.lighting.state.color.b != palette[10].b);
+				DD_EXPECT_EQ_U64(t, palette[10].r, a->lighting_draft.color.r);
+				DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_LIGHTING_APPLY, 0, UI_VIA_TEST));
 				DD_EXPECT_EQ_U64(t, palette[10].r, keyboard->data.lighting.state.color.r);
 				DD_EXPECT_EQ_U64(t, palette[10].g, keyboard->data.lighting.state.color.g);
 				DD_EXPECT_EQ_U64(t, palette[10].b, keyboard->data.lighting.state.color.b);
-				DD_EXPECT_EQ_U64(t, palette[10].r, a->lighting_draft.color.r);
 			}
 		}
 
-		/* Typing a hex color updates the draft and Sync All propagates across both fixture devices. */
+		/* Typing a hex color updates the draft and Sync All propagates across all three backends. */
 		DD_EXPECT_OK(t, act(view, SM_ID_LIGHTING_HEX, UI_DO_SET_TEXT, 0, 0.0, dd_string_cstr("#FF6000")));
 		DD_EXPECT_EQ_U64(t, 255, a->lighting_draft.color.r);
 		DD_EXPECT_EQ_U64(t, 96, a->lighting_draft.color.g);
@@ -1279,6 +1478,14 @@ static void test_lighting_tab_and_sync(dd_test* t)
 		DD_EXPECT_EQ_U64(t, 255, sm_table_shown_row(&a->lighting, 0)->data.lighting.state.color.r);
 		DD_EXPECT_EQ_U64(t, 255, sm_table_shown_row(&a->lighting, 1)->data.lighting.state.color.r);
 		DD_EXPECT_EQ_U64(t, 96, sm_table_shown_row(&a->lighting, 1)->data.lighting.state.color.g);
+		const sm_row* lamp = sm_table_shown_row(&a->lighting, 2);
+		if (DD_EXPECT(t, lamp != NULL))
+		{
+			DD_EXPECT_EQ_U64(t, SM_LIGHTING_SOLID_STATIC, lamp->data.lighting.state.mode);
+			DD_EXPECT_EQ_U64(t, 255, lamp->data.lighting.state.color.r);
+			DD_EXPECT_EQ_U64(t, 96, lamp->data.lighting.state.color.g);
+			DD_EXPECT_EQ_U64(t, 100, lamp->data.lighting.state.brightness);
+		}
 
 		/* Switching telemetry sync updates reactive_source. */
 		DD_EXPECT_OK(t, act(view, SM_ID_LIGHTING_REACTIVE, UI_DO_SELECT, 0, (double)SM_ID_LIGHTING_REACTIVE_CPU,
@@ -1290,25 +1497,42 @@ static void test_lighting_tab_and_sync(dd_test* t)
 		DD_EXPECT_EQ_U64(t, SM_EVISION_MODE_OFF, sm_table_selected_row(&a->lighting)->data.lighting.state.mode);
 		DD_EXPECT_EQ_U64(t, 0, sm_table_selected_row(&a->lighting)->data.lighting.state.brightness);
 
-		/* Picking a swatch on a device that is off lights it again: Static, at full brightness. */
+		/* Picking a swatch on a device that is off prepares Static at full brightness without turning it on. */
 		if (DD_EXPECT(t, click_swatch(t, a, 0)))
 		{
 			keyboard = sm_table_selected_row(&a->lighting);
 			if (DD_EXPECT(t, keyboard != NULL))
 			{
+				DD_EXPECT_EQ_U64(t, SM_EVISION_MODE_OFF, keyboard->data.lighting.state.mode);
+				DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_LIGHTING_APPLY, 0, UI_VIA_TEST));
 				DD_EXPECT_EQ_U64(t, SM_EVISION_MODE_STATIC, keyboard->data.lighting.state.mode);
 				DD_EXPECT_EQ_U64(t, keyboard->data.lighting.max_brightness, keyboard->data.lighting.state.brightness);
 				DD_EXPECT_EQ_U64(t, palette[0].r, keyboard->data.lighting.state.color.r);
 			}
 		}
 
-		/* Choosing a mode away from Off restores brightness, so Apply lights the keyboard again. */
-		DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_LIGHTING_OFF, 0, UI_VIA_TEST));
+		/* Off remains a mode and is applied by the same button. */
+		sm_lighting_set_draft_mode(a, SM_EVISION_MODE_OFF);
+		DD_EXPECT_EQ_U64(t, SM_EVISION_MODE_STATIC, sm_table_selected_row(&a->lighting)->data.lighting.state.mode);
+		DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_LIGHTING_APPLY, 0, UI_VIA_TEST));
+		DD_EXPECT_EQ_U64(t, SM_EVISION_MODE_OFF, sm_table_selected_row(&a->lighting)->data.lighting.state.mode);
 		sm_lighting_set_draft_mode(a, SM_EVISION_MODE_BREATHING);
 		DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_LIGHTING_APPLY, 0, UI_VIA_TEST));
 		DD_EXPECT_EQ_U64(t, SM_EVISION_MODE_BREATHING, sm_table_selected_row(&a->lighting)->data.lighting.state.mode);
 		DD_EXPECT(t, sm_table_selected_row(&a->lighting)->data.lighting.state.brightness > 0);
 
+		if (lamp != NULL)
+		{
+			sm_select_lighting(a, lamp->id);
+			if (DD_EXPECT_OK(t, ui_window_snapshot(w, &pack, &snap)) && snap != NULL)
+			{
+				DD_EXPECT(t, find_node(snap, view, SM_ID_LIGHTING_COLOR) != NULL);
+				DD_EXPECT(t, find_node(snap, view, SM_ID_LIGHTING_BRIGHTNESS) != NULL);
+				DD_EXPECT(t, find_node(snap, view, SM_ID_LIGHTING_SPEED) == NULL);
+				DD_EXPECT(t, find_node(snap, view, SM_ID_LIGHTING_RANDOM) == NULL);
+				dd_block_free(&snap->block, t->alloc);
+			}
+		}
 		DD_EXPECT_EQ_I64(t, 0, end(t));
 	}
 }
@@ -1321,6 +1545,7 @@ static const dd_test_case ui_cases[] = {
 	{"live_process_sort_and_resize", test_live_process_sort_and_resize},
 	{"process_network_status", test_process_network_status},
 	{"network_failed_text", test_network_failed_text},
+	{"network_names", test_network_names},
 	{"flat_application_menu", test_flat_application_menu},
 	{"windows_tab_where_listed", test_windows_tab_where_listed},
 	{"selection_and_refresh_identity", test_selection_and_refresh_identity},

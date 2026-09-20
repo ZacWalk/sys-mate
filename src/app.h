@@ -10,6 +10,7 @@
 #include "native.h"
 
 #include "libdesktop/platform.h"
+#include "libdesktop/sys/tasks.h"
 #include "libdesktop/ui.h"
 
 #include <stdbool.h>
@@ -21,7 +22,7 @@ enum
 	SM_WINDOW = 1,
 	SM_CHARTS = 6,
 	SM_HISTORY = 60,
-	SM_APP_ICON_SIZE = 96,
+	SM_APP_ICON_SIZE = 120,
 	SM_MIN_WIDTH = 800, /* a list tab's bar: its filter and four buttons */
 	SM_MIN_HEIGHT = 464,
 	SM_SAMPLE_MS = 1000, /* the performance and process sample period */
@@ -54,7 +55,7 @@ typedef enum sm_chart
 	SM_CHART_DISK,
 	SM_CHART_NETWORK,
 	SM_CHART_GPU,
-	SM_CHART_HANDLES
+	SM_CHART_GPU_TEMP
 } sm_chart;
 
 /* The commands, from 1: command_states[id - 1] is each one's state. */
@@ -82,7 +83,9 @@ enum
 	SM_CMD_LIGHTING_APPLY,
 	SM_CMD_LIGHTING_SYNC_ALL,
 	SM_CMD_LIGHTING_OFF,
-	SM_COMMANDS = SM_CMD_LIGHTING_OFF
+	SM_CMD_SUPPORT,
+	SM_CMD_AUTHOR,
+	SM_COMMANDS = SM_CMD_AUTHOR
 };
 
 /* The application popup and the lists' row menus. */
@@ -165,9 +168,18 @@ enum
 	SM_ID_LIGHTING_REACTIVE_GPU,
 	SM_ID_LIGHTING_STATUS,
 	SM_ID_LIGHTING_RESCAN,
-	SM_ID_LIGHTING_OFF,
+	SM_ID_LIGHTING_OFF, /* former button; retain other lighting control IDs */
 	SM_ID_LIGHTING_SYNC,
-	SM_ID_LIGHTING_APPLY
+	SM_ID_LIGHTING_APPLY,
+	SM_ID_LIGHTING_SPEED_ROW,
+	SM_ID_LIGHTING_FLAGS_ROW,
+	SM_ID_NETWORK_RESOLVE,
+	SM_ID_WINDOW_BUTTONS,
+	SM_ID_MINIMISE,
+	SM_ID_MAXIMISE,
+	SM_ID_CAPTION_CLOSE,
+	SM_ID_ABOUT_SUPPORT,
+	SM_ID_APP_NAME
 };
 
 /* A chart's record: one sample of one series, keyed by the sample's number. */
@@ -199,13 +211,12 @@ typedef struct sm_empty
 	char text[SM_TEXT_BYTES];
 } sm_empty;
 
-/* A tab's filter, its buttons and the room between them. */
+/* A tab's filter and buttons. */
 typedef struct sm_bar
 {
 	ui_box_state row;
 	ui_edit_state filter;
 	char filter_text[SM_FILTER_BYTES];
-	ui_spacer_state spacer;
 	ui_button_state buttons[4];
 } sm_bar;
 
@@ -215,6 +226,14 @@ typedef struct sm_main_view
 	ui_box_state root;
 	ui_box_state app_header;
 	ui_picture_state app_icon;
+	ui_box_state header_stack;
+	ui_box_state caption;
+	ui_label_state app_name;
+	ui_box_state window_buttons;
+	ui_separator_state caption_separator;
+	ui_button_state minimise;
+	ui_button_state maximise;
+	ui_button_state caption_close;
 	ui_tabs_state tabs;
 	ui_button_state menu;
 	ui_switch_state pages;
@@ -239,6 +258,7 @@ typedef struct sm_main_view
 	ui_table_state network;
 	sm_empty network_empty;
 	sm_bar network_bar;
+	ui_check_state network_resolve;
 	/* Windows */
 	ui_box_state windows_page;
 	ui_box_state windows_lists;
@@ -260,6 +280,7 @@ typedef struct sm_main_view
 	ui_box_state lighting_list_box;
 	ui_table_state lighting_devices;
 	sm_empty lighting_empty;
+	ui_button_state lighting_rescan;
 	ui_box_state lighting_studio;
 	ui_label_state lighting_title;
 	char lighting_title_text[SM_TEXT_BYTES];
@@ -294,13 +315,15 @@ typedef struct sm_main_view
 	char lighting_status_text[SM_TEXT_BYTES];
 	sm_lighting_mode_info lighting_modes[24];
 	uint32_t lighting_modes_bound; /* the protocol the mode dropdown lists + 1; 0: none */
-	sm_bar lighting_bar;
+	ui_box_state lighting_actions;
+	ui_button_state lighting_sync;
+	ui_button_state lighting_apply;
 	/* About */
 	ui_box_state about_page;
 	ui_box_state about_titles;
 	ui_label_state about_name;
 	ui_label_state about_version;
-	ui_label_state about_copyright;
+	ui_button_state about_copyright;
 	ui_separator_state about_rule;
 	ui_table_state summary;
 	sm_bar about_bar;
@@ -343,6 +366,33 @@ typedef struct sm_question
 
 /* ---- The state ---------------------------------------------------------------------------------------------------- */
 
+enum
+{
+	SM_DNS_ENTRIES = 128,
+	SM_DNS_WORKERS = 2
+};
+
+typedef struct sm_dns_entry
+{
+	char address[64];
+	char name[SM_DNS_NAME_BYTES];
+	uint64_t expires;
+	bool wanted;
+	bool running;
+	uint32_t ready;
+} sm_dns_entry;
+
+typedef struct sm_dns
+{
+	bool enabled;
+	sys_tasks* tasks;
+	sys_strand strand;
+	sys_queue queue;
+	sys_queue* queues[1];
+	sys_task items[SM_DNS_WORKERS];
+	sm_dns_entry entries[SM_DNS_ENTRIES];
+} sm_dns;
+
 typedef struct sm_app
 {
 	const dd_allocator* alloc;
@@ -361,6 +411,8 @@ typedef struct sm_app
 	sm_table summary_table;
 	sm_expansion process_tree; /* the processes whose children are hidden: all open by default */
 	sm_expansion window_tree;  /* the windows whose children show: all closed by default */
+	sm_expansion network_tree;
+	sm_dns dns;
 	sm_filter filters[SM_TAB_COUNT];
 	bool modules_unavailable; /* the selected process's modules could not be read */
 	bool processes_failed;
@@ -381,7 +433,6 @@ typedef struct sm_app
 
 	sm_sample sample;
 	double network_peak;
-	double handle_peak;
 	sm_chart_record history[SM_CHARTS][SM_HISTORY];
 	uint32_t history_count; /* the records each chart holds, at most SM_HISTORY */
 	uint32_t history_first; /* the oldest's index, once the ring is full */
@@ -392,8 +443,8 @@ typedef struct sm_app
 	bool answered;     /* its OK was pressed: what it asks is done once it has closed */
 	bool message_open; /* a message shows */
 
-	draw_texture_ref icon_texture; /* the header icon, decoded once it is first asked for */
-	ld_size icon_size;
+	draw_texture_ref tab_texture[SM_TAB_COUNT];
+	ld_size tab_image_size[SM_TAB_COUNT];
 
 	dd_arena scratch;     /* what one refresh, sample or command needs for a moment: restored after it */
 	dd_arena agent_arena; /* what one agent call makes: freed whole at the start of the next */
@@ -438,6 +489,7 @@ bool sm_read_listing(sm_app* a, sm_listing listing, uint32_t pid, sm_table* t);
 void sm_refresh_processes(sm_app* a);
 void sm_refresh_modules(sm_app* a);
 void sm_refresh_network(sm_app* a);
+void sm_resolve_names(sm_app* a, bool enabled);
 void sm_refresh_windows(sm_app* a);
 void sm_refresh_properties(sm_app* a);
 void sm_refresh_lighting(sm_app* a);
@@ -451,7 +503,7 @@ void sm_select_window(sm_app* a, uint64_t id);
 void sm_select_lighting(sm_app* a, uint64_t id);
 void sm_lighting_set_reactive(sm_app* a, sm_reactive_source source);
 void sm_lighting_apply_selected(sm_app* a);
-/* A quick-pick swatch: the colour applied to the selected device at once, an Off or colourless mode made Static. */
+/* A quick-pick swatch edits the draft, replacing an Off or colourless mode with Static. */
 void sm_lighting_pick_color(sm_app* a, sm_rgb_color color);
 /* A mode chosen for the draft; leaving Off with no brightness restores the device's full brightness. */
 void sm_lighting_set_draft_mode(sm_app* a, uint8_t mode);
@@ -467,9 +519,9 @@ void sm_pick_window(sm_app* a, uint64_t id);
 
 /* A sample of the monitor, into each chart's history, and a Processes refresh if that tab is visible. */
 void sm_take_sample(sm_app* a);
-/* A chart's current value as its card writes it: "12.3%", a rate, a count, or "n/a". */
+/* A chart's current value as its card writes it: "12.3%", a rate, a temperature, or "n/a". */
 dd_string sm_chart_value(const sm_app* a, sm_chart chart, bool whole_percent, dd_arena* arena);
-/* A chart's latest value in percent, 0 before the first sample. */
+/* A chart's latest value in percent or degrees Celsius, 0 before the first sample. */
 double sm_chart_last(const sm_app* a, sm_chart chart);
 /* A card's line of detail. */
 dd_string sm_chart_detail(const sm_app* a, sm_chart chart, dd_arena* arena);

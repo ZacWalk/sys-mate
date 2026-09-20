@@ -58,7 +58,7 @@ def main():
                   and mine.get("modules_available") is True,
                   f"system_processes(pid={my_pid}) inspects current process and modules ({len(mine.get('modules', []))})")
 
-            for invalid_pid in (0, 2**32):
+            for invalid_pid in (0, 1.5, 2**32):
                 result = session.call("system_processes", {"pid": invalid_pid})
                 check(result.get("isError") is True, f"system_processes rejects PID {invalid_pid}")
 

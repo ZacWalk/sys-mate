@@ -16,6 +16,24 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Windows supplies the command icons in Segoe. SDL uses the system text font, not Segoe's private code points. */
+enum
+{
+#ifdef _WIN32
+	SM_ICON_MENU = 0xE712,
+	SM_ICON_MINIMISE = 0,
+	SM_ICON_MAXIMISE = 0,
+	SM_ICON_RESTORE = 0xE923,
+	SM_ICON_CLOSE = 0
+#else
+	SM_ICON_MENU = 0x2026,
+	SM_ICON_MINIMISE = 0x2212,
+	SM_ICON_MAXIMISE = 0x25FB,
+	SM_ICON_RESTORE = 0x2750,
+	SM_ICON_CLOSE = 0x00D7
+#endif
+};
+
 /* NEEDS sys: a process cursor - sys_processes_open(sys_processes*, const dd_allocator*, dd_error*),
    sys_processes_next(sys_processes*, sys_process* out, size_t cap, dd_slice_u8 text, size_t* count, dd_error*),
    sys_processes_close(sys_processes*) - with the modules of one, terminate and the performance counters below. */
@@ -49,6 +67,7 @@ typedef struct sm_sample
 	double network_bytes_per_second;
 	double gpu_percent;
 	bool gpu_available;
+	double gpu_temperature_c; /* Hottest reported GPU, or zero when unavailable. */
 	uint64_t handle_count;
 	uint64_t disk_total_bytes;
 	uint64_t disk_free_bytes;
@@ -114,6 +133,13 @@ typedef struct sm_connection
 	uint32_t pid;
 	dd_string process_name;
 } sm_connection;
+
+enum
+{
+	SM_DNS_NAME_BYTES = 256
+};
+/* Blocking, worker only. The address is numeric and has no port. */
+bool sm_reverse_dns(const char* address, char name[SM_DNS_NAME_BYTES]);
 
 typedef struct sm_window
 {
@@ -224,7 +250,7 @@ const char* sm_show_module(const sm_module* module);
 const char* sm_terminate_process(const sm_process* process, const dd_allocator* alloc);
 const char* sm_show_window_process(const sm_window* window, const dd_allocator* alloc);
 const char* sm_close_window(const sm_window* window, const dd_allocator* alloc);
-const char* sm_open_issue(void);
+const char* sm_open_url(const char* url);
 
 /* The system summary the About page and the system_info tool show, in arena. */
 dd_status sm_system_summary(const sm_hardware* hardware, dd_arena* arena, sm_summary* out);
@@ -242,14 +268,32 @@ typedef struct sm_rgb_color
 typedef enum sm_lighting_kind
 {
 	SM_LIGHTING_KEYBOARD = 0,
-	SM_LIGHTING_MOUSE
+	SM_LIGHTING_MOUSE,
+	SM_LIGHTING_CHASSIS,
+	SM_LIGHTING_PERIPHERAL
 } sm_lighting_kind;
 
 typedef enum sm_lighting_protocol
 {
 	SM_LIGHTING_EVISION_V1 = 0,
-	SM_LIGHTING_XENTA_1D57
+	SM_LIGHTING_XENTA_1D57,
+	SM_LIGHTING_LAMP_ARRAY,
+	SM_LIGHTING_RGB_FUSION
 } sm_lighting_protocol;
+
+typedef enum sm_lighting_control
+{
+	SM_LIGHTING_READY = 0,
+	SM_LIGHTING_CONNECTING,
+	SM_LIGHTING_UNAVAILABLE,
+	SM_LIGHTING_DISCOVERED
+} sm_lighting_control;
+
+enum
+{
+	SM_LIGHTING_SOLID_OFF = 0,
+	SM_LIGHTING_SOLID_STATIC = 1
+};
 
 typedef enum sm_reactive_source
 {
@@ -304,6 +348,9 @@ enum
 	SM_EVISION_CUSTOM_CHUNKS = 7,
 	SM_XENTA_LIGHT_REPORT_SIZE = 15,
 	SM_XENTA_GRANT_REPORT_SIZE = 8,
+	SM_RGB_FUSION_REPORT_ID = 0xCC,
+	SM_RGB_FUSION_REPORT_SIZE = 64,
+	SM_RGB_FUSION_REPORT_COUNT = 9,
 	SM_LIGHTING_PALETTE_COUNT = 16
 };
 
@@ -338,6 +385,7 @@ typedef struct sm_lighting_device
 	dd_string status_text;
 	sm_lighting_kind kind;
 	sm_lighting_protocol protocol;
+	sm_lighting_control control;
 	uint16_t vendor_id;
 	uint16_t product_id;
 	uint8_t min_brightness;
@@ -372,6 +420,10 @@ const sm_lighting_mode_info* sm_lighting_find_mode_code(sm_lighting_protocol pro
 const sm_lighting_mode_info* sm_lighting_find_mode_id(sm_lighting_protocol protocol, dd_string id);
 dd_string sm_lighting_mode_label(sm_lighting_protocol protocol, uint8_t code);
 const sm_rgb_color* sm_lighting_palette(size_t* count);
+bool sm_lighting_mode_is_off(sm_lighting_protocol protocol, uint8_t mode);
+bool sm_lighting_state_is_off(const sm_lighting_device* device, const sm_lighting_state* state);
+void sm_lighting_state_off(const sm_lighting_device* device, sm_lighting_state* state);
+void sm_lighting_state_solid(const sm_lighting_device* device, sm_lighting_state* state);
 
 sm_lighting_state sm_lighting_map_synced(const sm_lighting_device* source, const sm_lighting_state* source_state,
                                          const sm_lighting_device* target);
@@ -391,10 +443,18 @@ void sm_xenta_build_lighting_report(const sm_lighting_state* state, const uint8_
                                     bool high_nibble_mode, uint8_t out[SM_XENTA_LIGHT_REPORT_SIZE]);
 bool sm_xenta_decode_lighting_report(const uint8_t* report, size_t len, bool high_nibble_mode, sm_lighting_state* out);
 
-/* Platform-implemented HID lighting operations (native_win_lighting.c; stubs on Linux/macOS). */
+/* Stages one setting for every RGB Fusion channel, followed by a volatile apply. */
+bool sm_rgb_fusion_build_reports(const sm_lighting_state* state,
+                                 uint8_t out[SM_RGB_FUSION_REPORT_COUNT][SM_RGB_FUSION_REPORT_SIZE]);
+
+/* Platform lighting operations. Scan, poll, apply and stop on the same thread. */
 bool sm_lighting_supported(void);
 dd_status sm_lighting_snapshot(dd_arena* arena, sm_lighting_slice* out);
-/* Returns null when applied, else a literal error message. Updates device->state and status_text on success. */
+/* Advances OS-owned asynchronous discovery and writes without waiting. True when the listing changed. */
+bool sm_lighting_poll(void);
+void sm_lighting_stop(void);
+/* Returns null when applied or queued, else a literal error message. Updates status_text; CONNECTING means queued,
+   and state changes only after a write succeeds. */
 const char* sm_lighting_apply(sm_lighting_device* device, const sm_lighting_state* state);
 
 #endif

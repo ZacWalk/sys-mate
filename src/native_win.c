@@ -20,6 +20,7 @@
 #include <psapi.h>
 #include <tlhelp32.h>
 #include <winternl.h>
+#include <d3dkmthk.h>
 
 #include <inttypes.h>
 #include <math.h>
@@ -265,16 +266,21 @@ static DWORD fetch_table(const sm_table_kind kind, void* buffer, ULONG* size)
 }
 
 /* The table of one kind, in scratch: null where the system has none. */
-static void* query_table(dd_arena* scratch, const sm_table_kind kind)
+static void* query_table(dd_arena* scratch, const sm_table_kind kind, dd_status* result)
 {
+	if (*result != DD_OK)
+	{
+		return NULL;
+	}
 	ULONG size = 0;
 	DWORD status = fetch_table(kind, NULL, &size);
 	void* table = NULL;
-	while (status == ERROR_INSUFFICIENT_BUFFER)
+	for (int attempt = 0; status == ERROR_INSUFFICIENT_BUFFER && attempt < 5; ++attempt)
 	{
 		table = dd_arena_bytes(scratch, size).p;
 		if (table == NULL)
 		{
+			*result = DD_NO_MEMORY;
 			return NULL;
 		}
 		status = fetch_table(kind, table, &size);
@@ -282,6 +288,10 @@ static void* query_table(dd_arena* scratch, const sm_table_kind kind)
 		{
 			table = NULL;
 		}
+	}
+	if (status != NO_ERROR && status != ERROR_NOT_SUPPORTED && status != ERROR_NO_DATA)
+	{
+		*result = DD_IO;
 	}
 	return status == NO_ERROR ? table : NULL;
 }
@@ -311,9 +321,9 @@ dd_status sm_snapshot_network(dd_arena* arena, sm_connection_slice* out)
 	out->len = 0;
 	dd_arena scratch;
 	dd_arena_init_growable(&scratch, arena->alloc, 0);
-	process_names(arena, &names);
+	dd_status status = process_names(arena, &names);
 
-	void* tcp4 = query_table(&scratch, SM_TABLE_TCP4);
+	void* tcp4 = query_table(&scratch, SM_TABLE_TCP4, &status);
 	if (tcp4 != NULL)
 	{
 		const MIB_TCPTABLE_OWNER_PID* table = tcp4;
@@ -327,7 +337,7 @@ dd_status sm_snapshot_network(dd_arena* arena, sm_connection_slice* out)
 		}
 	}
 
-	void* tcp6 = query_table(&scratch, SM_TABLE_TCP6);
+	void* tcp6 = query_table(&scratch, SM_TABLE_TCP6, &status);
 	if (tcp6 != NULL)
 	{
 		const MIB_TCP6TABLE_OWNER_PID* table = tcp6;
@@ -343,7 +353,7 @@ dd_status sm_snapshot_network(dd_arena* arena, sm_connection_slice* out)
 		}
 	}
 
-	void* udp4 = query_table(&scratch, SM_TABLE_UDP4);
+	void* udp4 = query_table(&scratch, SM_TABLE_UDP4, &status);
 	if (udp4 != NULL)
 	{
 		const MIB_UDPTABLE_OWNER_PID* table = udp4;
@@ -355,7 +365,7 @@ dd_status sm_snapshot_network(dd_arena* arena, sm_connection_slice* out)
 		}
 	}
 
-	void* udp6 = query_table(&scratch, SM_TABLE_UDP6);
+	void* udp6 = query_table(&scratch, SM_TABLE_UDP6, &status);
 	if (udp6 != NULL)
 	{
 		const MIB_UDP6TABLE_OWNER_PID* table = udp6;
@@ -371,7 +381,7 @@ dd_status sm_snapshot_network(dd_arena* arena, sm_connection_slice* out)
 	dd_arena_free(&scratch);
 	out->p = (sm_connection*)result.items;
 	out->len = result.count;
-	return DD_OK;
+	return status;
 }
 
 static void read_process_gpu(sm_process* processes, size_t count);
@@ -1037,6 +1047,30 @@ static double read_gpu(bool* available)
 	return fmin(fmax(busiest, 0.0), 100.0);
 }
 
+static void read_gpu_temperature(sm_sample* out)
+{
+	D3DKMT_ENUMADAPTERS adapters = {0};
+	if (D3DKMTEnumAdapters(&adapters) < 0)
+	{
+		return;
+	}
+	for (ULONG i = 0; i < adapters.NumAdapters; ++i)
+	{
+		const D3DKMT_HANDLE handle = adapters.Adapters[i].hAdapter;
+		D3DKMT_ADAPTER_PERFDATA data = {0};
+		D3DKMT_QUERYADAPTERINFO query = {.hAdapter = handle,
+		                                 .Type = KMTQAITYPE_ADAPTERPERFDATA,
+		                                 .pPrivateDriverData = &data,
+		                                 .PrivateDriverDataSize = sizeof data};
+		if (D3DKMTQueryAdapterInfo(&query) >= 0)
+		{
+			sm_record_gpu_temperature(out, (double)data.Temperature / 10.0);
+		}
+		const D3DKMT_CLOSEADAPTER close = {.hAdapter = handle};
+		(void)D3DKMTCloseAdapter(&close);
+	}
+}
+
 void sm_monitor_sample(sm_sample* out)
 {
 	memset(out, 0, sizeof *out);
@@ -1052,6 +1086,7 @@ void sm_monitor_sample(sm_sample* out)
 	out->handle_count = handles > 0.0 ? (uint64_t)handles : 0;
 	out->network_bytes_per_second = read_network();
 	out->gpu_percent = read_gpu(&out->gpu_available);
+	read_gpu_temperature(out);
 
 	MEMORYSTATUSEX memory;
 	memset(&memory, 0, sizeof memory);

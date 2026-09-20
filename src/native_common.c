@@ -6,6 +6,15 @@
 #include <stdio.h>
 #include <string.h>
 
+void sm_record_gpu_temperature(sm_sample* sample, const double celsius)
+{
+	/* Drivers can return zero or a sentinel even when the query succeeds. */
+	if (celsius > sample->gpu_temperature_c && celsius <= 150.0)
+	{
+		sample->gpu_temperature_c = celsius;
+	}
+}
+
 /* ---- The process order -------------------------------------------------------------------------------------------- */
 
 static bool process_before(const sm_process* left, const sm_process* right)
@@ -135,10 +144,11 @@ static dd_status cursor_begin(sm_cursor* it, const uint32_t listing, const dd_al
 static dd_status cursor_taken(sm_cursor* it, const dd_status status, const void* records, const size_t count,
                               dd_error* err)
 {
-	if (status != DD_OK)
+	if (status != DD_OK || it->arena.failed)
 	{
+		const dd_status failure = it->arena.failed ? DD_NO_MEMORY : status;
 		sm_cursor_close(it);
-		return dd_fail(err, status, dd_string_cstr("The system's listing could not be read."));
+		return dd_fail(err, failure, dd_string_cstr("The system's listing could not be read."));
 	}
 	it->records = records;
 	it->count = count;
@@ -344,10 +354,10 @@ const char* sm_show_module(const sm_module* module)
 	return NULL;
 }
 
-const char* sm_open_issue(void)
+const char* sm_open_url(const char* url)
 {
 	dd_error error = {0};
-	if (sys_open_url(dd_string_cstr("https://github.com/ZacWalk/sys-mate/issues"), &error) != DD_OK)
+	if (sys_open_url(dd_string_cstr(url), &error) != DD_OK)
 	{
 		return "The requested action could not be started.";
 	}
@@ -388,6 +398,11 @@ static const sm_lighting_mode_info xenta_modes[] = {
 	{SM_XENTA_MODE_STATIC_DPI + 1,    SM_XENTA_MODE_STATIC_DPI,    false, false, false, false, DD_STR("static_dpi"),    DD_STR("Static DPI")},
 	{SM_XENTA_MODE_BREATHING_DPI + 1, SM_XENTA_MODE_BREATHING_DPI, false, true,  false, false, DD_STR("breathing_dpi"), DD_STR("Breathing DPI")},
 	{SM_XENTA_MODE_OFF + 1,           SM_XENTA_MODE_OFF,           false, false, false, false, DD_STR("off"),           DD_STR("Off")},
+};
+
+static const sm_lighting_mode_info solid_modes[] = {
+	{SM_LIGHTING_SOLID_STATIC + 1, SM_LIGHTING_SOLID_STATIC, true,  false, false, false, DD_STR("static"), DD_STR("Solid")},
+	{SM_LIGHTING_SOLID_OFF + 1,    SM_LIGHTING_SOLID_OFF,    false, false, false, false, DD_STR("off"),    DD_STR("Off")},
 };
 
 static const sm_rgb_color lighting_palette[SM_LIGHTING_PALETTE_COUNT] = {
@@ -580,6 +595,8 @@ dd_string sm_lighting_kind_label(const sm_lighting_kind kind)
 	{
 	case SM_LIGHTING_KEYBOARD: return dd_string_cstr("Keyboard");
 	case SM_LIGHTING_MOUSE: return dd_string_cstr("Mouse");
+	case SM_LIGHTING_CHASSIS: return dd_string_cstr("Chassis");
+	case SM_LIGHTING_PERIPHERAL: return dd_string_cstr("Peripheral");
 	}
 	return dd_string_cstr("Peripheral");
 }
@@ -590,6 +607,8 @@ dd_string sm_lighting_protocol_label(const sm_lighting_protocol protocol)
 	{
 	case SM_LIGHTING_EVISION_V1: return dd_string_cstr("EVision HID");
 	case SM_LIGHTING_XENTA_1D57: return dd_string_cstr("Xenta 1D57 HID");
+	case SM_LIGHTING_LAMP_ARRAY: return dd_string_cstr("Windows Dynamic Lighting");
+	case SM_LIGHTING_RGB_FUSION: return dd_string_cstr("Gigabyte RGB Fusion HID");
 	}
 	return dd_string_cstr("HID");
 }
@@ -605,28 +624,116 @@ dd_string sm_reactive_source_label(const sm_reactive_source source)
 	return dd_string_cstr("Manual");
 }
 
+typedef struct sm_lighting_profile
+{
+	const sm_lighting_mode_info* modes;
+	size_t count;
+	uint8_t off_mode;
+	uint8_t solid_mode;
+	bool zero_is_off;
+} sm_lighting_profile;
+
+static const sm_lighting_profile lighting_profiles[] = {
+	[SM_LIGHTING_EVISION_V1] = {evision_modes, sizeof evision_modes / sizeof evision_modes[0], SM_EVISION_MODE_OFF,
+                                SM_EVISION_MODE_STATIC, true},
+	[SM_LIGHTING_XENTA_1D57] = {xenta_modes, sizeof xenta_modes / sizeof xenta_modes[0], SM_XENTA_MODE_OFF,
+                                SM_XENTA_MODE_STATIC, false},
+	[SM_LIGHTING_LAMP_ARRAY] = {solid_modes, sizeof solid_modes / sizeof solid_modes[0], SM_LIGHTING_SOLID_OFF,
+                                SM_LIGHTING_SOLID_STATIC, true},
+	[SM_LIGHTING_RGB_FUSION] = {solid_modes, sizeof solid_modes / sizeof solid_modes[0], SM_LIGHTING_SOLID_OFF,
+                                SM_LIGHTING_SOLID_STATIC, true},
+};
+
+bool sm_rgb_fusion_build_reports(const sm_lighting_state* state,
+                                 uint8_t out[SM_RGB_FUSION_REPORT_COUNT][SM_RGB_FUSION_REPORT_SIZE])
+{
+	enum
+	{
+		channels = SM_RGB_FUSION_REPORT_COUNT - 1,
+		fixed_brightness_max = 90,
+		brightness_max = 100
+	};
+	if (state->brightness > brightness_max ||
+	    (state->mode != SM_LIGHTING_SOLID_STATIC && state->mode != SM_LIGHTING_SOLID_OFF))
+	{
+		return false;
+	}
+	const bool on = state->mode == SM_LIGHTING_SOLID_STATIC && state->brightness != 0;
+	const uint8_t brightness = on ? (uint8_t)((state->brightness * fixed_brightness_max + brightness_max / 2) /
+	                                          brightness_max)
+	                              : 0;
+	memset(out, 0, SM_RGB_FUSION_REPORT_COUNT * SM_RGB_FUSION_REPORT_SIZE);
+	for (size_t channel = 0; channel < channels; ++channel)
+	{
+		uint8_t* report = out[channel];
+		report[0] = SM_RGB_FUSION_REPORT_ID;
+		report[1] = (uint8_t)(0x20 + channel);
+		report[2] = (uint8_t)(1u << channel);
+		report[11] = 0x01; /* Fixed effect, also used for off. */
+		report[12] = brightness;
+		report[14] = on ? state->color.b : 0;
+		report[15] = on ? state->color.g : 0;
+		report[16] = on ? state->color.r : 0;
+	}
+	out[channels][0] = SM_RGB_FUSION_REPORT_ID;
+	out[channels][1] = 0x28;
+	out[channels][2] = 0xFF;
+	return true;
+}
+
+static const sm_lighting_profile* lighting_profile(const sm_lighting_protocol protocol)
+{
+	const size_t index = (size_t)protocol;
+	return index < sizeof lighting_profiles / sizeof lighting_profiles[0] ? &lighting_profiles[index] : NULL;
+}
+
 const sm_lighting_mode_info* sm_lighting_modes(const sm_lighting_protocol protocol, size_t* count)
 {
-	switch (protocol)
-	{
-	case SM_LIGHTING_EVISION_V1:
-		if (count != NULL)
-		{
-			*count = sizeof evision_modes / sizeof evision_modes[0];
-		}
-		return evision_modes;
-	case SM_LIGHTING_XENTA_1D57:
-		if (count != NULL)
-		{
-			*count = sizeof xenta_modes / sizeof xenta_modes[0];
-		}
-		return xenta_modes;
-	}
+	const sm_lighting_profile* profile = lighting_profile(protocol);
 	if (count != NULL)
 	{
-		*count = 0;
+		*count = profile != NULL ? profile->count : 0;
 	}
-	return NULL;
+	return profile != NULL ? profile->modes : NULL;
+}
+
+bool sm_lighting_mode_is_off(const sm_lighting_protocol protocol, const uint8_t mode)
+{
+	const sm_lighting_profile* profile = lighting_profile(protocol);
+	return profile != NULL && mode == profile->off_mode;
+}
+
+bool sm_lighting_state_is_off(const sm_lighting_device* device, const sm_lighting_state* state)
+{
+	const sm_lighting_profile* profile = lighting_profile(device->protocol);
+	return profile != NULL && (state->mode == profile->off_mode || (profile->zero_is_off && state->brightness == 0));
+}
+
+void sm_lighting_state_off(const sm_lighting_device* device, sm_lighting_state* state)
+{
+	const sm_lighting_profile* profile = lighting_profile(device->protocol);
+	if (profile != NULL)
+	{
+		state->mode = profile->off_mode;
+		if (profile->zero_is_off)
+		{
+			state->brightness = 0;
+		}
+	}
+}
+
+void sm_lighting_state_solid(const sm_lighting_device* device, sm_lighting_state* state)
+{
+	const sm_lighting_profile* profile = lighting_profile(device->protocol);
+	if (profile != NULL)
+	{
+		state->mode = profile->solid_mode;
+		state->random_color = false;
+		if (state->brightness == 0 || state->brightness < device->min_brightness)
+		{
+			state->brightness = device->max_brightness;
+		}
+	}
 }
 
 const sm_lighting_mode_info* sm_lighting_find_mode_code(const sm_lighting_protocol protocol, const uint8_t code)
@@ -680,16 +787,13 @@ sm_lighting_state sm_lighting_map_synced(const sm_lighting_device* source, const
 	sm_lighting_state result = target->state;
 	const double source_max = source->max_brightness > 0 ? (double)source->max_brightness : 1.0;
 	const double ratio = clamp_f64((double)source_state->brightness / source_max, 0.0, 1.0);
-	const bool source_is_off =
-	    (source->protocol == SM_LIGHTING_EVISION_V1 &&
-	     (source_state->mode == SM_EVISION_MODE_OFF || source_state->brightness == 0)) ||
-	    (source->protocol == SM_LIGHTING_XENTA_1D57 && source_state->mode == SM_XENTA_MODE_OFF);
+	const bool source_is_off = sm_lighting_state_is_off(source, source_state);
 	long scaled;
 
 	result.color = source_state->color;
 	result.speed = clamp_u8(source_state->speed, target->min_speed, target->max_speed);
-	result.direction = source_state->direction;
-	result.random_color = source_state->random_color;
+	result.direction = target->supports_direction ? source_state->direction : 0;
+	result.random_color = target->supports_random_color && source_state->random_color;
 
 	if (source->protocol == target->protocol)
 	{
@@ -709,16 +813,8 @@ sm_lighting_state sm_lighting_map_synced(const sm_lighting_device* source, const
 
 	if (source_is_off)
 	{
-		if (target->protocol == SM_LIGHTING_EVISION_V1)
-		{
-			result.mode = SM_EVISION_MODE_OFF;
-			result.brightness = 0;
-		}
-		else
-		{
-			result.mode = SM_XENTA_MODE_OFF;
-			result.brightness = target->min_brightness > 1 ? target->min_brightness : (uint8_t)1;
-		}
+		result.brightness = target->min_brightness > 1 ? target->min_brightness : (uint8_t)1;
+		sm_lighting_state_off(target, &result);
 		return result;
 	}
 
@@ -736,7 +832,7 @@ sm_lighting_state sm_lighting_map_synced(const sm_lighting_device* source, const
 		result.brightness = (uint8_t)scaled;
 	}
 
-	if (target->protocol == SM_LIGHTING_XENTA_1D57)
+	if (source->protocol == SM_LIGHTING_EVISION_V1 && target->protocol == SM_LIGHTING_XENTA_1D57)
 	{
 		switch (source_state->mode)
 		{
@@ -752,7 +848,7 @@ sm_lighting_state sm_lighting_map_synced(const sm_lighting_device* source, const
 		default: result.mode = SM_XENTA_MODE_NEON; break;
 		}
 	}
-	else
+	else if (source->protocol == SM_LIGHTING_XENTA_1D57 && target->protocol == SM_LIGHTING_EVISION_V1)
 	{
 		switch (source_state->mode)
 		{
@@ -763,6 +859,10 @@ sm_lighting_state sm_lighting_map_synced(const sm_lighting_device* source, const
 		case SM_XENTA_MODE_COLOR_CYCLE: result.mode = SM_EVISION_MODE_SPECTRUM; break;
 		default: result.mode = SM_EVISION_MODE_WAVE_LONG; break;
 		}
+	}
+	else
+	{
+		sm_lighting_state_solid(target, &result);
 	}
 	return result;
 }

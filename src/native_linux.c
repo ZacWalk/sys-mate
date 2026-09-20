@@ -278,12 +278,6 @@ static bool starts_with(const dd_string text, const dd_string prefix)
 	return text.len >= prefix.len && (prefix.len == 0 || memcmp(text.p, prefix.p, prefix.len) == 0);
 }
 
-static bool ends_with(const dd_string text, const dd_string suffix)
-{
-	return text.len >= suffix.len &&
-	       (suffix.len == 0 || memcmp(text.p + text.len - suffix.len, suffix.p, suffix.len) == 0);
-}
-
 /* The value of a "name: value" or "name = value" line, as /proc/cpuinfo, /proc/meminfo and os-release write them. */
 static bool field(const dd_string text, const char* name, const uint8_t separator, dd_string* value)
 {
@@ -770,6 +764,49 @@ static void find_gpu_busy_path(void)
 	}
 }
 
+static void read_gpu_temperature(dd_arena* scratch, sm_sample* out)
+{
+	DIR* cards = opendir("/sys/class/drm");
+	if (cards == NULL)
+	{
+		return;
+	}
+	const struct dirent* card;
+	while ((card = readdir(cards)) != NULL)
+	{
+		uint64_t index;
+		if (strncmp(card->d_name, "card", 4) != 0 || !parse_u64(dd_string_cstr(card->d_name + 4), 10, &index))
+		{
+			continue;
+		}
+		char path[SM_PATH_BYTES];
+		snprintf(path, sizeof path, "/sys/class/drm/card%" PRIu64 "/device/hwmon", index);
+		DIR* sensors = opendir(path);
+		if (sensors == NULL)
+		{
+			continue;
+		}
+		const struct dirent* sensor;
+		while ((sensor = readdir(sensors)) != NULL)
+		{
+			if (strncmp(sensor->d_name, "hwmon", 5) != 0)
+			{
+				continue;
+			}
+			snprintf(path, sizeof path, "/sys/class/drm/card%" PRIu64 "/device/hwmon/%s/temp1_input", index,
+			         sensor->d_name);
+			dd_string text;
+			uint64_t milli;
+			if (read_file(scratch, path, &text) && parse_u64(trim(text), 10, &milli))
+			{
+				sm_record_gpu_temperature(out, (double)milli / 1000.0);
+			}
+		}
+		closedir(sensors);
+	}
+	closedir(cards);
+}
+
 static const char* tcp_state_name(const uint64_t state)
 {
 	switch (state)
@@ -857,11 +894,42 @@ static bool format_address(dd_arena* arena, const dd_string text, const bool ipv
 	return out->p != NULL;
 }
 
+static int compare_owner(const void* left, const void* right)
+{
+	const sm_pid_value* a = left;
+	const sm_pid_value* b = right;
+	if (a->value != b->value)
+	{
+		return a->value < b->value ? -1 : 1;
+	}
+	return a->pid < b->pid ? -1 : a->pid > b->pid ? 1 : 0;
+}
+
+/* Shared sockets keep the first (lowest PID) owner, as in the process list. */
+static uint32_t socket_owner(const sm_list* owners, const uint64_t inode)
+{
+	const sm_pid_value* items = (const sm_pid_value*)owners->items;
+	size_t low = 0;
+	size_t high = owners->count;
+	while (low < high)
+	{
+		const size_t mid = low + (high - low) / 2;
+		if (items[mid].value < inode)
+		{
+			low = mid + 1;
+		}
+		else
+		{
+			high = mid;
+		}
+	}
+	return low < owners->count && items[low].value == inode ? items[low].pid : 0;
+}
+
 /* The process holding each socket, by inode, among those whose descriptors this user can read. */
 static void socket_owners(dd_arena* arena, const sm_list* pids, sm_list* owners)
 {
 	sm_list_init(owners, sizeof(sm_pid_value), _Alignof(sm_pid_value));
-	static const char prefix[] = "socket:[";
 	for (size_t i = 0; i < pids->count; ++i)
 	{
 		const uint32_t pid = ((const sm_pid_value*)pids->items)[i].pid;
@@ -879,33 +947,25 @@ static void socket_owners(dd_arena* arena, const sm_list* pids, sm_list* owners)
 			{
 				continue;
 			}
-			char link[SM_PATH_BYTES];
-			snprintf(link, sizeof link, "%s/%s", folder, entry->d_name);
-			/* Read into the stack: a mark in the arena would be restored over the list's storage as it grows. */
-			char text[SM_PATH_BYTES * 4];
-			const ssize_t text_length = readlink(link, text, sizeof text);
-			if (text_length <= 0)
+			struct stat info;
+			if (fstatat(dirfd(descriptors), entry->d_name, &info, 0) != 0 || !S_ISSOCK(info.st_mode))
 			{
 				continue;
 			}
-			const dd_string target = dd_string_make((const uint8_t*)text, (size_t)text_length);
-			if (starts_with(target, dd_string_cstr(prefix)) && ends_with(target, dd_string_cstr("]")) &&
-			    target.len > sizeof prefix)
+			sm_pid_value* slot = sm_list_push(arena, owners);
+			if (slot == NULL)
 			{
-				uint64_t inode = 0;
-				const dd_string digits = dd_string_make(target.p + sizeof prefix - 1, target.len - sizeof prefix);
-				if (parse_u64(dd_string_make(digits.p, digits.len - 1), 10, &inode))
-				{
-					sm_pid_value* slot = sm_list_push(arena, owners);
-					if (slot != NULL)
-					{
-						slot->pid = pid;
-						slot->value = inode;
-					}
-				}
+				closedir(descriptors);
+				return;
 			}
+			slot->pid = pid;
+			slot->value = (uint64_t)info.st_ino;
 		}
 		closedir(descriptors);
+	}
+	if (owners->count > 1)
+	{
+		qsort(owners->items, owners->count, sizeof(sm_pid_value), compare_owner);
 	}
 }
 
@@ -1063,6 +1123,7 @@ void sm_monitor_sample(sm_sample* out)
 		monitor.has_network = true;
 	}
 
+	read_gpu_temperature(&scratch, out);
 	if (monitor.gpu_busy[0] != '\0')
 	{
 		dd_string text;
@@ -1721,16 +1782,33 @@ dd_status sm_snapshot_network(dd_arena* arena, sm_connection_slice* out)
 
 	dd_arena scratch;
 	dd_arena_init_growable(&scratch, arena->alloc, 0);
-	process_ids(&scratch, &pids);
+	if (!process_ids(&scratch, &pids))
+	{
+		dd_arena_free(&scratch);
+		return DD_IO;
+	}
 	socket_owners(&scratch, &pids, &owners);
+	if (scratch.failed)
+	{
+		dd_arena_free(&scratch);
+		return DD_NO_MEMORY;
+	}
 
+	bool any_table = false;
 	for (size_t t = 0; t < sizeof tables / sizeof tables[0]; ++t)
 	{
 		dd_string text;
-		if (!read_file(&scratch, tables[t].path, &text))
+		const dd_status status = read_file_status(&scratch, tables[t].path, &text);
+		if (status == DD_NOT_FOUND)
 		{
 			continue;
 		}
+		if (status != DD_OK)
+		{
+			dd_arena_free(&scratch);
+			return status;
+		}
+		any_table = true;
 		dd_string line;
 		size_t pos = 0;
 		bool header = true;
@@ -1769,16 +1847,7 @@ dd_status sm_snapshot_network(dd_arena* arena, sm_connection_slice* out)
 			uint64_t inode = 0;
 			parse_u64_or_zero(words[3], 16, &state);
 			parse_u64_or_zero(words[9], 10, &inode);
-			uint32_t pid = 0;
-			for (size_t i = 0; inode != 0 && i < owners.count; ++i)
-			{
-				const sm_pid_value* owner = (const sm_pid_value*)owners.items + i;
-				if (owner->value == inode)
-				{
-					pid = owner->pid;
-					break;
-				}
-			}
+			const uint32_t pid = inode == 0 ? 0 : socket_owner(&owners, inode);
 
 			sm_connection connection;
 			memset(&connection, 0, sizeof connection);
@@ -1812,7 +1881,7 @@ dd_status sm_snapshot_network(dd_arena* arena, sm_connection_slice* out)
 	dd_arena_free(&scratch);
 	out->p = (sm_connection*)result.items;
 	out->len = result.count;
-	return DD_OK;
+	return any_table ? DD_OK : DD_IO;
 }
 
 bool sm_lists_windows(void)
@@ -2058,6 +2127,15 @@ dd_status sm_lighting_snapshot(dd_arena* arena, sm_lighting_slice* out)
 	out->p = NULL;
 	out->len = 0;
 	return DD_OK;
+}
+
+bool sm_lighting_poll(void)
+{
+	return false;
+}
+
+void sm_lighting_stop(void)
+{
 }
 
 const char* sm_lighting_apply(sm_lighting_device* device, const sm_lighting_state* state)

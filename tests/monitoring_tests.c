@@ -6,10 +6,11 @@
 #include "sm_test.h"
 
 #include "model.h"
-#include "native.h"
+#include "native_internal.h"
 
 #include "libdesktop/sys/info.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #if defined(_WIN32)
@@ -54,6 +55,18 @@ static void test_monitor_lifecycle_and_sample(dd_test* t)
 	DD_EXPECT(t, sample.memory_load <= 100);
 	DD_EXPECT(t, sample.cpu_percent >= 0.0);
 	sm_monitor_shutdown();
+}
+
+static void test_gpu_temperature(dd_test* t)
+{
+	sm_sample sample = {0};
+	sm_record_gpu_temperature(&sample, 0.0);
+	sm_record_gpu_temperature(&sample, 429496729.5);
+	DD_EXPECT(t, sample.gpu_temperature_c == 0.0);
+	sm_record_gpu_temperature(&sample, 48.9);
+	sm_record_gpu_temperature(&sample, 103.2);
+	sm_record_gpu_temperature(&sample, 61.0);
+	DD_EXPECT_NEAR(t, 103.2, sample.gpu_temperature_c, 1e-9);
 }
 
 static void test_processes_cursor(dd_test* t)
@@ -179,6 +192,29 @@ static bool sample_self(dd_test* t, sm_cursor* cursor, sm_process* result)
 #endif
 
 #if defined(__linux__)
+static void expect_listener_owner(dd_test* t, uint16_t port)
+{
+	char local[32];
+	snprintf(local, sizeof local, "127.0.0.1:%u", (uint32_t)port);
+	sm_cursor cursor = {0};
+	bool found = false;
+	if (DD_EXPECT_OK(t, sm_connections_open(&cursor, t->alloc, NULL)))
+	{
+		const sm_connection* rows = cursor.records;
+		for (size_t i = 0; i < cursor.count; ++i)
+		{
+			if (dd_string_eq(rows[i].local_address, dd_string_cstr(local)) &&
+			    dd_string_eq(rows[i].state, dd_string_cstr("LISTENING")))
+			{
+				DD_EXPECT_EQ_U64(t, sys_process_id(), rows[i].pid);
+				found = true;
+			}
+		}
+	}
+	sm_cursor_close(&cursor);
+	DD_EXPECT(t, found);
+}
+
 static void test_process_network_loopback(dd_test* t)
 {
 	const int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -194,6 +230,7 @@ static void test_process_network_loopback(dd_test* t)
 	                     connect(sender, (const struct sockaddr*)&address, len) == 0))
 	{
 		receiver = accept(listener, NULL, NULL);
+		expect_listener_owner(t, ntohs(address.sin_port));
 		sm_process prior;
 		sm_process current;
 		const struct timeval timeout = {.tv_sec = 1};
@@ -601,6 +638,7 @@ static void test_system_summary(dd_test* t)
 
 static const dd_test_case monitoring_cases[] = {
 	{"monitor_lifecycle_and_sample", test_monitor_lifecycle_and_sample},
+	{"gpu_temperature", test_gpu_temperature},
 	{"processes_cursor", test_processes_cursor},
 #if defined(_WIN32) || defined(__linux__)
 	{"process_network_loopback", test_process_network_loopback},

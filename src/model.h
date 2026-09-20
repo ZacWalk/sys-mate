@@ -39,6 +39,7 @@ typedef enum sm_kind
 	SM_KIND_PROCESS,
 	SM_KIND_MODULE,
 	SM_KIND_CONNECTION,
+	SM_KIND_OWNER,
 	SM_KIND_WINDOW,
 	SM_KIND_PROPERTY,
 	SM_KIND_LIGHTING
@@ -72,8 +73,9 @@ typedef struct sm_row
 	uint8_t state;       /* the list control's: UI_ITEM_* */
 	uint8_t depth;       /* a tree table's: how many shown ancestors the row has, 255 at most */
 	uint8_t marks;       /* finish's own, while it decides what shows */
-	uint8_t reserved;
-	uint32_t parent; /* a tree table's: its parent's index in rows, SM_NO_PARENT for none */
+	uint8_t dns_slot;    /* Network: one-based index in the current name cache, zero for none */
+	uint32_t parent;     /* a tree table's: its parent's index in rows, SM_NO_PARENT for none */
+	uint32_t icon;
 	dd_string cells[SM_CELLS];
 	sm_process_usage usage;
 	union
@@ -145,6 +147,7 @@ sm_process_usage sm_process_rates(const sm_process* current, const sm_process* p
    which rows are in view; free gives the arena back. A zeroed table is empty. */
 void sm_table_begin(sm_table* table, const dd_allocator* alloc);
 void sm_table_finish(sm_table* table, dd_string filter);
+bool sm_group_connections(sm_table* table, dd_arena* scratch);
 void sm_table_free(sm_table* table);
 void sm_table_sort(sm_table* table, dd_string filter, int32_t column, bool ascending);
 bool sm_table_select(sm_table* table, uint64_t id);

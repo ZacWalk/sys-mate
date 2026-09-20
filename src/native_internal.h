@@ -7,6 +7,8 @@
 #include "model.h"
 #include "native.h"
 
+void sm_record_gpu_temperature(sm_sample* sample, double celsius);
+
 typedef struct sm_process_slice
 {
 	sm_process* p;
@@ -39,6 +41,9 @@ dd_status sm_snapshot_windows(dd_arena* arena, sm_window_slice* out);
 
 #ifdef _WIN32
 void sm_win_process_network_sample(sm_process* processes, size_t count, const dd_allocator* alloc);
+dd_string sm_win_lighting_text(dd_arena* arena, const wchar_t* text, size_t count);
+dd_status sm_win_lamp_snapshot(dd_arena* arena, sm_list* devices);
+const char* sm_win_lamp_apply(const wchar_t* path, sm_lighting_device* device, const sm_lighting_state* state);
 #endif
 
 /* One row of the system summary: its label, copied into arena, and its value. */

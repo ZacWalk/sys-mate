@@ -6,6 +6,7 @@
 
 #include "app.h"
 
+#include "libdesktop/sys/atomic.h"
 #include "libdesktop/sys/log.h"
 #include "libdesktop/sys/resources.h"
 #include "libdesktop/sys/time.h"
@@ -80,6 +81,19 @@ static const sm_connection fixture_connections[] = {
      .state = DD_STR("ESTABLISHED"),
      .pid = 41001,
      .process_name = DD_STR("zeta-\xC3\xA9.exe")},
+	{.protocol = DD_STR("TCP"),
+     .local_address = DD_STR("127.0.0.1:41002"),
+     .remote_address = DD_STR("127.0.0.1:80"),
+     .state = DD_STR("ESTABLISHED"),
+     .pid = 41001,
+     .process_name = DD_STR("zeta-\xC3\xA9.exe")},
+	{.protocol = DD_STR("UDP"), .local_address = DD_STR("0.0.0.0:41003"), .remote_address = DD_STR("*:*"), .pid = 0},
+	{.protocol = DD_STR("TCPv6"),
+     .local_address = DD_STR("[::1]:41004"),
+     .remote_address = DD_STR("[::1]:443"),
+     .state = DD_STR("ESTABLISHED"),
+     .pid = 41002,
+     .process_name = DD_STR("alpha.exe")},
 };
 
 static const sm_window fixture_windows[] = {
@@ -133,6 +147,15 @@ static const sm_lighting_device fixture_lighting[] = {
      .min_speed = 1,
      .max_speed = 5,
      .state = {.mode = SM_XENTA_MODE_STATIC, .color = {255, 96, 0, 0}, .brightness = 8, .speed = 3}},
+	{.id = DD_STR("lamp:fixture"),
+     .name = DD_STR("LampArray Light Strip"),
+     .vendor_label = DD_STR("HID LampArray"),
+     .transport_path = DD_STR("fixture://lamparray/0"),
+     .status_text = DD_STR("Connected (fixture)"),
+     .kind = SM_LIGHTING_CHASSIS,
+     .protocol = SM_LIGHTING_LAMP_ARRAY,
+     .max_brightness = 100,
+     .state = {.mode = SM_LIGHTING_SOLID_STATIC, .color = {64, 112, 255, 0}, .brightness = 80}},
 };
 
 /* ---- The rows ------------------------------------------------------------------------------------------------------ */
@@ -206,20 +229,18 @@ static bool add_module(sm_table* t, const sm_module* m)
 	return row->cells[0].len == m->name.len && row->cells[1].len == m->path.len && row->cells[2].len != 0;
 }
 
-static void add_connection(sm_table* t, const sm_connection* c)
+static bool add_connection(sm_table* t, const sm_connection* c)
 {
 	char key[1024];
 	sm_row* row = sm_table_add(t, SM_KIND_CONNECTION);
 	sm_connection* d;
 	if (row == NULL)
 	{
-		return;
+		return false;
 	}
-	const int key_len = snprintf(key, sizeof key, "%.*s|%.*s|%.*s|%.*s|%" PRIu32 "|%.*s", (int)c->protocol.len,
+	const int key_len = snprintf(key, sizeof key, "%.*s|%.*s|%.*s|%" PRIu32, (int)c->protocol.len,
 	                             (const char*)c->protocol.p, (int)c->local_address.len, (const char*)c->local_address.p,
-	                             (int)c->remote_address.len, (const char*)c->remote_address.p, (int)c->state.len,
-	                             (const char*)c->state.p, c->pid, (int)c->process_name.len,
-	                             (const char*)c->process_name.p);
+	                             (int)c->remote_address.len, (const char*)c->remote_address.p, c->pid);
 	row->id = key_of(key, key_len, sizeof key);
 	d = &row->data.connection;
 	d->protocol = dd_arena_string(&t->arena, c->protocol);
@@ -234,7 +255,7 @@ static void add_connection(sm_table* t, const sm_connection* c)
 	row->cells[2] = d->remote_address;
 	row->cells[3] = d->state;
 	row->cells[4] = sm_format_uint(&t->arena, c->pid);
-	row->cells[5] = d->process_name;
+	return !t->arena.failed;
 }
 
 static void add_window(sm_table* t, const sm_window* w)
@@ -273,14 +294,23 @@ static void update_lighting_row_cells(dd_arena* arena, sm_row* row)
 	const sm_lighting_device* dev = &row->data.lighting;
 	char hex[8];
 	const size_t hex_len = sm_rgb_format_hex(dev->state.color, hex);
-	const bool is_off = (dev->protocol == SM_LIGHTING_EVISION_V1 &&
-	                     (dev->state.mode == SM_EVISION_MODE_OFF || dev->state.brightness == 0)) ||
-	                    (dev->protocol == SM_LIGHTING_XENTA_1D57 && dev->state.mode == SM_XENTA_MODE_OFF);
+	const bool is_off = sm_lighting_state_is_off(dev, &dev->state);
+	switch (dev->kind)
+	{
+	case SM_LIGHTING_KEYBOARD: row->icon = 0xE765; break;
+	case SM_LIGHTING_MOUSE: row->icon = 0xE962; break;
+	case SM_LIGHTING_CHASSIS: row->icon = 0xE977; break;
+	case SM_LIGHTING_PERIPHERAL: row->icon = 0xE772; break;
+	}
 	row->cell_count = 4;
 	row->cells[0] = dev->name;
 	row->cells[1] = sm_lighting_kind_label(dev->kind);
 	row->cells[2] = sm_lighting_mode_label(dev->protocol, dev->state.mode);
-	row->cells[3] = is_off ? cstr("Off") : dd_arena_string(arena, dd_string_make((const uint8_t*)hex, hex_len));
+	row->cells[3] = dev->control == SM_LIGHTING_CONNECTING    ? cstr("Connecting")
+	                : dev->control == SM_LIGHTING_UNAVAILABLE ? cstr("Unavailable")
+	                : dev->control == SM_LIGHTING_DISCOVERED  ? cstr("Not read")
+	                : is_off ? cstr("Off")
+	                         : dd_arena_string(arena, dd_string_make((const uint8_t*)hex, hex_len));
 }
 
 static void add_lighting_device(sm_table* t, const sm_lighting_device* dev)
@@ -341,10 +371,10 @@ static bool add_record(sm_table* t, sm_listing listing, const void* record)
 	{
 	case SM_LIST_PROCESSES: return add_process(t, (const sm_process*)record);
 	case SM_LIST_MODULES: return add_module(t, (const sm_module*)record);
-	case SM_LIST_CONNECTIONS: add_connection(t, (const sm_connection*)record); break;
+	case SM_LIST_CONNECTIONS: return add_connection(t, (const sm_connection*)record);
 	case SM_LIST_WINDOWS: add_window(t, (const sm_window*)record); break;
 	}
-	return true;
+	return !t->arena.failed;
 }
 
 /* Every record of an open cursor, a batch at a time, into the table: each batch's records and text in the scratch
@@ -442,7 +472,11 @@ bool sm_read_listing(sm_app* a, sm_listing listing, uint32_t pid, sm_table* t)
 		case SM_LIST_CONNECTIONS:
 			for (i = 0; i < sizeof fixture_connections / sizeof fixture_connections[0]; ++i)
 			{
-				add_connection(t, &fixture_connections[i]);
+				if (!add_connection(t, &fixture_connections[i]))
+				{
+					read = false;
+					break;
+				}
 			}
 			break;
 		case SM_LIST_WINDOWS:
@@ -483,7 +517,7 @@ sm_expansion* sm_tree_of(sm_app* a, const sm_table* t)
 	{
 		return &a->process_tree;
 	}
-	return t == &a->windows ? &a->window_tree : NULL;
+	return t == &a->network ? &a->network_tree : t == &a->windows ? &a->window_tree : NULL;
 }
 
 /* What a filter matches shows: every row above a match is opened. Best effort - a row the allocator refuses to
@@ -701,6 +735,179 @@ void sm_refresh_modules(sm_app* a)
 	sm_table_free(&old);
 }
 
+static dd_string remote_host(const dd_string endpoint)
+{
+	size_t colon = endpoint.len;
+	while (colon != 0 && endpoint.p[colon - 1] != ':')
+	{
+		--colon;
+	}
+	if (colon < 2 || colon == endpoint.len || endpoint.p[colon] == '0' || endpoint.p[colon] == '*')
+	{
+		return none();
+	}
+	const bool ipv6 = endpoint.p[0] == '[';
+	if (ipv6 && (colon < 5 || endpoint.p[colon - 2] != ']'))
+	{
+		return none();
+	}
+	const dd_string host = ipv6 ? dd_string_make(endpoint.p + 1, colon - 3) : dd_string_make(endpoint.p, colon - 1);
+	return dd_string_eq(host, cstr("0.0.0.0")) || dd_string_eq(host, cstr("::")) ? none() : host;
+}
+
+/* Only the worker writes name until it publishes ready. A running slot is never recycled, even across refreshes. */
+static void resolve_one(void* ctx, dd_view_u8 payload)
+{
+	sm_dns_entry* entry = ctx;
+	if (payload.p[0] != 0)
+	{
+		memcpy(entry->name, "localhost", sizeof "localhost");
+	}
+	else if (!sm_reverse_dns(entry->address, entry->name))
+	{
+		entry->name[0] = '\0';
+	}
+	sys_atomic_store_u32(&entry->ready, 1);
+}
+
+static void assign_names(sm_app* a)
+{
+	sm_dns* dns = &a->dns;
+	const uint64_t now = sys_monotonic_ns();
+	for (size_t i = 0; i < SM_DNS_ENTRIES; ++i)
+	{
+		sm_dns_entry* entry = &dns->entries[i];
+		entry->wanted = false;
+		if (!entry->running && entry->expires <= now)
+		{
+			entry->expires = 0;
+			entry->address[0] = '\0';
+		}
+	}
+	sm_row* rows = (sm_row*)a->network.rows.items;
+	for (size_t r = 0; r < a->network.rows.count; ++r)
+	{
+		const dd_string host = remote_host(rows[r].data.connection.remote_address);
+		if (host.len == 0 || host.len >= sizeof dns->entries[0].address)
+		{
+			continue;
+		}
+		size_t slot = SM_DNS_ENTRIES;
+		for (size_t i = 0; i < SM_DNS_ENTRIES; ++i)
+		{
+			const sm_dns_entry* entry = &dns->entries[i];
+			if (dd_string_eq(host, cstr(entry->address)))
+			{
+				slot = i;
+				break;
+			}
+			if (!entry->running && !entry->wanted &&
+			    (slot == SM_DNS_ENTRIES || entry->expires < dns->entries[slot].expires))
+			{
+				slot = i;
+			}
+		}
+		if (slot < SM_DNS_ENTRIES)
+		{
+			sm_dns_entry* entry = &dns->entries[slot];
+			if (!dd_string_eq(host, cstr(entry->address)))
+			{
+				memcpy(entry->address, host.p, host.len);
+				entry->address[host.len] = '\0';
+				entry->expires = 0;
+			}
+			entry->wanted = true;
+			rows[r].dns_slot = (uint8_t)(slot + 1);
+		}
+	}
+}
+
+static bool poll_names(sm_app* a, const bool refreshed)
+{
+	sm_dns* dns = &a->dns;
+	size_t running = 0;
+	bool changed = false;
+	bool completed = false;
+	for (size_t i = 0; i < SM_DNS_ENTRIES; ++i)
+	{
+		sm_dns_entry* entry = &dns->entries[i];
+		if (entry->running && sys_atomic_load_u32(&entry->ready) != 0)
+		{
+			entry->running = false;
+			entry->expires = sys_monotonic_ns() + UINT64_C(300000000000);
+			completed = true;
+		}
+		running += entry->running ? 1u : 0u;
+	}
+	for (size_t i = 0; i < SM_DNS_ENTRIES && running < SM_DNS_WORKERS; ++i)
+	{
+		sm_dns_entry* entry = &dns->entries[i];
+		if (!entry->wanted || entry->running || entry->expires != 0)
+		{
+			continue;
+		}
+		const uint8_t fixtures = a->fixtures ? 1 : 0;
+		sys_atomic_store_u32(&entry->ready, 0);
+		if (sys_queue_post(&dns->queue, resolve_one, entry, dd_view_u8_make(&fixtures, 1)) != DD_OK)
+		{
+			sys_log_write(pf_log(), SYS_LOG_MESSAGE, cstr("network"), cstr("Could not queue a name lookup."));
+			break;
+		}
+		entry->running = true;
+		++running;
+	}
+	if (!refreshed && !completed)
+	{
+		return false;
+	}
+	sm_row* rows = (sm_row*)a->network.rows.items;
+	for (size_t r = 0; r < a->network.rows.count; ++r)
+	{
+		sm_row* row = &rows[r];
+		if (row->dns_slot != 0 && row->cells[5].len == 0)
+		{
+			const sm_dns_entry* entry = &dns->entries[row->dns_slot - 1];
+			if (entry->expires != 0 && entry->name[0] != '\0')
+			{
+				row->cells[5] = sm_text(&a->network.arena, entry->name);
+				if (row->cells[5].len == 0)
+				{
+					sys_log_write(pf_log(), SYS_LOG_MESSAGE, cstr("network"), cstr("No memory for a remote name."));
+					break;
+				}
+				changed = true;
+			}
+		}
+	}
+	return changed;
+}
+
+void sm_resolve_names(sm_app* a, const bool enabled)
+{
+	sm_dns* dns = &a->dns;
+	if (enabled && dns->tasks == NULL)
+	{
+		const sys_tasks_config config = {.threads = SM_DNS_WORKERS, .max_strands = 1};
+		const sys_strand_options options = {.priority = SYS_PRIORITY_BACKGROUND, .max_concurrency = SM_DNS_WORKERS};
+		dd_status status = sys_tasks_create(&config, a->alloc, &dns->tasks, NULL);
+		if (status == DD_OK)
+		{
+			sys_queue_init(&dns->queue, dns->tasks, (sys_task_slice){dns->items, SM_DNS_WORKERS});
+			dns->queues[0] = &dns->queue;
+			status = sys_strand_start(dns->tasks, (sys_queue_list){dns->queues, 1}, &options, &dns->strand);
+		}
+		if (status != DD_OK)
+		{
+			sys_tasks_destroy(dns->tasks, a->alloc);
+			dns->tasks = NULL;
+			report(a, "Could not start name resolution.");
+			return;
+		}
+	}
+	dns->enabled = enabled;
+	sm_refresh_network(a);
+}
+
 void sm_refresh_network(sm_app* a)
 {
 	sm_table* t = &a->network;
@@ -711,19 +918,37 @@ void sm_refresh_network(sm_app* a)
 	{
 		for (i = 0; i < sizeof fixture_connections / sizeof fixture_connections[0]; ++i)
 		{
-			add_connection(t, &fixture_connections[i]);
+			if (!add_connection(t, &fixture_connections[i]))
+			{
+				listed = false;
+				break;
+			}
 		}
 	}
 	else
 	{
 		listed = list_into(a, SM_LIST_CONNECTIONS, 0, t);
 	}
+	listed = listed && sm_group_connections(t, &a->scratch);
 	if (!listed)
 	{
 		t->rows.count = 0;
 	}
 	a->network_failed = !listed;
+	if (a->dns.enabled)
+	{
+		assign_names(a);
+		(void)poll_names(a, true);
+	}
 	sm_table_finish(t, sm_filter_of(a, SM_TAB_NETWORK));
+	if (listed)
+	{
+		sm_expansion_keep(&a->network_tree, t, &a->scratch);
+		if (sm_filter_of(a, SM_TAB_NETWORK).len != 0)
+		{
+			open_above_matches(a, t);
+		}
+	}
 	sm_views_rebind(a, SM_TAB_NETWORK);
 	sm_table_free(&old);
 	sm_update_commands(a);
@@ -825,8 +1050,8 @@ dd_status sm_lighting_read(const sm_app* a, dd_arena* arena, sm_lighting_slice* 
 	if (a->fixtures)
 	{
 		const size_t count = sizeof fixture_lighting / sizeof fixture_lighting[0];
-		sm_lighting_device* items =
-		    (sm_lighting_device*)dd_arena_array(arena, count, sizeof *items, _Alignof(sm_lighting_device));
+		sm_lighting_device* items = (sm_lighting_device*)dd_arena_array(arena, count, sizeof *items,
+		                                                                _Alignof(sm_lighting_device));
 		size_t i;
 		if (items == NULL)
 		{
@@ -897,13 +1122,18 @@ static void load_lighting_draft(sm_app* a)
 	}
 }
 
-void sm_refresh_lighting(sm_app* a)
+static void refresh_lighting(sm_app* a, const bool keep_draft)
 {
 	sm_table* t = &a->lighting;
+	const uint64_t selected = t->selected;
 	sm_table old = take_old_table(a, t);
 	const dd_arena_mark mark = dd_arena_save(&a->scratch);
 	sm_lighting_slice slice = {0};
+	dd_status status = DD_OK;
 	size_t i;
+	size_t finished = 0;
+	size_t failed = 0;
+	size_t pending = 0;
 
 	if (a->fixtures)
 	{
@@ -921,7 +1151,8 @@ void sm_refresh_lighting(sm_app* a)
 	}
 	else if (sm_lighting_supported())
 	{
-		if (sm_lighting_snapshot(&a->scratch, &slice) == DD_OK)
+		status = sm_lighting_snapshot(&a->scratch, &slice);
+		if (status == DD_OK)
 		{
 			for (i = 0; i < slice.len; ++i)
 			{
@@ -935,11 +1166,51 @@ void sm_refresh_lighting(sm_app* a)
 	{
 		(void)sm_table_select(t, sm_table_shown_row(t, 0)->id);
 	}
-	load_lighting_draft(a);
-	if (t->rows.count == 0)
+	if (!keep_draft || selected != t->selected || !a->lighting_has_draft)
 	{
-		set_lighting_status(a, sm_lighting_supported() ? "No compatible RGB keyboards or mice detected."
-		                                               : "USB HID RGB lighting control is supported on Windows alone.");
+		load_lighting_draft(a);
+	}
+	for (i = 0; keep_draft && i < old.rows.count; ++i)
+	{
+		const sm_row* before = (const sm_row*)old.rows.items + i;
+		if (before->data.lighting.control == SM_LIGHTING_CONNECTING)
+		{
+			const sm_row* after = sm_table_find(t, before->id);
+			if (after != NULL && after->data.lighting.control == SM_LIGHTING_CONNECTING)
+			{
+				++pending;
+			}
+			else if (after != NULL && after->data.lighting.control == SM_LIGHTING_READY)
+			{
+				++finished;
+			}
+			else
+			{
+				++failed;
+			}
+		}
+	}
+	if (status != DD_OK)
+	{
+		set_lighting_status(a, "Could not scan Windows lighting devices.");
+	}
+	else if (failed != 0)
+	{
+		(void)snprintf(a->lighting_status, sizeof a->lighting_status,
+		               "Could not apply to %zu device%s. Check the device status.", failed, failed == 1 ? "" : "s");
+	}
+	else if (pending != 0)
+	{
+		set_lighting_status(a, "Applying lighting...");
+	}
+	else if (finished != 0)
+	{
+		set_lighting_status(a, "Lighting applied.");
+	}
+	else if (t->rows.count == 0)
+	{
+		set_lighting_status(a, sm_lighting_supported() ? "No compatible RGB devices detected."
+		                                               : "RGB lighting control is supported on Windows alone.");
 	}
 	else
 	{
@@ -951,6 +1222,11 @@ void sm_refresh_lighting(sm_app* a)
 	sm_table_free(&old);
 	dd_arena_restore(&a->scratch, mark);
 	sm_update_commands(a);
+}
+
+void sm_refresh_lighting(sm_app* a)
+{
+	refresh_lighting(a, false);
 }
 
 void sm_select_lighting(sm_app* a, uint64_t id)
@@ -1011,13 +1287,21 @@ void sm_lighting_apply_selected(sm_app* a)
 	}
 	else
 	{
-		a->lighting_draft = row->data.lighting.state;
 		update_lighting_row_cells(&a->lighting.arena, row);
-		(void)snprintf(a->lighting_status, sizeof a->lighting_status, "Applied to %.*s.",
-		               (int)row->data.lighting.name.len, (const char*)row->data.lighting.name.p);
+		if (row->data.lighting.control == SM_LIGHTING_CONNECTING)
+		{
+			set_lighting_status(a, "Applying lighting...");
+		}
+		else
+		{
+			a->lighting_draft = row->data.lighting.state;
+			(void)snprintf(a->lighting_status, sizeof a->lighting_status, "Applied to %.*s.",
+			               (int)row->data.lighting.name.len, (const char*)row->data.lighting.name.p);
+		}
 	}
 	sm_views_rebind_lighting(a);
 	sm_views_sync_lighting(a);
+	sm_update_commands(a);
 }
 
 void sm_lighting_sync_all(sm_app* a)
@@ -1025,6 +1309,7 @@ void sm_lighting_sync_all(sm_app* a)
 	sm_row* source_row = mutable_lighting_row(&a->lighting, a->lighting.selected);
 	size_t i;
 	size_t ok = 0;
+	size_t pending = 0;
 	const char* last_err = NULL;
 	if (source_row == NULL || !a->lighting_has_draft)
 	{
@@ -1036,22 +1321,31 @@ void sm_lighting_sync_all(sm_app* a)
 		for (i = 0; i < a->lighting.rows.count; ++i)
 		{
 			sm_row* row = (sm_row*)a->lighting.rows.items + i;
-			const sm_lighting_state mapped =
-			    row->id == source_row->id ? source_draft
-			                              : sm_lighting_map_synced(&source_copy, &source_draft, &row->data.lighting);
+			const sm_lighting_state mapped = row->id == source_row->id
+			                                     ? source_draft
+			                                     : sm_lighting_map_synced(&source_copy, &source_draft,
+			                                                              &row->data.lighting);
 			const char* err = sm_lighting_apply_device(a, &row->data.lighting, &mapped);
 			if (err == NULL)
 			{
-				++ok;
 				update_lighting_row_cells(&a->lighting.arena, row);
-				if (row->id == source_row->id)
+				if (row->data.lighting.control == SM_LIGHTING_CONNECTING)
 				{
-					a->lighting_draft = row->data.lighting.state;
+					++pending;
+				}
+				else
+				{
+					++ok;
+					if (row->id == source_row->id)
+					{
+						a->lighting_draft = row->data.lighting.state;
+					}
 				}
 			}
 			else
 			{
 				last_err = err;
+				row->data.lighting.status_text = cstr(err);
 			}
 		}
 	}
@@ -1061,10 +1355,16 @@ void sm_lighting_sync_all(sm_app* a)
 	}
 	else if (last_err != NULL)
 	{
-		set_lighting_status(a, last_err);
+		(void)snprintf(a->lighting_status, sizeof a->lighting_status, "Applied to %zu; %zu pending. %s", ok, pending,
+		               last_err);
+	}
+	else if (pending != 0)
+	{
+		(void)snprintf(a->lighting_status, sizeof a->lighting_status, "Applied to %zu; %zu pending.", ok, pending);
 	}
 	sm_views_rebind_lighting(a);
 	sm_views_sync_lighting(a);
+	sm_update_commands(a);
 }
 
 void sm_lighting_turn_off(sm_app* a)
@@ -1079,17 +1379,7 @@ void sm_lighting_turn_off(sm_app* a)
 		a->lighting_draft = row->data.lighting.state;
 		a->lighting_has_draft = true;
 	}
-	if (row->data.lighting.protocol == SM_LIGHTING_EVISION_V1)
-	{
-		/* EVision has no Off mode of its own: Off is Static at brightness 0. */
-		a->lighting_draft.mode = SM_EVISION_MODE_OFF;
-		a->lighting_draft.brightness = 0;
-	}
-	else
-	{
-		/* Xenta's Off is a mode: its brightness is kept, so turning a mode back on restores it. */
-		a->lighting_draft.mode = SM_XENTA_MODE_OFF;
-	}
+	sm_lighting_state_off(&row->data.lighting, &a->lighting_draft);
 	sm_lighting_apply_selected(a);
 }
 
@@ -1103,11 +1393,6 @@ static void restore_brightness(sm_app* a, const sm_lighting_device* dev)
 	}
 }
 
-static bool is_off_mode(const sm_lighting_device* dev, uint8_t mode)
-{
-	return dev->protocol == SM_LIGHTING_EVISION_V1 ? mode == SM_EVISION_MODE_OFF : mode == SM_XENTA_MODE_OFF;
-}
-
 void sm_lighting_set_draft_mode(sm_app* a, uint8_t mode)
 {
 	const sm_row* row = sm_table_selected_row(&a->lighting);
@@ -1115,9 +1400,13 @@ void sm_lighting_set_draft_mode(sm_app* a, uint8_t mode)
 	{
 		return;
 	}
-	a->lighting_draft.mode = mode;
-	if (!is_off_mode(&row->data.lighting, mode))
+	if (sm_lighting_mode_is_off(row->data.lighting.protocol, mode))
 	{
+		sm_lighting_state_off(&row->data.lighting, &a->lighting_draft);
+	}
+	else
+	{
+		a->lighting_draft.mode = mode;
 		restore_brightness(a, &row->data.lighting);
 	}
 	sm_views_sync_lighting(a);
@@ -1135,13 +1424,12 @@ void sm_lighting_pick_color(sm_app* a, sm_rgb_color color)
 	a->lighting_draft.random_color = false;
 	mode = sm_lighting_find_mode_code(row->data.lighting.protocol, a->lighting_draft.mode);
 	/* A colour picked on a device that is off, or in a mode that ignores colour, would change nothing visible. */
-	if (mode == NULL || !mode->uses_color || is_off_mode(&row->data.lighting, a->lighting_draft.mode))
+	if (mode == NULL || !mode->uses_color)
 	{
-		a->lighting_draft.mode = row->data.lighting.protocol == SM_LIGHTING_EVISION_V1 ? (uint8_t)SM_EVISION_MODE_STATIC
-		                                                                              : (uint8_t)SM_XENTA_MODE_STATIC;
+		sm_lighting_state_solid(&row->data.lighting, &a->lighting_draft);
 	}
 	restore_brightness(a, &row->data.lighting);
-	sm_lighting_apply_selected(a);
+	sm_views_sync_lighting(a);
 }
 
 static void update_reactive_lighting(sm_app* a)
@@ -1178,27 +1466,11 @@ static void update_reactive_lighting(sm_app* a)
 		sm_row* row = (sm_row*)a->lighting.rows.items + i;
 		sm_lighting_state next = row->data.lighting.state;
 		next.color = color;
-		if (row->data.lighting.protocol == SM_LIGHTING_EVISION_V1)
-		{
-			next.mode = SM_EVISION_MODE_STATIC;
-			if (next.brightness == 0)
-			{
-				next.brightness = row->data.lighting.max_brightness;
-			}
-			next.random_color = false;
-		}
-		else
-		{
-			next.mode = SM_XENTA_MODE_STATIC;
-			if (next.brightness < row->data.lighting.min_brightness)
-			{
-				next.brightness = row->data.lighting.max_brightness;
-			}
-		}
+		sm_lighting_state_solid(&row->data.lighting, &next);
 		if (sm_lighting_apply_device(a, &row->data.lighting, &next) == NULL)
 		{
 			update_lighting_row_cells(&a->lighting.arena, row);
-			if (row->id == a->lighting.selected)
+			if (row->id == a->lighting.selected && row->data.lighting.control != SM_LIGHTING_CONNECTING)
 			{
 				a->lighting_draft = row->data.lighting.state;
 			}
@@ -1208,6 +1480,7 @@ static void update_reactive_lighting(sm_app* a)
 	{
 		sm_views_rebind_lighting(a);
 		sm_views_sync_lighting(a);
+		sm_update_commands(a);
 	}
 }
 
@@ -1323,16 +1596,12 @@ void sm_take_sample(sm_app* a)
 	{
 		a->network_peak = s.network_bytes_per_second * 1.2;
 	}
-	if ((double)s.handle_count > a->handle_peak)
-	{
-		a->handle_peak = (double)s.handle_count * 1.2;
-	}
 	values[SM_CHART_CPU] = clamp_percent(s.cpu_percent);
 	values[SM_CHART_MEMORY] = clamp_percent((double)s.memory_load);
 	values[SM_CHART_DISK] = clamp_percent(s.disk_percent);
 	values[SM_CHART_NETWORK] = clamp_percent(s.network_bytes_per_second / a->network_peak * 100.0);
 	values[SM_CHART_GPU] = s.gpu_available ? clamp_percent(s.gpu_percent) : 0.0;
-	values[SM_CHART_HANDLES] = clamp_percent((double)s.handle_count / a->handle_peak * 100.0);
+	values[SM_CHART_GPU_TEMP] = s.gpu_temperature_c;
 	slot = a->history_count < SM_HISTORY ? a->history_count : a->history_first;
 	a->samples += 1;
 	for (c = 0; c < SM_CHARTS; ++c)
@@ -1352,6 +1621,16 @@ void sm_take_sample(sm_app* a)
 	{
 		sm_views_sampled(a);
 	}
+	else if (a->tab == SM_TAB_NETWORK && a->dns.enabled && !table_busy(&a->main_view.network) && poll_names(a, false))
+	{
+		sm_table_finish(&a->network, sm_filter_of(a, SM_TAB_NETWORK));
+		if (sm_filter_of(a, SM_TAB_NETWORK).len != 0)
+		{
+			open_above_matches(a, &a->network);
+		}
+		sm_views_rebind(a, SM_TAB_NETWORK);
+		sm_update_commands(a);
+	}
 	else if (a->tab == SM_TAB_PROCESSES)
 	{
 		/* Rebinding the rows would cancel an in-progress click or drag. */
@@ -1359,6 +1638,12 @@ void sm_take_sample(sm_app* a)
 		{
 			refresh_processes(a, false);
 		}
+	}
+	const bool lighting_visible = a->views_open && a->tab == SM_TAB_LIGHTING;
+	if (!a->fixtures && (!lighting_visible || !table_busy(&a->main_view.lighting_devices)) && sm_lighting_poll() &&
+	    lighting_visible)
+	{
+		refresh_lighting(a, true);
 	}
 	update_reactive_lighting(a);
 }
@@ -1380,7 +1665,19 @@ dd_string sm_chart_value(const sm_app* a, sm_chart chart, bool whole_percent, dd
 	switch (chart)
 	{
 	case SM_CHART_NETWORK: return sm_format_rate(arena, a->sample.network_bytes_per_second);
-	case SM_CHART_HANDLES: return sm_format_uint(arena, a->sample.handle_count);
+	case SM_CHART_GPU_TEMP:
+	{
+		const double temperature = a->sample.gpu_temperature_c;
+		if (temperature == 0.0)
+		{
+			return sm_text(arena, "n/a");
+		}
+		const int n = snprintf(text, sizeof text,
+		                       "%.*f\xC2\xB0"
+		                       "C",
+		                       whole_percent ? 0 : 1, temperature);
+		return printed(arena, text, n, sizeof text);
+	}
 	case SM_CHART_GPU:
 		if (!a->sample.gpu_available)
 		{
@@ -1471,7 +1768,8 @@ dd_string sm_chart_detail(const sm_app* a, sm_chart chart, dd_arena* arena)
 			return dd_arena_string(arena, hw->gpu_name);
 		}
 		return sm_text(arena, "Busiest engine");
-	case SM_CHART_HANDLES: return sm_text(arena, "Total system handles");
+	case SM_CHART_GPU_TEMP:
+		return sm_text(arena, s->gpu_temperature_c > 0.0 ? "Hottest GPU" : "GPU temperature unavailable");
 	}
 	return printed(arena, text, n, sizeof text);
 }
@@ -1649,6 +1947,7 @@ static const sm_row* row_of(sm_app* a, uint64_t item, uint32_t control, sm_kind 
 	case SM_KIND_NONE:
 	case SM_KIND_MODULE:
 	case SM_KIND_CONNECTION:
+	case SM_KIND_OWNER:
 	case SM_KIND_PROPERTY:
 	case SM_KIND_LIGHTING: break;
 	}
@@ -1684,6 +1983,7 @@ static void show_row(sm_app* a, const sm_row* row)
 	case SM_KIND_WINDOW: report(a, sm_show_window_process(&row->data.window, a->alloc)); break;
 	case SM_KIND_NONE:
 	case SM_KIND_CONNECTION:
+	case SM_KIND_OWNER:
 	case SM_KIND_PROPERTY:
 	case SM_KIND_LIGHTING: break;
 	}
@@ -1931,7 +2231,9 @@ bool sm_run_command(sm_app* a, uint32_t id, uint64_t item, uint32_t control)
 	case SM_CMD_NEXT_TAB: sm_switch_tab(a, tab_after(a, 1)); break;
 	case SM_CMD_PREVIOUS_TAB: sm_switch_tab(a, tab_after(a, SM_TAB_COUNT - 1)); break;
 	case SM_CMD_FOCUS_FILTER: sm_views_focus_filter(a); break;
-	case SM_CMD_REPORT_ISSUE: report(a, sm_open_issue()); break;
+	case SM_CMD_SUPPORT: report(a, sm_open_url("https://github.com/ZacWalk/sys-mate/issues")); break;
+	case SM_CMD_REPORT_ISSUE: report(a, sm_open_url("https://github.com/ZacWalk/sys-mate/issues/new")); break;
+	case SM_CMD_AUTHOR: report(a, sm_open_url("https://zacwalk.com/")); break;
 	case SM_CMD_COPY_ROW:
 	{
 		const sm_row* row = command_row(a, item, control);
@@ -2047,7 +2349,8 @@ void sm_update_commands(sm_app* a)
 	const bool on_processes = a->tab == SM_TAB_PROCESSES;
 	const bool on_windows = a->tab == SM_TAB_WINDOWS;
 	const bool on_lighting = a->tab == SM_TAB_LIGHTING;
-	const bool lighting_selected = sm_table_selected_row(&a->lighting) != NULL;
+	const sm_row* lighting = sm_table_selected_row(&a->lighting);
+	const bool lighting_selected = lighting != NULL && lighting->data.lighting.control != SM_LIGHTING_CONNECTING;
 	set_disabled(a, SM_CMD_COPY_ROW,
 	             t == NULL ||
 	                 (sm_table_selected_row(t) == NULL && !module && sm_table_selected_row(&a->properties) == NULL));
@@ -2138,6 +2441,8 @@ static const ui_command command_table_init[SM_COMMANDS] = {
      .text = DD_STR("Turn Off"),
      .name = DD_STR("lighting_off"),
      .tier = UI_AGENT_TIER_WRITE},
+	{.id = SM_CMD_SUPPORT, .text = DD_STR("Support"), .name = DD_STR("help_support"), .tier = UI_AGENT_TIER_LAUNCH},
+	{.id = SM_CMD_AUTHOR, .text = DD_STR("Zac Walker"), .name = DD_STR("help_author"), .tier = UI_AGENT_TIER_LAUNCH},
 };
 
 static const ui_menu_entry main_entries[] = {
@@ -2294,6 +2599,10 @@ static dd_status open_window(sm_app* a)
 	desc.min_size.width = SM_MIN_WIDTH;
 	desc.min_size.height = SM_MIN_HEIGHT;
 	desc.flags = a->unseen ? (uint32_t)PF_WINDOW_OFFSCREEN : 0;
+	if ((pf_capabilities() & PF_CAP_DRAWN_CAPTION) != 0)
+	{
+		desc.flags |= (uint32_t)PF_WINDOW_DRAWN_CAPTION;
+	}
 	return pf_window_open(SM_WINDOW, &desc);
 }
 
@@ -2327,11 +2636,12 @@ static dd_status app_start(void* ctx, const pf_start* start)
 	a->lighting_last_band = -1;
 	/* Processes under the process that started them, open; child windows under their parents, closed. */
 	a->processes.tree = true;
+	a->network.tree = true;
+	a->network_tree.open_by_default = true;
 	a->windows.tree = true;
 	a->process_tree.open_by_default = true;
 	a->window_tree.open_by_default = false;
 	a->network_peak = 1024.0 * 1024.0;
-	a->handle_peak = 10000.0;
 	a->monitor = sm_monitor_initialize(a->alloc);
 	a->hardware = a->monitor ? sm_monitor_hardware() : NULL;
 	if (a->hardware == NULL)
@@ -2365,6 +2675,16 @@ static void app_stop(void* ctx)
 {
 	sm_app* a = (sm_app*)ctx;
 	a->views_open = false;
+	if (a->dns.tasks != NULL)
+	{
+		sys_strand_stop(&a->dns.strand);
+		sys_tasks_destroy(a->dns.tasks, a->alloc);
+		a->dns.tasks = NULL;
+	}
+	if (!a->fixtures)
+	{
+		sm_lighting_stop();
+	}
 	sm_table_free(&a->processes);
 	sm_table_free(&a->modules);
 	sm_table_free(&a->network);
@@ -2373,6 +2693,7 @@ static void app_stop(void* ctx)
 	sm_table_free(&a->lighting);
 	sm_table_free(&a->summary_table);
 	sm_expansion_free(&a->process_tree, a->alloc);
+	sm_expansion_free(&a->network_tree, a->alloc);
 	sm_expansion_free(&a->window_tree, a->alloc);
 	memset(&a->summary, 0, sizeof a->summary);
 	if (a->monitor)

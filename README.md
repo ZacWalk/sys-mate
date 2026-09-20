@@ -6,34 +6,27 @@ SysMate is a lightweight system monitor for Windows, Linux and macOS, written in
 [libdesktop](../libdesktop/README.md). It shows live resource usage, running processes and their modules, network
 connections, desktop windows and system information.
 
-![SysMate on Windows showing six live charts on the Performance tab](screenshot.png)
+![SysMate on Windows with the 6502 artwork and live CPU, memory, disk, network, GPU and GPU temperature charts](screenshot.png)
 
 ## Tabs
 
-- **Performance**: one minute of CPU, memory, disk, network, GPU and handle history, sampled every second.
-- **Processes**: memory and live CPU, disk I/O, GPU and network usage, each process under the one that started it.
-  Select a process to see its modules.
-- **Network**: TCP and UDP sockets over IPv4 and IPv6, with addresses, state and owning process where available.
-- **Windows**: on Windows alone, the visible top-level windows with their child windows beneath them, their
-  properties, and closing a top-level one. Drag the finder onto any window to select it. **Go to Window** and
-  **Go to Process** move between a process and its windows.
-- **Lighting**: on Windows alone, native USB HID RGB lighting control for compatible keyboards (EVision V1 / Sonix,
-  including SPC Gear GK530 Tournament) and wireless mice (Xenta 1D57, including Rapture Cobra Wireless), with quick-pick
-  palette, full color picker, effect/brightness/speed controls, cross-device **Sync All**, and optional CPU/GPU load
-  telemetry sync.
-- **About**: the computer, OS, CPU, GPU, RAM and system drive, and on Windows and Linux the user and uptime, with a
-  copyable system summary.
+| Tab | What you can do |
+|:---:|---|
+| <img src="src/res/sys-mate.png" width="80" alt=""><br>**Performance** | Watch CPU, memory, disk, network, GPU load and GPU temperature over the last minute, sampled every second. SysMate reads GPU temperature from existing drivers without installing drivers or hooks. Unavailable readings show `n/a`. |
+| <img src="src/res/processes.png" width="80" alt=""><br>**Processes** | Follow the process tree and check memory, CPU, disk I/O, GPU and network usage. Select a process to see its modules. |
+| <img src="src/res/network.png" width="80" alt=""><br>**Network** | Browse IPv4 and IPv6 sockets by process. **Resolve names** is off by default. Turning it on uses reverse DNS and may send remote IP addresses to your DNS provider. |
+| <img src="src/res/windows.png" width="80" alt=""><br>**Windows** | On Windows, inspect parent and child windows, view their properties or close a top-level window. Drag the finder onto a window to select it. Use **Go to Process** and **Go to Window** to switch between the two views. |
+| <img src="src/res/lighting.png" width="80" alt=""><br>**Lighting** | On Windows, adjust color, brightness and effects on [supported lighting devices](docs/monitoring.md#rgb-lighting) and sync them across devices. |
+| <img src="src/res/about.png" width="80" alt=""><br>**About** | Copy a summary of your computer, OS, CPU, GPU, RAM and system drive, plus user and uptime on Windows and Linux. **Support** opens [SysMate's issue tracker](https://github.com/ZacWalk/sys-mate/issues); **Report an Issue** opens a new issue form. |
 
-Click a column heading to sort, drag its right edge to resize, or right-click a row for its actions. The **...** button
-opens the app menu. See [monitoring and controls](docs/monitoring.md) for shortcuts and platform-specific counters.
+Drag the artwork or the empty space above the tabs to move the window. The **...** button beside the window controls
+opens the app menu. Click a column heading to sort, drag its right edge to resize, or right-click a row for its actions.
+See [monitoring and controls](docs/monitoring.md) for shortcuts and platform-specific counters.
 
 ## Building
 
-**Release status:** this source needs a `libdesktop` checkout beside `sys-mate` that holds libdesktop's C API, which
-CMake builds in place of the pin (`DD_SIBLINGS`, on by default). The pin in
-[cmake/dd-dependencies.json](cmake/dd-dependencies.json), `b5d080a`, names a libdesktop revision without that API, so
-CI and a clone without the sibling cannot build this source until a revision with it is published and pinned. Check
-a new pin from a fresh build directory with `-DDD_SIBLINGS=OFF`.
+CMake uses a sibling `libdesktop` checkout when available. To use the revision pinned in
+[cmake/dd-dependencies.json](cmake/dd-dependencies.json) instead, configure with `-DDD_SIBLINGS=OFF`.
 
 ### Windows
 
@@ -74,4 +67,4 @@ licensed under the Mozilla Public License 2.0: anyone distributing the executabl
 libdesktop's source code, including any changes made to it. `tools/iconlib.py` is vendored from libdesktop under the
 same licence.
 
-Copyright (c) 2002+ Zac Walker
+Copyright (c) 2002+ [Zac Walker](https://zacwalk.com/)

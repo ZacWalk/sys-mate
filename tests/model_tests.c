@@ -788,7 +788,47 @@ static void test_tree_expansion_set(dd_test* t)
 	sm_expansion_free(&set, t->alloc);
 }
 
+static dd_status group_connections(dd_test* t, const dd_allocator* alloc, void* ctx)
+{
+	(void)ctx;
+	sm_table table = {.tree = true, .sort_column = -1};
+	sm_table_begin(&table, alloc);
+	dd_arena scratch;
+	dd_arena_init_growable(&scratch, alloc, 0);
+	for (uint32_t i = 0; i < 16; ++i)
+	{
+		sm_row* row = sm_table_add(&table, SM_KIND_CONNECTION);
+		if (row == NULL)
+		{
+			sm_table_free(&table);
+			return DD_NO_MEMORY;
+		}
+		row->id = 7;
+		row->data.connection.pid = i % 2;
+		row->data.connection.process_name = text("same.exe");
+	}
+	const bool grouped = sm_group_connections(&table, &scratch);
+	if (grouped)
+	{
+		DD_EXPECT_EQ_U64(t, 18, table.rows.count);
+		const sm_row* rows = (const sm_row*)table.rows.items;
+		for (size_t i = 0; i < table.rows.count; ++i)
+		{
+			DD_EXPECT(t, sm_table_find(&table, rows[i].id) == &rows[i]);
+		}
+	}
+	dd_arena_free(&scratch);
+	sm_table_free(&table);
+	return grouped ? DD_OK : DD_NO_MEMORY;
+}
+
+static void test_network_groups(dd_test* t)
+{
+	dd_test_refuse_each(t, group_connections, NULL);
+}
+
 static const dd_test_case model_cases[] = {
+	{"network_groups", test_network_groups},
 	{"sort_magnitude", test_sort_magnitude},
 	{"sort_case_folded", test_sort_case_folded},
 	{"sort_special_and_overflow", test_sort_special_and_overflow},
