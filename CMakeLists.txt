@@ -56,27 +56,33 @@ if(NOT TARGET libdesktop::sys)
 endif()
 
 # SysMate's monitoring is each system's own, in fenced files named for it; native_common.c is what they share.
-set(sys_mate_native_sources src/native_common.c src/native_dns.c)
+set(sys_mate_native_sources src/native_common.c src/native_dns.c src/native_cleanup.c)
 if(WIN32)
     list(APPEND sys_mate_native_sources src/native_win.c src/native_win_finder.c src/native_win_network.c
-         src/native_win_lighting.c src/native_win_lamparray.c)
-    set(sys_mate_native_libraries pdh iphlpapi psapi ws2_32 advapi32 dwmapi shcore hid setupapi runtimeobject)
+         src/native_win_lighting.c src/native_win_lamparray.c src/native_win_startup.c
+         src/native_win_process.c)
+    set(sys_mate_native_libraries pdh iphlpapi psapi ws2_32 advapi32 dwmapi shcore hid setupapi runtimeobject shell32
+        ole32 wintrust crypt32 ntdll)
 elseif(APPLE)
-    list(APPEND sys_mate_native_sources src/native_macos.c)
-    set(sys_mate_native_libraries "-framework CoreFoundation" "-framework IOKit")
+    list(APPEND sys_mate_native_sources src/native_macos.c src/native_macos_startup.c)
+    set(sys_mate_native_libraries "-framework CoreFoundation" "-framework IOKit" SDL3::SDL3-static)
 else()
-    list(APPEND sys_mate_native_sources src/native_linux.c)
-    set(sys_mate_native_libraries "")
+    list(APPEND sys_mate_native_sources src/native_linux.c src/native_linux_startup.c)
+    set(sys_mate_native_libraries SDL3::SDL3-static)
 endif()
 
 set(sys_mate_app_sources
     src/agent.c
     src/app.c
     src/app.h
+    src/compact.c
+    src/export.c
     src/model.c
     src/model.h
     src/native.h
     src/native_internal.h
+    src/settings.c
+    src/tray.c
     src/views.c
     ${sys_mate_native_sources})
 
@@ -84,7 +90,8 @@ libdesktop_add_app(sys-mate
     SOURCES     src/main.c ${sys_mate_app_sources}
     ICON        src/res/sys-mate.ico
     EMBED       src/res/sys-mate.png src/res/processes.png src/res/network.png
-                src/res/windows.png src/res/lighting.png src/res/about.png
+                src/res/windows.png src/res/lighting.png src/res/startup.png
+                src/res/cleanup.png src/res/about.png
     DESCRIPTION "SysMate system information utility"
     OUTPUT_NAME sys-mate-64
     VERSION     "${PROJECT_VERSION}")
@@ -125,6 +132,7 @@ if(BUILD_TESTING)
         tests/model_tests.c
         tests/monitoring_tests.c
         tests/lighting_tests.c
+        tests/cleanup_tests.c
         tests/ui_tests.c)
     # Both targets consume the same generated artwork; run its custom command only once.
     add_dependencies(sys_mate_tests sys-mate)
@@ -136,7 +144,7 @@ if(BUILD_TESTING)
     endif()
     set_target_properties(sys_mate_tests PROPERTIES DEBUG_POSTFIX d)
 
-    set(sys_mate_suites model monitoring lighting ui)
+    set(sys_mate_suites model monitoring lighting cleanup ui)
     foreach(suite IN LISTS sys_mate_suites)
         add_test(NAME sys-mate-${suite}
             COMMAND sys_mate_tests --data "${PROJECT_SOURCE_DIR}/tests" "${suite}.*")

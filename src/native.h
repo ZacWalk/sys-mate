@@ -11,6 +11,7 @@
    text, a batch at a time, and is closed. */
 
 #include "dd.h"
+#include "libdesktop/sys/transfer.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -57,6 +58,11 @@ typedef struct sm_hardware
 	uint64_t disk_free_bytes;
 } sm_hardware;
 
+enum
+{
+	SM_MAX_CORES = 256
+};
+
 typedef struct sm_sample
 {
 	double cpu_percent;
@@ -71,6 +77,15 @@ typedef struct sm_sample
 	uint64_t handle_count;
 	uint64_t disk_total_bytes;
 	uint64_t disk_free_bytes;
+	double network_received_per_second;
+	double network_sent_per_second;
+	bool has_disk_rates; /* whether the system counts the two below */
+	double disk_read_per_second;
+	double disk_written_per_second;
+	uint64_t gpu_memory_used; /* dedicated memory, over every GPU; zero for either that is unknown */
+	uint64_t gpu_memory_total;
+	uint32_t core_count; /* the logical processors read, in the system's order; zero when it gives none */
+	uint8_t core_percent[SM_MAX_CORES];
 } sm_sample;
 
 enum
@@ -179,6 +194,8 @@ bool sm_monitor_initialize(const dd_allocator* alloc);
 const sm_hardware* sm_monitor_hardware(void);
 void sm_monitor_sample(sm_sample* out);
 void sm_monitor_shutdown(void);
+/* A whole percentage, from a share that may be out of range. */
+uint8_t sm_whole_percent(double percent);
 /* Discards the previous Processes tab sampling session, if the backend keeps one. */
 void sm_process_sampling_stop(void);
 /* Status of the last attempt to sample process network traffic. */
@@ -212,6 +229,8 @@ typedef struct sm_cursor
    windows. Until then these cursors are SysMate's. */
 /* With usage, also collect the counters for the live Processes tab. GPU times remain valid until close. */
 dd_status sm_processes_open(sm_cursor* it, bool usage, const dd_allocator* alloc, dd_error* err);
+/* The processes' names, times and memory only, in no order: cheap enough to take every second. Read as the processes. */
+dd_status sm_loads_open(sm_cursor* it, const dd_allocator* alloc, dd_error* err);
 dd_status sm_modules_open(sm_cursor* it, uint32_t pid, const dd_allocator* alloc, dd_error* err);
 dd_status sm_connections_open(sm_cursor* it, const dd_allocator* alloc, dd_error* err);
 dd_status sm_windows_open(sm_cursor* it, const dd_allocator* alloc, dd_error* err);
@@ -238,6 +257,9 @@ bool sm_can_find_windows(void);
 uint64_t sm_finder_track(sm_window* out, dd_slice_u8 text);
 void sm_finder_stop(void);
 
+/* Keeps a window of SysMate's, by its native handle, above the others. A Wayland desktop may not allow it. */
+void sm_window_keep_on_top(void* window);
+
 /* What the system calls the program that shows a path: Explorer on Windows, File Manager on Linux, Finder on macOS.
    Static. */
 dd_string sm_file_browser_name(void);
@@ -250,6 +272,70 @@ dd_string sm_file_browser_name(void);
 const char* sm_show_process(const sm_process* process);
 const char* sm_show_module(const sm_module* module);
 const char* sm_terminate_process(const sm_process* process, const dd_allocator* alloc);
+/* Stops every thread of the process, or lets them go on. */
+const char* sm_suspend_process(const sm_process* process, bool suspend, const dd_allocator* alloc);
+
+typedef enum sm_priority
+{
+	SM_PRIORITY_UNKNOWN = 0,
+	SM_PRIORITY_LOW,
+	SM_PRIORITY_BELOW_NORMAL,
+	SM_PRIORITY_NORMAL,
+	SM_PRIORITY_ABOVE_NORMAL,
+	SM_PRIORITY_HIGH,
+	SM_PRIORITY_REALTIME /* shown, never set */
+} sm_priority;
+
+const char* sm_set_process_priority(const sm_process* process, sm_priority priority, const dd_allocator* alloc);
+/* Efficiency mode - Windows alone: slower, cooler processor time, and the lowest priority. */
+bool sm_has_efficiency_mode(void);
+const char* sm_set_process_efficiency(const sm_process* process, bool on, const dd_allocator* alloc);
+
+enum
+{
+	SM_DETAIL_THREADS = 1,
+	SM_DETAIL_HANDLES = 2,
+	SM_DETAIL_EFFICIENCY = 4,
+	SM_DETAIL_SUSPENDED = 8
+};
+
+/* What one process is, read when it is selected. Text is empty, and a bit of has clear, for what the system would not
+   say. */
+typedef struct sm_process_details
+{
+	uint32_t has;
+	uint32_t threads;
+	uint32_t handles;  /* open files, where the system counts those */
+	uint32_t priority; /* sm_priority */
+	bool efficiency;
+	bool suspended;
+	dd_string started; /* local time */
+	dd_string command_line;
+	dd_string services; /* Windows: the services it hosts */
+} sm_process_details;
+
+/* Quick enough for the application's thread. False where the process has gone, or its PID is another's now. */
+bool sm_read_process_details(const sm_process* process, dd_arena* arena, sm_process_details* out);
+
+typedef enum sm_signature
+{
+	SM_SIGNATURE_UNKNOWN = 0,
+	SM_SIGNATURE_NONE,
+	SM_SIGNATURE_VALID,
+	SM_SIGNATURE_INVALID
+} sm_signature;
+
+typedef struct sm_process_identity
+{
+	char user[256];
+	char publisher[256]; /* who signed the program: Windows alone */
+	uint32_t signature;  /* sm_signature */
+} sm_process_identity;
+
+/* Who runs the process and who signed it. Blocking, worker only: a name may come from a directory server, and a
+   signature is checked over the whole file. It never goes to the network for a certificate. */
+void sm_read_process_identity(const sm_process* process, const dd_allocator* alloc, sm_process_identity* out);
+
 const char* sm_show_window_process(const sm_window* window, const dd_allocator* alloc);
 const char* sm_close_window(const sm_window* window, const dd_allocator* alloc);
 const char* sm_open_url(const char* url);
@@ -470,5 +556,84 @@ void sm_lighting_stop(void);
    the status says why, only once poll applies the result. A device with a change queued, or whose state is not yet read, refuses it and is
    busy: the same change can be tried again. */
 const char* sm_lighting_apply(sm_lighting_device* device, const sm_lighting_state* state);
+
+/* ---- Startup apps ------------------------------------------------------------------------------------------------ */
+
+/* One program the system starts when the user signs in. */
+typedef struct sm_startup_item
+{
+	uint32_t source;    /* the backend's: which place lists it */
+	dd_string key;      /* what the place knows it by: a registry value's name, a file's name, a job's label */
+	dd_string name;     /* what the user knows it by */
+	dd_string command;  /* what it runs */
+	dd_string location; /* where it is listed, in words */
+	bool enabled;
+	bool needs_admin; /* changing it needs administrator rights */
+} sm_startup_item;
+
+typedef struct sm_startup_slice
+{
+	sm_startup_item* p;
+	size_t len;
+} sm_startup_slice;
+
+/* The items, records and text in arena, which is growable. */
+dd_status sm_startup_snapshot(dd_arena* arena, sm_startup_slice* out);
+/* Has the system start the item at sign-in, or not. The item itself is kept, so either can be undone. Null when it was
+   done, else a literal error message. */
+const char* sm_startup_set_enabled(const sm_startup_item* item, bool enabled, const dd_allocator* alloc);
+
+/* The value of a key in a desktop entry's [Desktop Entry] group, a view into text; empty when it has none. */
+dd_string sm_desktop_entry_value(dd_string text, dd_string key);
+/* The desktop entry with its Hidden and X-GNOME-Autostart-enabled keys set for enabled, in arena: empty when the arena
+   refuses it or text has no [Desktop Entry] group. */
+dd_string sm_desktop_entry_enable(dd_arena* arena, dd_string text, bool enabled);
+
+/* ---- Cleanup ----------------------------------------------------------------------------------------------------- */
+
+/* One folder a place clears. below is written with '/', and one of its parts may be '*': each subfolder there. */
+typedef struct sm_cleanup_folder
+{
+	const char* root;     /* the environment variable naming the folder that below starts from */
+	const char* fallback; /* the folder below the home folder used when root is not set; null for none */
+	const char* below;
+	const char* match; /* null for everything below; else files of this name in the folder itself, one '*' allowed */
+} sm_cleanup_folder;
+
+typedef struct sm_cleanup_place
+{
+	const char* name;
+	const char* note; /* what clearing it means, in one line */
+	const sm_cleanup_folder* folders;
+	size_t folder_count;
+	uint32_t min_age_hours; /* files made or changed since are kept */
+	bool chosen;            /* cleared unless the user says otherwise */
+	bool trash;             /* the Recycle Bin, through the system's own calls: it has no folders here */
+} sm_cleanup_place;
+
+typedef struct sm_cleanup_result
+{
+	uint64_t bytes; /* of the files that can be cleared, or that were */
+	uint64_t files;
+	uint64_t skipped; /* could not be deleted: in use, or not permitted */
+	bool found;       /* the place exists */
+	bool failed;      /* some of it could not be read */
+	bool cancelled;
+} sm_cleanup_result;
+
+/* This system's places, in the order they are listed. They never change. */
+size_t sm_cleanup_places(const sm_cleanup_place** out);
+/* Measures a place, or clears it where remove is set. It takes as long as the disk does, so it runs on a worker; cancel,
+   which may be null, stops it between files. Links are never followed, and only a place of no age, the trash, has its own
+   deleted. The place's own folders are kept. A folder that holds the user's own folders is refused whatever the
+   environment says, and so is a variable that alone names one with no Temp or Tmp in its path. */
+void sm_cleanup_run(const sm_cleanup_place* place, bool remove, const dd_allocator* alloc, const sys_cancel* cancel,
+                    sm_cleanup_result* out);
+/* The same for one folder, given by its path, with its links left. now is sys_utc_now's. */
+void sm_cleanup_folder_run(dd_string path, const char* match, uint32_t min_age_hours, int64_t now, bool remove,
+                           const dd_allocator* alloc, const sys_cancel* cancel, sm_cleanup_result* out);
+/* The Recycle Bin's size, and emptying it: false where the system refuses, or keeps its trash in a folder instead. */
+bool sm_trash_size(uint64_t* bytes, uint64_t* files);
+bool sm_trash_empty(void);
 
 #endif

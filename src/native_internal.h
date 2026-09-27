@@ -35,6 +35,9 @@ typedef struct sm_window_slice
 
 /* Each backend's listing, records and text in arena, which is growable: its scratch comes from the same allocator. */
 dd_status sm_snapshot_processes(dd_arena* arena, bool usage, sm_process_slice* out);
+/* What the charts' record of busy processes needs, every second: each process's name, times and memory, without its
+   path, its GPU time or its traffic. */
+dd_status sm_snapshot_loads(dd_arena* arena, sm_process_slice* out);
 dd_status sm_snapshot_modules(uint32_t pid, dd_arena* arena, sm_module_slice* out);
 dd_status sm_snapshot_network(dd_arena* arena, sm_connection_slice* out);
 dd_status sm_snapshot_windows(dd_arena* arena, sm_window_slice* out);
@@ -47,6 +50,15 @@ const char* sm_win_lamp_apply(const wchar_t* path, sm_lighting_device* device, c
 /* The LampArray half of the lighting poll and stop, which native_win_lighting.c calls with the HID half. */
 bool sm_win_lamp_poll(void);
 void sm_win_lamp_stop(void);
+#endif
+
+#ifndef _WIN32
+/* What Linux and macOS share of a process's details: the nice value for a priority, and back; a local time from seconds
+   of UTC; and a command line from arguments that each end in a zero. */
+bool sm_priority_to_nice(sm_priority priority, int* nice_value);
+sm_priority sm_priority_of_nice(int nice_value);
+dd_string sm_local_time_text(int64_t seconds, dd_arena* arena);
+dd_string sm_join_arguments(dd_string text, dd_arena* arena);
 #endif
 
 /* One row of the system summary: its label, copied into arena, and its value. */

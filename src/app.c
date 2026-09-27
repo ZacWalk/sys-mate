@@ -7,7 +7,9 @@
 #include "app.h"
 
 #include "libdesktop/sys/atomic.h"
+#include "libdesktop/sys/info.h"
 #include "libdesktop/sys/log.h"
+#include "libdesktop/sys/path.h"
 #include "libdesktop/sys/resources.h"
 #include "libdesktop/sys/time.h"
 
@@ -428,6 +430,11 @@ static dd_status read_cursor(sm_app* a, sm_cursor* it, sm_listing listing, sm_ta
 		}
 		for (i = 0; i < count; ++i)
 		{
+			if (listing == SM_LIST_CONNECTIONS && t == &a->network && a->listening_only &&
+			    !sm_connection_listens((const sm_connection*)(const void*)(records + i * size)))
+			{
+				continue;
+			}
 			if (!add_record(t, listing, records + i * size))
 			{
 				dd_arena_restore(&a->scratch, mark);
@@ -493,7 +500,7 @@ bool sm_read_listing(sm_app* a, sm_listing listing, uint32_t pid, sm_table* t)
 		case SM_LIST_PROCESSES:
 			for (i = 0; i < sizeof fixture_processes / sizeof fixture_processes[0]; ++i)
 			{
-				if (!add_process(t, &fixture_processes[i]))
+				if (!a->fixture_processes[i].ended && !add_process(t, &fixture_processes[i]))
 				{
 					read = false;
 					break;
@@ -542,6 +549,21 @@ dd_string sm_filter_of(const sm_app* a, sm_tab tab)
 	return sm_filter_text(&a->filters[tab]);
 }
 
+bool sm_row_in_view(sm_app* a, const sm_table* t, const sm_row* row, uint32_t* hide_below)
+{
+	const sm_expansion* set = t->tree ? sm_tree_of(a, t) : NULL;
+	if (set == NULL || row == NULL)
+	{
+		return row != NULL;
+	}
+	if (*hide_below != UINT32_MAX && row->depth > *hide_below)
+	{
+		return false;
+	}
+	*hide_below = sm_expansion_is_open(set, row->id) ? UINT32_MAX : row->depth;
+	return true;
+}
+
 sm_table* sm_tab_table(sm_app* a, sm_tab tab)
 {
 	switch (tab)
@@ -551,6 +573,8 @@ sm_table* sm_tab_table(sm_app* a, sm_tab tab)
 	case SM_TAB_NETWORK: return &a->network;
 	case SM_TAB_WINDOWS: return &a->windows;
 	case SM_TAB_LIGHTING: return &a->lighting;
+	case SM_TAB_STARTUP: return &a->startup;
+	case SM_TAB_CLEANUP: return &a->cleanup_table;
 	case SM_TAB_ABOUT: return NULL;
 	}
 	return NULL;
@@ -606,6 +630,8 @@ void sm_set_filter(sm_app* a, sm_tab tab, dd_string text)
 	case SM_TAB_NETWORK: break;
 	case SM_TAB_WINDOWS: sm_refresh_properties(a); break;
 	case SM_TAB_LIGHTING: break;
+	case SM_TAB_STARTUP: break;
+	case SM_TAB_CLEANUP: break;
 	case SM_TAB_ABOUT: break;
 	}
 	sm_views_rebind(a, tab);
@@ -643,6 +669,19 @@ static int compare_row_keys(const void* left, const void* right)
 	return (*a)->id == (*b)->id ? 0 : (*a)->id < (*b)->id ? -1 : 1;
 }
 
+static void show_usage(dd_arena* arena, sm_row* row)
+{
+	row->cell_count = SM_CELLS;
+	row->cells[SM_PROCESS_CPU] = usage_percent(arena, row->usage.cpu_percent);
+	row->cells[SM_PROCESS_DISK] = row->usage.bytes_per_second < 0.0
+	                                  ? cstr("n/a")
+	                                  : sm_format_rate(arena, row->usage.bytes_per_second);
+	row->cells[SM_PROCESS_GPU] = usage_percent(arena, row->usage.gpu_percent);
+	row->cells[SM_PROCESS_NETWORK] = row->usage.network_bytes_per_second < 0.0
+	                                     ? cstr("n/a")
+	                                     : sm_format_rate(arena, row->usage.network_bytes_per_second);
+}
+
 static bool update_process_rates(sm_app* a, const sm_table* old, uint64_t elapsed_ns, uint32_t cores)
 {
 	sm_table* t = &a->processes;
@@ -677,15 +716,7 @@ static bool update_process_rates(sm_app* a, const sm_table* old, uint64_t elapse
 		}
 		row->usage = sm_process_usage_next(&row->data.process, previous != NULL ? &previous->data.process : NULL,
 		                                   previous != NULL ? &previous->usage : NULL, elapsed_ns, cores);
-		row->cell_count = SM_CELLS;
-		row->cells[SM_PROCESS_CPU] = usage_percent(&t->arena, row->usage.cpu_percent);
-		row->cells[SM_PROCESS_DISK] = row->usage.bytes_per_second < 0.0
-		                                  ? cstr("n/a")
-		                                  : sm_format_rate(&t->arena, row->usage.bytes_per_second);
-		row->cells[SM_PROCESS_GPU] = usage_percent(&t->arena, row->usage.gpu_percent);
-		row->cells[SM_PROCESS_NETWORK] = row->usage.network_bytes_per_second < 0.0
-		                                     ? cstr("n/a")
-		                                     : sm_format_rate(&t->arena, row->usage.network_bytes_per_second);
+		show_usage(&t->arena, row);
 	}
 	dd_arena_restore(&a->scratch, mark);
 	return !t->arena.failed;
@@ -696,7 +727,11 @@ static bool add_process_fixtures(sm_app* a, const sm_table* old, uint32_t cores)
 	for (size_t i = 0; i < sizeof fixture_processes / sizeof fixture_processes[0]; ++i)
 	{
 		sm_process p = fixture_processes[i];
-		const sm_row* previous = i < old->rows.count ? (const sm_row*)old->rows.items + i : NULL;
+		const sm_row* previous = sm_table_find(old, process_key(p.pid, p.created));
+		if (a->fixture_processes[i].ended)
+		{
+			continue;
+		}
 		const bool busy = i == (size_t)(a->samples % 2);
 		p.counters |= SM_PROCESS_HAS_CPU | SM_PROCESS_HAS_IO | SM_PROCESS_HAS_GPU | SM_PROCESS_HAS_NETWORK;
 		p.cpu_ns = (previous != NULL ? previous->data.process.cpu_ns : 0) +
@@ -762,6 +797,242 @@ void sm_refresh_processes(sm_app* a)
 	refresh_processes(a, true);
 }
 
+/* One worker thread with one job at a time: made when it is first needed. */
+static bool start_worker(sm_app* a, sys_tasks** tasks, sys_queue* queue, sys_queue** queues, sys_task* items,
+                         sys_strand* strand)
+{
+	const sys_tasks_config config = {.threads = 1, .max_strands = 1};
+	const sys_strand_options options = {.priority = SYS_PRIORITY_BACKGROUND, .max_concurrency = 1};
+	if (*tasks != NULL)
+	{
+		return true;
+	}
+	if (sys_tasks_create(&config, a->alloc, tasks, NULL) != DD_OK)
+	{
+		*tasks = NULL;
+		return false;
+	}
+	sys_queue_init(queue, *tasks, (sys_task_slice){items, 1});
+	queues[0] = queue;
+	if (sys_strand_start(*tasks, (sys_queue_list){queues, 1}, &options, strand) != DD_OK)
+	{
+		sys_tasks_destroy(*tasks, a->alloc);
+		*tasks = NULL;
+		return false;
+	}
+	return true;
+}
+
+/* ---- The selected process's details -------------------------------------------------------------------------------- */
+
+/* The fixture process pid is, or null. */
+static sm_fixture_process* fixture_of(sm_app* a, uint32_t pid)
+{
+	size_t i;
+	for (i = 0; i < SM_FIXTURE_PROCESSES; ++i)
+	{
+		if (fixture_processes[i].pid == pid)
+		{
+			return &a->fixture_processes[i];
+		}
+	}
+	return NULL;
+}
+
+/* The details of p, simulated for the fixtures: false where it cannot be opened, or is gone. */
+static bool read_details(sm_app* a, const sm_process* p, dd_arena* arena, sm_process_details* out)
+{
+	const sm_fixture_process* f;
+	if (!a->fixtures)
+	{
+		return sm_read_process_details(p, arena, out);
+	}
+	memset(out, 0, sizeof *out);
+	f = fixture_of(a, p->pid);
+	if (f == NULL || f->ended)
+	{
+		return false;
+	}
+	out->has = SM_DETAIL_THREADS | SM_DETAIL_HANDLES | SM_DETAIL_EFFICIENCY | SM_DETAIL_SUSPENDED;
+	out->threads = 12;
+	out->handles = 340;
+	out->priority = f->priority != 0 ? f->priority : (uint32_t)SM_PRIORITY_NORMAL;
+	out->efficiency = f->efficiency;
+	out->suspended = f->suspended;
+	out->started = cstr("2026-01-02 03:04:05");
+	out->command_line = cstr("fixture.exe --example");
+	out->services = p->pid == 41002 ? cstr("Fixture Service") : none();
+	return true;
+}
+
+static void check_identity(void* ctx, dd_view_u8 payload)
+{
+	sm_identity_check* c = (sm_identity_check*)ctx;
+	(void)payload;
+	memset(&c->result, 0, sizeof c->result);
+	sm_read_process_identity(&c->process, c->alloc, &c->result);
+	sys_atomic_store_u32(&c->ready, 1);
+}
+
+static bool identity_is_of(const sm_identity_check* c, const sm_process* p)
+{
+	return c->known && c->pid == p->pid && c->created == p->created;
+}
+
+/* Asks who runs p and who signed it, unless that is known; while the worker is busy with another process, the sample
+   that takes its answer asks again. */
+static void request_identity(sm_app* a, const sm_process* p)
+{
+	sm_identity_check* c = &a->identity;
+	if (identity_is_of(c, p) || c->running)
+	{
+		return;
+	}
+	c->known = false;
+	if (a->fixtures)
+	{
+		memset(&c->identity, 0, sizeof c->identity);
+		(void)snprintf(c->identity.user, sizeof c->identity.user, "FIXTURE\\user");
+		(void)snprintf(c->identity.publisher, sizeof c->identity.publisher, "Fixture Software");
+		c->identity.signature = p->pid == 41001 ? (uint32_t)SM_SIGNATURE_VALID : (uint32_t)SM_SIGNATURE_NONE;
+		c->pid = p->pid;
+		c->created = p->created;
+		c->known = true;
+		return;
+	}
+	c->alloc = a->alloc;
+	c->process = *p;
+	c->process.name = none();
+	c->process.path = none();
+	if (p->path.len != 0 && p->path.len <= sizeof c->path)
+	{
+		memcpy(c->path, p->path.p, p->path.len);
+		c->process.path = dd_string_make(c->path, p->path.len);
+	}
+	c->ready = 0;
+	c->running = start_worker(a, &c->tasks, &c->queue, c->queues, c->items, &c->strand) &&
+	             sys_queue_post(&c->queue, check_identity, c, dd_view_u8_make(NULL, 0)) == DD_OK;
+	if (!c->running)
+	{
+		sys_log_write(pf_log(), SYS_LOG_MESSAGE, cstr("processes"), cstr("Could not check who signed a process."));
+	}
+}
+
+static const char* priority_name(uint32_t priority)
+{
+	switch ((sm_priority)priority)
+	{
+	case SM_PRIORITY_LOW: return "Low";
+	case SM_PRIORITY_BELOW_NORMAL: return "Below normal";
+	case SM_PRIORITY_NORMAL: return "Normal";
+	case SM_PRIORITY_ABOVE_NORMAL: return "Above normal";
+	case SM_PRIORITY_HIGH: return "High";
+	case SM_PRIORITY_REALTIME: return "Realtime";
+	case SM_PRIORITY_UNKNOWN: break;
+	}
+	return "";
+}
+
+static void add_known_property(sm_table* t, const char* name, dd_string value)
+{
+	if (value.len != 0)
+	{
+		add_property(t, cstr(name), value);
+	}
+}
+
+static void add_identity(sm_app* a, sm_table* t, const sm_process* p)
+{
+	const sm_identity_check* c = &a->identity;
+	const sm_process_identity* who = &c->identity;
+	char text[sizeof who->publisher + 32];
+	if (!identity_is_of(c, p))
+	{
+		if (c->running)
+		{
+			add_property(t, cstr("User"), cstr("Checking..."));
+			add_property(t, cstr("Publisher"), cstr("Checking..."));
+		}
+		return;
+	}
+	add_known_property(t, "User", cstr(who->user));
+	switch ((sm_signature)who->signature)
+	{
+	case SM_SIGNATURE_UNKNOWN: add_known_property(t, "Publisher", cstr(who->publisher)); break;
+	case SM_SIGNATURE_NONE: add_property(t, cstr("Publisher"), cstr("Not signed")); break;
+	case SM_SIGNATURE_VALID:
+		add_property(t, cstr("Publisher"), who->publisher[0] != '\0' ? cstr(who->publisher) : cstr("Signed"));
+		break;
+	case SM_SIGNATURE_INVALID:
+		(void)snprintf(text, sizeof text, "%s%sThe signature is not valid", who->publisher,
+		               who->publisher[0] != '\0' ? " - " : "");
+		add_property(t, cstr("Publisher"), cstr(text));
+		break;
+	}
+}
+
+/* What the selected process is and runs as, and the state its commands show. */
+static void refresh_details(sm_app* a)
+{
+	sm_table* t = &a->details;
+	sm_table old = take_old_table(a, t);
+	const dd_arena_mark mark = dd_arena_save(&a->scratch);
+	const sm_row* row = sm_table_selected_row(&a->processes);
+	sm_process_details d;
+	memset(&d, 0, sizeof d);
+	if (row != NULL)
+	{
+		const sm_process* p = &row->data.process;
+		const bool opened = read_details(a, p, &a->scratch, &d);
+		request_identity(a, p);
+		add_property(t, cstr("Name"), p->name);
+		add_property(t, cstr("PID"), sm_format_uint(&a->scratch, p->pid));
+		if (row->parent != SM_NO_PARENT && row->parent < a->processes.rows.count)
+		{
+			const sm_process* parent = &((const sm_row*)a->processes.rows.items)[row->parent].data.process;
+			char text[SM_TEXT_BYTES];
+			const int n = snprintf(text, sizeof text, "%.*s (PID %" PRIu32 ")",
+			                       parent->name.len < 200 ? (int)parent->name.len : 200, (const char*)parent->name.p,
+			                       parent->pid);
+			add_property(t, cstr("Started by"), printed(&a->scratch, text, n, sizeof text));
+		}
+		add_identity(a, t, p);
+		if (!opened)
+		{
+			add_property(t, cstr("Status"), cstr("Protected, or no longer running"));
+		}
+		else if ((d.has & SM_DETAIL_SUSPENDED) != 0)
+		{
+			add_property(t, cstr("Status"), d.suspended ? cstr("Suspended") : cstr("Running"));
+		}
+		add_known_property(t, "Started", d.started);
+		add_known_property(t, "Priority", cstr(priority_name(d.priority)));
+		if ((d.has & SM_DETAIL_EFFICIENCY) != 0)
+		{
+			add_property(t, cstr("Efficiency mode"), d.efficiency ? cstr("On") : cstr("Off"));
+		}
+		if ((d.has & SM_DETAIL_THREADS) != 0)
+		{
+			add_property(t, cstr("Threads"), sm_format_uint(&a->scratch, d.threads));
+		}
+		if ((d.has & SM_DETAIL_HANDLES) != 0)
+		{
+			add_property(t, cstr("Handles"), sm_format_uint(&a->scratch, d.handles));
+		}
+		add_known_property(t, "Services", d.services);
+		add_known_property(t, "Path", p->path);
+		add_known_property(t, "Command line", d.command_line);
+	}
+	a->process_has = d.has;
+	a->process_priority = d.priority;
+	a->process_efficiency = d.efficiency;
+	a->process_suspended = d.suspended;
+	dd_arena_restore(&a->scratch, mark);
+	sm_table_finish(t, none());
+	sm_views_rebind_list(a, SM_ID_PROCESS_DETAILS);
+	sm_table_free(&old);
+}
+
 /* The selected process's modules; none where no process is selected, and none from the fixtures. */
 void sm_refresh_modules(sm_app* a)
 {
@@ -776,6 +1047,7 @@ void sm_refresh_modules(sm_app* a)
 	sm_table_finish(t, none());
 	sm_views_rebind_list(a, SM_ID_MODULES);
 	sm_table_free(&old);
+	refresh_details(a);
 }
 
 static dd_string remote_host(const dd_string endpoint)
@@ -951,17 +1223,25 @@ void sm_resolve_names(sm_app* a, const bool enabled)
 	sm_refresh_network(a);
 }
 
+void sm_show_listening(sm_app* a, const bool only)
+{
+	a->listening_only = only;
+	sm_refresh_network(a);
+}
+
 void sm_refresh_network(sm_app* a)
 {
 	sm_table* t = &a->network;
 	sm_table old = take_old_table(a, t);
 	size_t i;
 	bool listed = true;
+	a->network_samples = 0;
 	if (a->fixtures)
 	{
 		for (i = 0; i < sizeof fixture_connections / sizeof fixture_connections[0]; ++i)
 		{
-			if (!add_connection(t, &fixture_connections[i]))
+			if ((!a->listening_only || sm_connection_listens(&fixture_connections[i])) &&
+			    !add_connection(t, &fixture_connections[i]))
 			{
 				listed = false;
 				break;
@@ -1161,6 +1441,11 @@ static void load_lighting_draft(sm_app* a)
 	{
 		a->lighting_draft = selected->data.lighting.state;
 		a->lighting_has_draft = true;
+		if (sm_keeps_settings(a))
+		{
+			/* Some devices cannot say what they show: the look last applied is offered, and sent only by Apply. */
+			(void)sm_settings_load_lighting(&selected->data.lighting, &a->lighting_draft);
+		}
 	}
 	else
 	{
@@ -1311,6 +1596,10 @@ void sm_lighting_set_reactive(sm_app* a, sm_reactive_source source)
 	case SM_REACTIVE_CPU_LOAD: set_lighting_status(a, "Telemetry sync: tracking live CPU load."); break;
 	case SM_REACTIVE_GPU_LOAD: set_lighting_status(a, "Telemetry sync: tracking live GPU load."); break;
 	}
+	if (sm_keeps_settings(a))
+	{
+		sm_settings_save(a);
+	}
 	sm_views_sync_lighting(a);
 }
 
@@ -1344,6 +1633,10 @@ void sm_lighting_apply_selected(sm_app* a)
 	}
 	else
 	{
+		if (sm_keeps_settings(a))
+		{
+			sm_settings_save_lighting(&row->data.lighting, &a->lighting_draft);
+		}
 		update_lighting_row_cells(&a->lighting.arena, row);
 		if (row->data.lighting.control == SM_LIGHTING_CONNECTING)
 		{
@@ -1385,6 +1678,10 @@ void sm_lighting_sync_all(sm_app* a)
 			const char* err = sm_lighting_apply_device(a, &row->data.lighting, &mapped);
 			if (err == NULL)
 			{
+				if (sm_keeps_settings(a))
+				{
+					sm_settings_save_lighting(&row->data.lighting, &mapped);
+				}
 				update_lighting_row_cells(&a->lighting.arena, row);
 				if (row->data.lighting.control == SM_LIGHTING_CONNECTING)
 				{
@@ -1567,6 +1864,348 @@ static void update_reactive_lighting(sm_app* a)
 	}
 }
 
+/* ---- Startup apps ------------------------------------------------------------------------------------------------- */
+
+static const sm_startup_item fixture_startup[] = {
+	{.source = 0,
+     .key = DD_STR("Zeta Sync"),
+     .name = DD_STR("Zeta Sync"),
+     .command = DD_STR("C:\\fixture\\zeta.exe /background"),
+     .location = DD_STR("Registry"),
+     .enabled = true},
+	{.source = 1,
+     .key = DD_STR("Alpha Updater"),
+     .name = DD_STR("Alpha Updater"),
+     .command = DD_STR("C:\\fixture\\alpha.exe"),
+     .location = DD_STR("Registry, all users"),
+     .enabled = true,
+     .needs_admin = true},
+	{.source = 3,
+     .key = DD_STR("Notes.lnk"),
+     .name = DD_STR("Notes"),
+     .command = DD_STR("C:\\fixture\\Startup\\Notes.lnk"),
+     .location = DD_STR("Startup folder")},
+};
+
+enum
+{
+	FIXTURE_STARTUP = sizeof fixture_startup / sizeof fixture_startup[0]
+};
+
+static bool add_startup(sm_table* t, const sm_startup_item* item)
+{
+	sm_row* row = sm_table_add(t, SM_KIND_STARTUP);
+	sm_startup_item* s;
+	char identity[512];
+	size_t len;
+	int n;
+	if (row == NULL)
+	{
+		return false;
+	}
+	/* Two places can each list the same name. */
+	n = snprintf(identity, sizeof identity, "%u %.*s", (unsigned)item->source,
+	             (int)(item->key.len < 480 ? item->key.len : 480), item->key.len != 0 ? (const char*)item->key.p : "");
+	len = n > 0 ? (size_t)n : 0;
+	row->id = sm_identity(dd_string_make((const uint8_t*)identity, len));
+	s = &row->data.startup;
+	*s = *item;
+	s->key = dd_arena_string(&t->arena, item->key);
+	s->name = dd_arena_string(&t->arena, item->name);
+	s->command = dd_arena_string(&t->arena, item->command);
+	s->location = dd_arena_string(&t->arena, item->location);
+	row->cell_count = 4;
+	row->cells[0] = s->name;
+	row->cells[1] = cstr(item->enabled ? "Enabled" : "Disabled");
+	row->cells[2] = s->location;
+	row->cells[3] = s->command;
+	return true;
+}
+
+void sm_refresh_startup(sm_app* a)
+{
+	sm_table* t = &a->startup;
+	sm_table old = take_old_table(a, t);
+	bool listed = true;
+	size_t i;
+	if (a->fixtures)
+	{
+		for (i = 0; i < FIXTURE_STARTUP && listed; ++i)
+		{
+			sm_startup_item item = fixture_startup[i];
+			item.enabled = item.enabled != ((a->fixture_startup_changed & (UINT32_C(1) << i)) != 0);
+			listed = add_startup(t, &item);
+		}
+	}
+	else
+	{
+		dd_arena arena;
+		sm_startup_slice items = {0};
+		dd_arena_init_growable(&arena, a->alloc, 0);
+		listed = sm_startup_snapshot(&arena, &items) == DD_OK;
+		for (i = 0; listed && i < items.len; ++i)
+		{
+			listed = add_startup(t, &items.p[i]);
+		}
+		dd_arena_free(&arena);
+	}
+	if (!listed)
+	{
+		sm_table_fail(t);
+	}
+	a->startup_failed = !listed;
+	sm_table_finish(t, sm_filter_of(a, SM_TAB_STARTUP));
+	sm_views_rebind(a, SM_TAB_STARTUP);
+	sm_table_free(&old);
+	sm_update_commands(a);
+}
+
+/* The list is read again after: it shows what the system now says, not what was asked for. */
+static void set_startup(sm_app* a, const sm_startup_item* item, bool enabled)
+{
+	const char* failed = NULL;
+	if (a->fixtures)
+	{
+		size_t i;
+		for (i = 0; i < FIXTURE_STARTUP; ++i)
+		{
+			if (fixture_startup[i].source == item->source && item->enabled != enabled)
+			{
+				a->fixture_startup_changed ^= UINT32_C(1) << i;
+			}
+		}
+	}
+	else
+	{
+		failed = sm_startup_set_enabled(item, enabled, a->alloc);
+	}
+	sm_refresh_startup(a);
+	report(a, failed);
+}
+
+/* ---- Cleanup ------------------------------------------------------------------------------------------------------ */
+
+static void cleanup_worker(void* ctx, dd_view_u8 payload)
+{
+	sm_cleanup* c = (sm_cleanup*)ctx;
+	size_t i;
+	(void)payload;
+	for (i = 0; i < c->count && !sys_cancel_requested(&c->cancel); ++i)
+	{
+		if (c->job_wanted[i])
+		{
+			if (c->removing)
+			{
+				sm_cleanup_run(&c->places[i], true, c->alloc, &c->cancel, &c->job_freed[i]);
+			}
+			sm_cleanup_run(&c->places[i], false, c->alloc, &c->cancel, &c->job_sizes[i]);
+			sys_atomic_store_u32(&c->job_done[i], 1);
+		}
+	}
+	sys_atomic_store_u32(&c->job_ended, 1);
+}
+
+/* What -fixtures measures and clears: each place at a size of its own, and one file left behind in the first. */
+static void cleanup_simulated(sm_cleanup* c)
+{
+	size_t i;
+	for (i = 0; i < c->count; ++i)
+	{
+		if (c->job_wanted[i])
+		{
+			sm_cleanup_result* size = &c->job_sizes[i];
+			size->found = true;
+			size->files = c->removing ? (i == 0 ? 1 : 0) : (i + 1) * 10;
+			size->bytes = size->files * 1024 * 1024;
+			if (c->removing)
+			{
+				c->job_freed[i].bytes = c->sizes[i].bytes - size->bytes;
+				c->job_freed[i].skipped = size->files;
+			}
+			c->job_done[i] = 1;
+		}
+	}
+	c->job_ended = 1;
+}
+
+static bool cleanup_tasks(sm_app* a)
+{
+	sm_cleanup* c = &a->cleanup;
+	return start_worker(a, &c->tasks, &c->queue, c->queues, c->items, &c->strand);
+}
+
+/* The line over the list: the system drive's space, then what the pass is doing or did, or what is ticked. */
+static dd_string cleanup_words(sm_app* a)
+{
+	const sm_cleanup* c = &a->cleanup;
+	char text[SM_TEXT_BYTES];
+	char drive[4] = "/";
+	uint64_t available = (uint64_t)100 << 30;
+	uint64_t total = (uint64_t)500 << 30;
+	uint64_t ticked = 0;
+	size_t len = 0;
+	size_t i;
+	int n;
+	if (a->hardware != NULL && a->hardware->system_drive != (uint8_t)'/')
+	{
+		(void)snprintf(drive, sizeof drive, "%c:\\", (char)a->hardware->system_drive);
+	}
+	for (i = 0; i < c->count; ++i)
+	{
+		ticked += c->ticked[i] && c->known[i] ? c->sizes[i].bytes : 0;
+	}
+	if (a->fixtures || sys_volume_space(cstr(drive), &available, &total, NULL) == DD_OK)
+	{
+		const dd_string free_text = sm_format_bytes(&a->scratch, available);
+		const dd_string total_text = sm_format_bytes(&a->scratch, total);
+		n = snprintf(text, sizeof text, "%.2s  %.*s free of %.*s.  ", drive, (int)free_text.len,
+		             (const char*)free_text.p, (int)total_text.len, (const char*)total_text.p);
+		len = n > 0 ? (size_t)n : 0;
+	}
+	if (c->running)
+	{
+		n = snprintf(text + len, sizeof text - len, "%s", c->removing ? "Cleaning up..." : "Measuring...");
+	}
+	else if (c->cleaned)
+	{
+		const dd_string freed = sm_format_bytes(&a->scratch, c->freed);
+		n = c->skipped == 0
+		        ? snprintf(text + len, sizeof text - len, "Freed %.*s.", (int)freed.len, (const char*)freed.p)
+		        : snprintf(text + len, sizeof text - len, "Freed %.*s; %" PRIu64 " %s could not be deleted.",
+		                   (int)freed.len, (const char*)freed.p, c->skipped, c->skipped == 1 ? "file" : "files");
+	}
+	else
+	{
+		const dd_string sum = sm_format_bytes(&a->scratch, ticked);
+		n = snprintf(text + len, sizeof text - len, "%.*s ticked to clear.", (int)sum.len, (const char*)sum.p);
+	}
+	return printed(&a->scratch, text, (int)len + (n > 0 ? n : 0), sizeof text);
+}
+
+static void add_cleanup(sm_cleanup* c, sm_table* t, sm_row* row, size_t i)
+{
+	const sm_cleanup_place* place = &c->places[i];
+	const sm_cleanup_result* size = &c->sizes[i];
+	const bool sized = c->known[i] && !(size->failed && size->files == 0);
+	row->id = sm_identity(cstr(place->name));
+	row->data.cleanup = (uint32_t)i;
+	row->cell_count = 5;
+	row->cells[0] = cstr(c->ticked[i] ? "Yes" : "No");
+	row->cells[1] = cstr(place->name);
+	if (c->running && c->job_wanted[i] && !c->taken[i])
+	{
+		row->cells[2] = cstr(c->removing ? "Clearing" : "Measuring");
+	}
+	else
+	{
+		row->cells[2] = sized ? sm_format_bytes(&t->arena, size->bytes) : cstr("n/a");
+		row->cells[3] = sized ? sm_format_uint(&t->arena, size->files) : none();
+	}
+	row->cells[4] = cstr(place->note);
+}
+
+static void show_cleanup(sm_app* a)
+{
+	sm_cleanup* c = &a->cleanup;
+	sm_table* t = &a->cleanup_table;
+	sm_table old = take_old_table(a, t);
+	const dd_arena_mark mark = dd_arena_save(&a->scratch);
+	bool listed = true;
+	size_t i;
+	c->stale = false;
+	for (i = 0; i < c->count && listed; ++i)
+	{
+		if (!c->known[i] || c->sizes[i].found) /* else this computer has no such place */
+		{
+			sm_row* row = sm_table_add(t, SM_KIND_CLEANUP);
+			listed = row != NULL;
+			if (listed)
+			{
+				add_cleanup(c, t, row, i);
+			}
+		}
+	}
+	if (!listed)
+	{
+		sm_table_fail(t);
+	}
+	sm_table_finish(t, none());
+	sm_views_cleanup_status(a, cleanup_words(a));
+	sm_views_rebind(a, SM_TAB_CLEANUP);
+	sm_table_free(&old);
+	dd_arena_restore(&a->scratch, mark);
+	sm_update_commands(a);
+}
+
+/* Measures the places given, one bit each, or clears and then measures them. */
+static void start_cleanup(sm_app* a, uint32_t places, bool removing)
+{
+	sm_cleanup* c = &a->cleanup;
+	bool started = true;
+	size_t i;
+	if (c->running)
+	{
+		return;
+	}
+	memset(&c->cancel, 0, sizeof c->cancel);
+	memset(c->job_sizes, 0, sizeof c->job_sizes);
+	memset(c->job_freed, 0, sizeof c->job_freed);
+	for (i = 0; i < c->count; ++i)
+	{
+		c->job_wanted[i] = (places & (UINT32_C(1) << i)) != 0;
+		c->job_done[i] = 0;
+		c->taken[i] = false;
+	}
+	c->job_ended = 0;
+	c->removing = removing;
+	c->cleaned = removing;
+	c->freed = 0;
+	c->skipped = 0;
+	if (a->fixtures)
+	{
+		cleanup_simulated(c);
+	}
+	else
+	{
+		started = cleanup_tasks(a) && sys_queue_post(&c->queue, cleanup_worker, c, dd_view_u8_make(NULL, 0)) == DD_OK;
+	}
+	c->running = started;
+	c->cleaned = c->cleaned && started;
+	c->scanned = c->scanned || started;
+	show_cleanup(a);
+	if (!started)
+	{
+		report(a, "The cleanup could not start.");
+	}
+}
+
+/* Takes what the worker has finished since the last call: true when there was any. */
+static bool take_cleanup_results(sm_cleanup* c)
+{
+	const bool ended = sys_atomic_load_u32(&c->job_ended) != 0; /* read first: no place is finished after it */
+	bool changed = ended;
+	size_t i;
+	for (i = 0; i < c->count; ++i)
+	{
+		if (c->job_wanted[i] && !c->taken[i] && sys_atomic_load_u32(&c->job_done[i]) != 0)
+		{
+			c->taken[i] = true;
+			c->freed += c->job_freed[i].bytes;
+			c->skipped += c->job_freed[i].skipped;
+			c->known[i] = !c->job_sizes[i].cancelled;
+			c->sizes[i] = c->job_sizes[i];
+			changed = true;
+		}
+	}
+	c->running = !ended;
+	return changed;
+}
+
+void sm_refresh_cleanup(sm_app* a)
+{
+	start_cleanup(a, (UINT32_C(1) << a->cleanup.count) - 1, false);
+}
+
 void sm_refresh_current(sm_app* a)
 {
 	switch (a->tab)
@@ -1576,6 +2215,8 @@ void sm_refresh_current(sm_app* a)
 	case SM_TAB_NETWORK: sm_refresh_network(a); break;
 	case SM_TAB_WINDOWS: sm_refresh_windows(a); break;
 	case SM_TAB_LIGHTING: sm_refresh_lighting(a); break;
+	case SM_TAB_STARTUP: sm_refresh_startup(a); break;
+	case SM_TAB_CLEANUP: sm_refresh_cleanup(a); break;
 	case SM_TAB_ABOUT: sm_refresh_summary(a); break;
 	}
 }
@@ -1632,7 +2273,12 @@ static void show_tab(sm_app* a, sm_tab tab, bool listed)
 	}
 	a->tab = tab;
 	sm_views_show_tab(a);
-	if (!listed)
+	if (tab == SM_TAB_CLEANUP && (a->cleanup.scanned || (a->unseen && !a->fixtures)))
+	{
+		/* Measuring reads a great many folders: showing the tab does it once, and never in a run nobody sees. */
+		show_cleanup(a);
+	}
+	else if (!listed)
 	{
 		sm_refresh_current(a);
 	}
@@ -1658,17 +2304,263 @@ static bool table_busy(const ui_table_state* table)
 	       table->items.pressed != 0 || table->items.drag != UI_DRAG_NONE;
 }
 
+/* Shows what the cleanup's pass has done since the last sample, once the user lets go of the list. */
+static void poll_cleanup(sm_app* a)
+{
+	sm_cleanup* c = &a->cleanup;
+	if (c->running && take_cleanup_results(c))
+	{
+		c->stale = true;
+	}
+	if (c->stale && a->views_open && a->tab == SM_TAB_CLEANUP && !table_busy(&a->main_view.cleanup))
+	{
+		show_cleanup(a);
+	}
+}
+
+/* Takes the worker's answer once the user lets go of the details, shows it where its process is still the one selected,
+   and asks about the selected one where it is not. */
+static void poll_identity(sm_app* a)
+{
+	sm_identity_check* c = &a->identity;
+	if (!c->running || sys_atomic_load_u32(&c->ready) == 0 || table_busy(&a->main_view.details))
+	{
+		return;
+	}
+	c->running = false;
+	c->known = true;
+	c->pid = c->process.pid;
+	c->created = c->process.created;
+	c->identity = c->result;
+	if (a->views_open && a->tab == SM_TAB_PROCESSES && sm_table_selected_row(&a->processes) != NULL)
+	{
+		refresh_details(a);
+	}
+}
+
+static const double BYTES_PER_MB = 1024.0 * 1024.0;
+
 static double clamp_percent(double value)
 {
 	return value < 0.0 ? 0.0 : value > 100.0 ? 100.0 : value;
+}
+
+static int compare_pids(const void* left, const void* right)
+{
+	const sm_process* a = left;
+	const sm_process* b = right;
+	return a->pid == b->pid ? 0 : a->pid < b->pid ? -1 : 1;
+}
+
+/* Every process's counters, without what a list shows of it. */
+static bool list_loads(sm_app* a, dd_arena* arena, sm_list* list)
+{
+	enum
+	{
+		LOADS = 64
+	};
+	const dd_arena_mark mark = dd_arena_save(&a->scratch);
+	sm_process* batch = dd_arena_array(&a->scratch, LOADS, sizeof *batch, _Alignof(sm_process));
+	const dd_slice_u8 text = dd_arena_bytes(&a->scratch, BATCH_TEXT);
+	sm_cursor it;
+	dd_error err;
+	size_t count = 0;
+	bool ok = batch != NULL && text.p != NULL;
+	memset(&it, 0, sizeof it);
+	memset(&err, 0, sizeof err);
+	ok = ok && sm_loads_open(&it, a->alloc, &err) == DD_OK;
+	while (ok && (ok = sm_processes_next(&it, batch, LOADS, text, &count, &err) == DD_OK) && count != 0)
+	{
+		for (size_t i = 0; i < count && ok; ++i)
+		{
+			sm_process* p = sm_list_push(arena, list);
+			ok = p != NULL;
+			if (ok)
+			{
+				*p = batch[i];
+				p->name = dd_arena_string(arena, batch[i].name);
+			}
+		}
+	}
+	sm_cursor_close(&it);
+	dd_arena_restore(&a->scratch, mark);
+	return ok && !arena->failed;
+}
+
+/* The fixtures' loads: one busy process and then the other, a sample each. */
+static bool list_fixture_loads(const sm_app* a, dd_arena* arena, sm_list* list, uint32_t cores)
+{
+	for (size_t i = 0; i < sizeof fixture_processes / sizeof fixture_processes[0]; ++i)
+	{
+		sm_process* p = a->fixture_processes[i].ended ? NULL : sm_list_push(arena, list);
+		const bool busy = i == (size_t)(a->samples % 2);
+		if (p == NULL)
+		{
+			continue;
+		}
+		*p = fixture_processes[i];
+		p->counters |= SM_PROCESS_HAS_CPU | SM_PROCESS_HAS_IO;
+		for (size_t k = 0; k < a->loads.count; ++k)
+		{
+			if (a->loads.items[k].pid == p->pid)
+			{
+				p->cpu_ns = a->loads.items[k].cpu_ns;
+				p->io_bytes = a->loads.items[k].io_bytes;
+			}
+		}
+		p->cpu_ns += (busy ? UINT64_C(253000000) : UINT64_C(50000000)) * cores;
+		p->io_bytes += busy ? UINT64_C(2097152) : UINT64_C(819200);
+	}
+	return !arena->failed;
+}
+
+void sm_add_usage(sm_app* a, sm_table* processes)
+{
+	for (size_t i = 0; i < processes->rows.count; ++i)
+	{
+		sm_row* row = (sm_row*)processes->rows.items + i;
+		const sm_process* p = &row->data.process;
+		const sm_row* shown = a->tab == SM_TAB_PROCESSES ? sm_table_find(&a->processes, row->id) : NULL;
+		const sm_process* sampled = a->loads.count != 0
+		                                ? bsearch(p, a->loads.items, a->loads.count, sizeof *p, compare_pids)
+		                                : NULL;
+		row->usage = (sm_process_usage){-1.0, -1.0, -1.0, -1.0};
+		if (shown != NULL)
+		{
+			row->usage = shown->usage;
+		}
+		else if (sampled != NULL && a->loads.usage != NULL && sampled->created == p->created)
+		{
+			row->usage = a->loads.usage[sampled - a->loads.items];
+		}
+		show_usage(&processes->arena, row);
+	}
+}
+
+/* Which processes each chart's reading is owed to. GPU time and traffic are measured only while Processes shows. */
+static void find_leaders(sm_app* a)
+{
+	const uint64_t before = a->loads.taken_ns;
+	const uint64_t now = a->fixtures ? before + UINT64_C(1000000000) : sys_monotonic_ns();
+	const uint64_t elapsed = before != 0 ? now - before : 0;
+	const uint32_t cores = a->hardware->logical_cores != 0 ? a->hardware->logical_cores : 1;
+	dd_arena arena;
+	sm_list list;
+	if (before != 0 && elapsed < SM_MIN_RATE_NS)
+	{
+		return;
+	}
+	dd_arena_init_growable(&arena, a->alloc, 0);
+	sm_list_init(&list, sizeof(sm_process), _Alignof(sm_process));
+	memset(a->leaders, 0, sizeof a->leaders);
+	if (a->fixtures ? list_fixture_loads(a, &arena, &list, cores) : list_loads(a, &arena, &list))
+	{
+		sm_process* items = (sm_process*)(void*)list.items;
+		sm_process_usage* kept = dd_arena_array(&arena, list.count, sizeof *kept, _Alignof(sm_process_usage));
+		if (list.count > 1)
+		{
+			qsort(items, list.count, sizeof *items, compare_pids);
+		}
+		for (size_t i = 0; i < list.count; ++i)
+		{
+			const sm_process* p = &items[i];
+			const sm_process* previous = a->loads.count != 0
+			                                 ? bsearch(p, a->loads.items, a->loads.count, sizeof *p, compare_pids)
+			                                 : NULL;
+			const sm_process_usage usage = sm_process_rates(p, previous, elapsed, cores);
+			if (kept != NULL)
+			{
+				kept[i] = usage;
+			}
+			sm_leaders_add(&a->leaders[SM_CHART_CPU], p, usage.cpu_percent);
+			sm_leaders_add(&a->leaders[SM_CHART_MEMORY], p, (double)p->memory_bytes);
+			sm_leaders_add(&a->leaders[SM_CHART_DISK], p, usage.bytes_per_second);
+		}
+		dd_arena_free(&a->loads.arena);
+		a->loads = (sm_loads){.arena = arena, .items = items, .usage = kept, .count = list.count, .taken_ns = now};
+	}
+	else
+	{
+		dd_arena_free(&arena);
+	}
+	a->network_leaders = a->tab == SM_TAB_PROCESSES && !a->processes_failed && a->process_sample_ns != 0;
+	for (size_t i = 0; a->network_leaders && i < a->processes.rows.count; ++i)
+	{
+		const sm_row* row = (const sm_row*)(const void*)a->processes.rows.items + i;
+		sm_leaders_add(&a->leaders[SM_CHART_NETWORK], &row->data.process, row->usage.network_bytes_per_second);
+		sm_leaders_add(&a->leaders[SM_CHART_GPU], &row->data.process, row->usage.gpu_percent);
+		sm_leaders_add(&a->leaders[SM_CHART_GPU_TEMP], &row->data.process, row->usage.gpu_percent);
+	}
+}
+
+/* A leader's share, in the unit its chart's processes are measured in. */
+static dd_string leader_value(sm_chart chart, double value, dd_arena* arena)
+{
+	char text[32];
+	switch (chart)
+	{
+	case SM_CHART_MEMORY: return sm_format_bytes(arena, (uint64_t)value);
+	case SM_CHART_DISK:
+	case SM_CHART_NETWORK: return sm_format_rate(arena, value);
+	case SM_CHART_CPU:
+	case SM_CHART_GPU:
+	case SM_CHART_GPU_TEMP: break;
+	}
+	return printed(arena, text, snprintf(text, sizeof text, value < 10.0 ? "%.1f%%" : "%.0f%%", value), sizeof text);
+}
+
+/* "14:03:22" by the clock on the wall. */
+static int clock_text(int64_t utc, char* text, size_t size)
+{
+	int64_t local = utc;
+	int64_t second;
+	(void)sys_utc_to_local(utc, &local);
+	second = local / INT64_C(10000000) % INT64_C(86400);
+	return snprintf(text, size, "%02d:%02d:%02d", (int)(second / 3600), (int)(second / 60 % 60), (int)(second % 60));
+}
+
+static void record_history(sm_app* a, const double values[SM_CHARTS], uint64_t now)
+{
+	const dd_arena_mark mark = dd_arena_save(&a->scratch);
+	const int64_t time = sys_utc_now();
+	char clock[16];
+	(void)clock_text(time, clock, sizeof clock);
+	for (uint32_t c = 0; c < SM_CHARTS; ++c)
+	{
+		sm_reading r;
+		const sm_leader* first = a->leaders[c].count != 0 ? &a->leaders[c].items[0] : NULL;
+		memset(&r, 0, sizeof r);
+		r.value = values[c];
+		r.second = c == SM_CHART_NETWORK ? a->sample.network_sent_per_second / BYTES_PER_MB : 0.0;
+		r.time = time;
+		r.leaders = a->leaders[c];
+		if (first != NULL)
+		{
+			const dd_string share = leader_value((sm_chart)c, first->value, &a->scratch);
+			(void)snprintf(r.title, sizeof r.title, "%s %s %.*s", clock, first->name, (int)share.len,
+			               (const char*)share.p);
+		}
+		else
+		{
+			(void)snprintf(r.title, sizeof r.title, "%s", clock);
+		}
+		for (uint32_t range = 0; range < SM_RANGES; ++range)
+		{
+			sm_history_add(&a->history[c][range], (sm_range)range, now, a->samples, &r);
+		}
+	}
+	dd_arena_restore(&a->scratch, mark);
+	if (a->kept_point != 0 && sm_history_find(&a->history[a->kept_chart][a->range], a->kept_point) == NULL)
+	{
+		a->kept_point = 0;
+		sm_update_commands(a);
+	}
 }
 
 void sm_take_sample(sm_app* a)
 {
 	sm_sample s;
 	double values[SM_CHARTS];
-	uint32_t slot;
-	uint32_t c;
 	memset(&s, 0, sizeof s);
 	if (a->monitor)
 	{
@@ -1682,27 +2574,26 @@ void sm_take_sample(sm_app* a)
 	values[SM_CHART_CPU] = clamp_percent(s.cpu_percent);
 	values[SM_CHART_MEMORY] = clamp_percent((double)s.memory_load);
 	values[SM_CHART_DISK] = clamp_percent(s.disk_percent);
-	values[SM_CHART_NETWORK] = clamp_percent(s.network_bytes_per_second / a->network_peak * 100.0);
+	values[SM_CHART_NETWORK] = s.network_received_per_second / BYTES_PER_MB;
 	values[SM_CHART_GPU] = s.gpu_available ? clamp_percent(s.gpu_percent) : 0.0;
 	values[SM_CHART_GPU_TEMP] = s.gpu_temperature_c;
-	slot = a->history_count < SM_HISTORY ? a->history_count : a->history_first;
 	a->samples += 1;
-	for (c = 0; c < SM_CHARTS; ++c)
+	poll_identity(a);
+	/* Rebinding the rows would cancel an in-progress click or drag. */
+	if (a->tab == SM_TAB_PROCESSES && !table_busy(&a->main_view.processes))
 	{
-		a->history[c][slot].key = a->samples;
-		a->history[c][slot].value = values[c];
+		refresh_processes(a, false);
 	}
-	if (a->history_count < SM_HISTORY)
-	{
-		a->history_count += 1;
-	}
-	else
-	{
-		a->history_first = (a->history_first + 1) % SM_HISTORY;
-	}
+	find_leaders(a);
+	record_history(a, values, sys_monotonic_ns());
 	if (a->tab == SM_TAB_PERFORMANCE)
 	{
 		sm_views_sampled(a);
+	}
+	else if (a->tab == SM_TAB_NETWORK && !table_busy(&a->main_view.network) &&
+	         (a->network_samples += 1) >= SM_NETWORK_SAMPLES)
+	{
+		sm_refresh_network(a);
 	}
 	else if (a->tab == SM_TAB_NETWORK && a->dns.enabled && !table_busy(&a->main_view.network) && poll_names(a, false))
 	{
@@ -1714,32 +2605,121 @@ void sm_take_sample(sm_app* a)
 		sm_views_rebind(a, SM_TAB_NETWORK);
 		sm_update_commands(a);
 	}
-	else if (a->tab == SM_TAB_PROCESSES)
-	{
-		/* Rebinding the rows would cancel an in-progress click or drag. */
-		if (!table_busy(&a->main_view.processes))
-		{
-			refresh_processes(a, false);
-		}
-	}
 	const bool lighting_visible = a->views_open && a->tab == SM_TAB_LIGHTING;
 	if (!a->fixtures && (!lighting_visible || !table_busy(&a->main_view.lighting_devices)) && sm_lighting_poll() &&
-	    lighting_visible)
+	    (lighting_visible || a->lighting_reactive != SM_REACTIVE_MANUAL))
 	{
 		refresh_lighting(a, true);
 	}
 	update_reactive_lighting(a);
+	poll_cleanup(a);
+	sm_compact_sampled(a);
+	sm_tray_sampled(a);
 }
 
 double sm_chart_last(const sm_app* a, sm_chart chart)
 {
-	uint32_t last;
-	if (a->history_count == 0)
+	const sm_point* last = sm_history_last(&a->history[chart][SM_RANGE_MINUTE]);
+	return last != NULL ? last->reading.value : 0.0;
+}
+
+void sm_set_range(sm_app* a, sm_range range)
+{
+	if (a->range != range)
 	{
-		return 0.0;
+		a->range = range;
+		a->kept_point = 0;
+		sm_update_commands(a);
 	}
-	last = a->history_count < SM_HISTORY ? a->history_count - 1 : (a->history_first + SM_HISTORY - 1) % SM_HISTORY;
-	return a->history[chart][last].value;
+	sm_views_sampled(a);
+}
+
+void sm_keep_point(sm_app* a, sm_chart chart, uint64_t key)
+{
+	const bool kept = a->kept_point == key && a->kept_chart == (uint32_t)chart;
+	a->kept_chart = (uint32_t)chart;
+	a->kept_point = kept || sm_history_find(&a->history[chart][a->range], key) == NULL ? 0 : key;
+	sm_update_commands(a);
+	sm_views_sampled(a);
+}
+
+const sm_point* sm_shown_point(const sm_app* a, sm_chart* chart)
+{
+	*chart = (sm_chart)a->kept_chart;
+	if (a->kept_point != 0)
+	{
+		return sm_history_find(&a->history[a->kept_chart][a->range], a->kept_point);
+	}
+	for (uint32_t c = 0; c < SM_CHARTS; ++c)
+	{
+		const sm_point* hot = sm_history_find(&a->history[c][a->range], a->main_view.cards[c].chart.hot);
+		if (hot != NULL)
+		{
+			*chart = (sm_chart)c;
+			return hot;
+		}
+	}
+	return NULL;
+}
+
+dd_string sm_point_text(const sm_app* a, sm_chart chart, const sm_point* point, dd_arena* arena)
+{
+	static const char* const names[SM_CHARTS] = {"CPU", "Memory", "Disk", "Network", "GPU", "GPU temperature"};
+	const sm_reading* r = &point->reading;
+	char text[SM_TEXT_BYTES];
+	char clock[16];
+	ld_string_buf out = ld_string_buf_make(dd_slice_u8_make((uint8_t*)text, sizeof text));
+	(void)a;
+	(void)clock_text(r->time, clock, sizeof clock);
+	ld_string_buf_add(&out, cstr(names[chart]));
+	ld_string_buf_add(&out, cstr(" "));
+	if (chart == SM_CHART_NETWORK)
+	{
+		ld_string_buf_add(&out, sm_format_rate(arena, (r->value + r->second) * BYTES_PER_MB));
+	}
+	else
+	{
+		char value[32];
+		(void)snprintf(value, sizeof value,
+		               chart == SM_CHART_GPU_TEMP ? "%.0f\xC2\xB0"
+		                                            "C"
+		                                          : "%.0f%%",
+		               r->value);
+		ld_string_buf_add(&out, cstr(value));
+	}
+	ld_string_buf_add(&out, cstr(" at "));
+	ld_string_buf_add(&out, cstr(clock));
+	for (uint32_t i = 0; i < r->leaders.count; ++i)
+	{
+		ld_string_buf_add(&out, cstr(i == 0 ? ": " : ", "));
+		ld_string_buf_add(&out, cstr(r->leaders.items[i].name));
+		ld_string_buf_add(&out, cstr(" "));
+		ld_string_buf_add(&out, leader_value(chart, r->leaders.items[i].value, arena));
+	}
+	if (r->leaders.count == 0 && chart >= SM_CHART_NETWORK)
+	{
+		ld_string_buf_add(&out, cstr(". Its processes are measured only while the Processes tab is open"));
+	}
+	return dd_arena_string(arena, ld_string_buf_text(&out));
+}
+
+dd_string sm_cores_text(const sm_app* a, dd_arena* arena)
+{
+	const uint32_t count = a->sample.core_count < SM_MAX_CORES ? a->sample.core_count : SM_MAX_CORES;
+	uint32_t busiest = 0;
+	char text[96];
+	if (count == 0)
+	{
+		return cstr("Processor use is unavailable");
+	}
+	for (uint32_t i = 1; i < count; ++i)
+	{
+		busiest = a->sample.core_percent[i] > a->sample.core_percent[busiest] ? i : busiest;
+	}
+	return printed(arena, text,
+	               snprintf(text, sizeof text, "%" PRIu32 " logical processors. Busiest: %" PRIu32 ", at %u%%", count,
+	                        busiest, (unsigned)a->sample.core_percent[busiest]),
+	               sizeof text);
 }
 
 dd_string sm_chart_value(const sm_app* a, sm_chart chart, bool whole_percent, dd_arena* arena)
@@ -1831,14 +2811,28 @@ dd_string sm_chart_detail(const sm_app* a, sm_chart chart, dd_arena* arena)
 			where[1] = ':';
 			where[2] = 0;
 		}
-		n = snprintf(text, sizeof text, "%s  Used %.*s / %.*s  (Free %.*s)", where, (int)u.len, (const char*)u.p,
-		             (int)t.len, (const char*)t.p, (int)f.len, (const char*)f.p);
+		if (s->has_disk_rates)
+		{
+			const dd_string r = sm_format_rate(arena, s->disk_read_per_second);
+			const dd_string w = sm_format_rate(arena, s->disk_written_per_second);
+			n = snprintf(text, sizeof text, "Read %.*s  Write %.*s  (%s %.*s free of %.*s)", (int)r.len,
+			             (const char*)r.p, (int)w.len, (const char*)w.p, where, (int)f.len, (const char*)f.p,
+			             (int)t.len, (const char*)t.p);
+		}
+		else
+		{
+			n = snprintf(text, sizeof text, "%s  Used %.*s / %.*s  (Free %.*s)", where, (int)u.len, (const char*)u.p,
+			             (int)t.len, (const char*)t.p, (int)f.len, (const char*)f.p);
+		}
 		break;
 	}
 	case SM_CHART_NETWORK:
 	{
 		const dd_string peak = sm_format_rate(arena, a->network_peak);
-		n = snprintf(text, sizeof text, "Scale %.*s (peak seen)", (int)peak.len, (const char*)peak.p);
+		const dd_string down = sm_format_rate(arena, s->network_received_per_second);
+		const dd_string up = sm_format_rate(arena, s->network_sent_per_second);
+		n = snprintf(text, sizeof text, "Down %.*s  Up %.*s  (scale %.*s)", (int)down.len, (const char*)down.p,
+		             (int)up.len, (const char*)up.p, (int)peak.len, (const char*)peak.p);
 		break;
 	}
 	case SM_CHART_GPU:
@@ -1846,11 +2840,18 @@ dd_string sm_chart_detail(const sm_app* a, sm_chart chart, dd_arena* arena)
 		{
 			return sm_text(arena, "GPU counters unavailable");
 		}
-		if (hw != NULL && hw->gpu_name.len != 0)
 		{
-			return dd_arena_string(arena, hw->gpu_name);
+			const dd_string name = hw != NULL && hw->gpu_name.len != 0 ? hw->gpu_name : cstr("Busiest engine");
+			if (s->gpu_memory_total == 0)
+			{
+				return dd_arena_string(arena, name);
+			}
+			const dd_string u = sm_format_bytes(arena, s->gpu_memory_used);
+			const dd_string t = sm_format_bytes(arena, s->gpu_memory_total);
+			n = snprintf(text, sizeof text, "Memory %.*s / %.*s  (%.*s)", (int)u.len, (const char*)u.p, (int)t.len,
+			             (const char*)t.p, (int)name.len, (const char*)name.p);
+			break;
 		}
-		return sm_text(arena, "Busiest engine");
 	case SM_CHART_GPU_TEMP:
 		return sm_text(arena, s->gpu_temperature_c > 0.0 ? "Hottest GPU" : "GPU temperature unavailable");
 	}
@@ -1973,10 +2974,13 @@ static sm_table* table_of_control(sm_app* a, uint32_t control)
 	{
 	case SM_ID_PROCESSES: return &a->processes;
 	case SM_ID_MODULES: return &a->modules;
+	case SM_ID_PROCESS_DETAILS: return &a->details;
 	case SM_ID_NETWORK: return &a->network;
 	case SM_ID_WINDOWS: return &a->windows;
 	case SM_ID_PROPERTIES: return &a->properties;
 	case SM_ID_LIGHTING_DEVICES: return &a->lighting;
+	case SM_ID_STARTUP: return &a->startup;
+	case SM_ID_CLEANUP: return &a->cleanup_table;
 	default: return NULL;
 	}
 }
@@ -1994,10 +2998,13 @@ static sm_table* command_table(sm_app* a, uint64_t item, uint32_t control)
 	if (t == NULL)
 	{
 		sm_table* last = table_of_control(a, v->last_list);
-		const bool on_tab = (a->tab == SM_TAB_PROCESSES && (last == &a->processes || last == &a->modules)) ||
+		const bool on_tab = (a->tab == SM_TAB_PROCESSES &&
+		                     (last == &a->processes || last == &a->modules || last == &a->details)) ||
 		                    (a->tab == SM_TAB_NETWORK && last == &a->network) ||
 		                    (a->tab == SM_TAB_WINDOWS && (last == &a->windows || last == &a->properties)) ||
-		                    (a->tab == SM_TAB_LIGHTING && last == &a->lighting);
+		                    (a->tab == SM_TAB_LIGHTING && last == &a->lighting) ||
+		                    (a->tab == SM_TAB_STARTUP && last == &a->startup) ||
+		                    (a->tab == SM_TAB_CLEANUP && last == &a->cleanup_table);
 		t = on_tab ? last : sm_tab_table(a, a->tab);
 	}
 	return t;
@@ -2032,7 +3039,9 @@ static const sm_row* row_of(sm_app* a, uint64_t item, uint32_t control, sm_kind 
 	case SM_KIND_CONNECTION:
 	case SM_KIND_OWNER:
 	case SM_KIND_PROPERTY:
-	case SM_KIND_LIGHTING: break;
+	case SM_KIND_LIGHTING:
+	case SM_KIND_STARTUP:
+	case SM_KIND_CLEANUP: break;
 	}
 	return NULL;
 }
@@ -2052,6 +3061,8 @@ static const sm_row* show_target(sm_app* a, uint64_t item, uint32_t control)
 	case SM_TAB_PERFORMANCE:
 	case SM_TAB_NETWORK:
 	case SM_TAB_LIGHTING:
+	case SM_TAB_STARTUP:
+	case SM_TAB_CLEANUP:
 	case SM_TAB_ABOUT: break;
 	}
 	return NULL;
@@ -2068,7 +3079,9 @@ static void show_row(sm_app* a, const sm_row* row)
 	case SM_KIND_CONNECTION:
 	case SM_KIND_OWNER:
 	case SM_KIND_PROPERTY:
-	case SM_KIND_LIGHTING: break;
+	case SM_KIND_LIGHTING:
+	case SM_KIND_STARTUP:
+	case SM_KIND_CLEANUP: break;
 	}
 }
 
@@ -2155,8 +3168,9 @@ static void land(sm_app* a, sm_tab tab, uint64_t id, bool shown)
 
 /* Follows a link to the row of tab - Processes or Windows - for pid, which comes by value: the listing taken here frees
    the rows the caller read it from. The list is taken afresh, and the row landed on. Where the list has none, says none
-   and leaves the tab shown, and the sampling that runs only while Processes is shown, as they were. */
-static void go_to(sm_app* a, sm_tab tab, uint32_t pid, const char* none)
+   and leaves the tab shown, and the sampling that runs only while Processes is shown, as they were. created, where it is
+   not 0, tells the process from a later one of the same pid. */
+static void go_to(sm_app* a, sm_tab tab, uint32_t pid, uint64_t created, const char* none)
 {
 	const bool windows = tab == SM_TAB_WINDOWS;
 	sm_table* t = windows ? &a->windows : &a->processes;
@@ -2171,7 +3185,7 @@ static void go_to(sm_app* a, sm_tab tab, uint32_t pid, const char* none)
 		sm_refresh_processes(a);
 	}
 	id = link_target(t, windows ? SM_KIND_WINDOW : SM_KIND_PROCESS, pid, &shown);
-	if (id == 0)
+	if (id == 0 || (created != 0 && id != process_key(pid, created)))
 	{
 		if (!windows)
 		{
@@ -2249,6 +3263,219 @@ static void ask_kill(sm_app* a, const sm_row* row)
 	sm_views_ask(a, cstr("Kill Process"), dd_string_make((const uint8_t*)text, n > 0 ? (size_t)n : 0));
 }
 
+/* The rows of the process tree under root, in scratch, and how many: none where it is gone or there is no memory.
+ *spared says SysMate is one of them, which ending the tree leaves out. */
+static const uint32_t* tree_rows(sm_app* a, uint64_t root, size_t* count, bool* spared)
+{
+	const sm_row* rows = (const sm_row*)a->processes.rows.items;
+	const size_t capacity = a->processes.rows.count;
+	uint32_t* found = (uint32_t*)dd_arena_alloc(&a->scratch, (capacity + 1) * sizeof *found, 4);
+	const uint32_t self = a->fixtures ? 0 : sys_process_id();
+	size_t kept = 0;
+	size_t i;
+	*spared = false;
+	*count = found != NULL ? sm_process_tree(&a->processes, root, found, capacity) : 0;
+	for (i = 0; i < *count; ++i)
+	{
+		if (self != 0 && rows[found[i]].data.process.pid == self)
+		{
+			*spared = true;
+			continue;
+		}
+		found[kept++] = found[i];
+	}
+	*count = kept;
+	return found;
+}
+
+static void ask_kill_tree(sm_app* a, const sm_row* row)
+{
+	sm_question* q = &a->question;
+	char text[SM_DIALOG_BYTES];
+	char others[64] = "";
+	size_t count;
+	bool spared;
+	int n;
+	if (a->dialog_open)
+	{
+		return;
+	}
+	(void)tree_rows(a, row->id, &count, &spared);
+	if (count == 0 || (!a->fixtures && row->data.process.pid == sys_process_id()))
+	{
+		report(a, "SysMate cannot end its own process tree.");
+		return;
+	}
+	memset(q, 0, sizeof *q);
+	q->ask = (uint32_t)SM_ASK_KILL_TREE;
+	q->process.pid = row->data.process.pid;
+	q->process.created = row->data.process.created;
+	q->process.name = keep(q, 0, row->data.process.name);
+	if (count > 1)
+	{
+		(void)snprintf(others, sizeof others, " and the %zu %s under it", count - 1,
+		               count == 2 ? "process" : "processes");
+	}
+	n = snprintf(text, sizeof text, "Terminate %.*s%s (PID %" PRIu32 ")%s?\n\nUnsaved work in %s will be lost.%s",
+	             (int)q->process.name.len, (const char*)q->process.name.p, cut_mark(q, 0), q->process.pid, others,
+	             count > 1 ? "these processes" : "this process", spared ? "\nSysMate keeps running." : "");
+	sm_views_ask(a, cstr("Kill Process Tree"), dd_string_make((const uint8_t*)text, n > 0 ? (size_t)n : 0));
+}
+
+/* Ends the process root and what is under it now, which is listed again first: root before its children, so that it
+   starts no more of them. A process that went by itself meanwhile is no failure. */
+static void kill_tree(sm_app* a, const sm_process* root)
+{
+	const dd_arena_mark mark = dd_arena_save(&a->scratch);
+	const uint64_t root_id = process_key(root->pid, root->created);
+	const char* message = NULL;
+	const uint32_t* found;
+	sm_process* ending;
+	size_t count;
+	size_t left = 0;
+	size_t i;
+	bool spared;
+	sm_refresh_processes(a);
+	found = tree_rows(a, root_id, &count, &spared);
+	ending = count != 0 ? (sm_process*)dd_arena_alloc(&a->scratch, count * sizeof *ending, 8) : NULL;
+	if (ending == NULL)
+	{
+		dd_arena_restore(&a->scratch, mark);
+		report(a, "The process has exited since the list was refreshed.");
+		return;
+	}
+	for (i = 0; i < count; ++i)
+	{
+		ending[i] = ((const sm_row*)a->processes.rows.items)[found[i]].data.process;
+		ending[i].name = none();
+		ending[i].path = none();
+	}
+	for (i = 0; i < count; ++i)
+	{
+		const char* failed = NULL;
+		if (a->fixtures)
+		{
+			sm_fixture_process* f = fixture_of(a, ending[i].pid);
+			if (f != NULL)
+			{
+				f->ended = true;
+			}
+		}
+		else
+		{
+			failed = sm_terminate_process(&ending[i], a->alloc);
+		}
+		if (failed == NULL)
+		{
+			ending[i].pid = 0; /* done */
+		}
+		else if (message == NULL)
+		{
+			message = failed;
+		}
+	}
+	sm_refresh_processes(a);
+	for (i = 0; i < count; ++i)
+	{
+		if (ending[i].pid != 0 && sm_table_find(&a->processes, process_key(ending[i].pid, ending[i].created)) != NULL)
+		{
+			++left;
+		}
+	}
+	dd_arena_restore(&a->scratch, mark);
+	if (left != 0)
+	{
+		report(a, count == 1 ? message : "Some of the processes could not be ended. Access may be denied.");
+	}
+}
+
+/* ---- The process's other commands ---------------------------------------------------------------------------------- */
+
+static const char* change_process(sm_app* a, const sm_process* p, uint32_t id)
+{
+	sm_fixture_process* f = a->fixtures ? fixture_of(a, p->pid) : NULL;
+	const bool efficiency = !a->process_efficiency;
+	if (a->fixtures && f == NULL)
+	{
+		return "The process has exited since the list was refreshed.";
+	}
+	switch (id)
+	{
+	case SM_CMD_SUSPEND:
+	case SM_CMD_RESUME:
+		if (f == NULL)
+		{
+			return sm_suspend_process(p, id == SM_CMD_SUSPEND, a->alloc);
+		}
+		f->suspended = id == SM_CMD_SUSPEND;
+		return NULL;
+	case SM_CMD_EFFICIENCY:
+		if (f == NULL)
+		{
+			return sm_set_process_efficiency(p, efficiency, a->alloc);
+		}
+		f->efficiency = efficiency;
+		f->priority = efficiency ? (uint32_t)SM_PRIORITY_LOW : (uint32_t)SM_PRIORITY_NORMAL;
+		return NULL;
+	default:
+	{
+		const uint32_t priority = id - SM_CMD_PRIORITY_LOW + SM_PRIORITY_LOW;
+		if (f == NULL)
+		{
+			return sm_set_process_priority(p, (sm_priority)priority, a->alloc);
+		}
+		f->priority = priority;
+		return NULL;
+	}
+	}
+}
+
+static void copy_command_line(sm_app* a, const sm_process* p)
+{
+	sm_process_details d;
+	if (read_details(a, p, &a->scratch, &d) && d.command_line.len != 0)
+	{
+		copy_text(a, d.command_line);
+	}
+	else
+	{
+		report(a, "The command line is not available. SysMate may need to run as administrator.");
+	}
+}
+
+static void search_online(sm_app* a, const sm_process* p)
+{
+	char url[1024];
+	report(a, sm_search_url(p->name, url, sizeof url) ? sm_open_url(url) : "The process has no name to search for.");
+}
+
+/* The process a Network row or a window belongs to, for the link to it: 0 for none. */
+static uint32_t linked_process(sm_app* a, uint64_t item, uint32_t control, uint64_t* created)
+{
+	const sm_row* row;
+	*created = 0;
+	if (a->tab == SM_TAB_PERFORMANCE)
+	{
+		sm_chart chart;
+		const sm_point* kept = a->kept_point != 0 ? sm_shown_point(a, &chart) : NULL;
+		if (kept == NULL || kept->reading.leaders.count == 0)
+		{
+			return 0;
+		}
+		*created = kept->reading.leaders.items[0].created;
+		return kept->reading.leaders.items[0].pid;
+	}
+	if (a->tab == SM_TAB_WINDOWS)
+	{
+		row = row_of(a, item, control, SM_KIND_WINDOW);
+		return row != NULL ? row->data.window.pid : 0;
+	}
+	row = a->tab == SM_TAB_NETWORK ? command_row(a, item, control) : NULL;
+	return row != NULL && (row->kind == (uint32_t)SM_KIND_CONNECTION || row->kind == (uint32_t)SM_KIND_OWNER)
+	           ? row->data.connection.pid
+	           : 0;
+}
+
 static void ask_close(sm_app* a, const sm_row* row)
 {
 	sm_question* q = &a->question;
@@ -2270,6 +3497,56 @@ static void ask_close(sm_app* a, const sm_row* row)
 	n = snprintf(text, sizeof text, "Close \"%.*s%s\"?", (int)name.len, (const char*)name.p,
 	             cut_mark(q, titled ? 0 : 1));
 	sm_views_ask(a, cstr("Close Window"), dd_string_make((const uint8_t*)text, n > 0 ? (size_t)n : 0));
+}
+
+/* The places a clean would clear now, one bit each: ticked, and holding something. */
+static uint32_t cleanable(const sm_app* a, uint64_t* bytes)
+{
+	const sm_cleanup* c = &a->cleanup;
+	uint32_t places = 0;
+	size_t i;
+	*bytes = 0;
+	for (i = 0; i < c->count; ++i)
+	{
+		if (c->ticked[i] && c->known[i] && c->sizes[i].files != 0)
+		{
+			places |= UINT32_C(1) << i;
+			*bytes += c->sizes[i].bytes;
+		}
+	}
+	return places;
+}
+
+static void ask_clean(sm_app* a)
+{
+	const sm_cleanup* c = &a->cleanup;
+	sm_question* q = &a->question;
+	char text[SM_DIALOG_BYTES];
+	dd_string size;
+	uint64_t bytes;
+	size_t len;
+	size_t i;
+	int n;
+	const uint32_t places = cleanable(a, &bytes);
+	if (a->dialog_open || places == 0)
+	{
+		return;
+	}
+	memset(q, 0, sizeof *q);
+	q->ask = (uint32_t)SM_ASK_CLEAN;
+	q->places = places;
+	size = sm_format_bytes(&a->scratch, bytes);
+	n = snprintf(text, sizeof text, "Delete %.*s of files for good?\n", (int)size.len, (const char*)size.p);
+	len = n > 0 ? (size_t)n : 0;
+	for (i = 0; i < c->count; ++i)
+	{
+		if ((places & (UINT32_C(1) << i)) != 0)
+		{
+			n = snprintf(text + len, sizeof text - len, "\n%.48s", c->places[i].name);
+			len += n > 0 ? (size_t)n : 0;
+		}
+	}
+	sm_views_ask(a, cstr("Clean Up"), dd_string_make((const uint8_t*)text, len));
 }
 
 /* OK was pressed on a question, and the question has closed. */
@@ -2294,6 +3571,8 @@ void sm_answered(sm_app* a)
 		sm_refresh_windows(a);
 		break;
 	}
+	case SM_ASK_CLEAN: start_cleanup(a, a->question.places, true); break;
+	case SM_ASK_KILL_TREE: kill_tree(a, &a->question.process); break;
 	}
 }
 
@@ -2327,6 +3606,8 @@ bool sm_run_command(sm_app* a, uint32_t id, uint64_t item, uint32_t control)
 		ran = sm_shows_lighting(a);
 		sm_switch_tab(a, SM_TAB_LIGHTING);
 		break;
+	case SM_CMD_VIEW_STARTUP: sm_switch_tab(a, SM_TAB_STARTUP); break;
+	case SM_CMD_VIEW_CLEANUP: sm_switch_tab(a, SM_TAB_CLEANUP); break;
 	case SM_CMD_VIEW_ABOUT: sm_switch_tab(a, SM_TAB_ABOUT); break;
 	case SM_CMD_NEXT_TAB: sm_switch_tab(a, tab_after(a, 1)); break;
 	case SM_CMD_PREVIOUS_TAB: sm_switch_tab(a, tab_after(a, SM_TAB_COUNT - 1)); break;
@@ -2388,17 +3669,18 @@ bool sm_run_command(sm_app* a, uint32_t id, uint64_t item, uint32_t control)
 		ran = a->tab == SM_TAB_PROCESSES && sm_shows_windows(a);
 		if (ran && row != NULL)
 		{
-			go_to(a, SM_TAB_WINDOWS, row->data.process.pid, "This process has no visible window.");
+			go_to(a, SM_TAB_WINDOWS, row->data.process.pid, 0, "This process has no visible window.");
 		}
 		break;
 	}
 	case SM_CMD_GO_TO_PROCESS:
 	{
-		const sm_row* row = row_of(a, item, control, SM_KIND_WINDOW);
-		ran = a->tab == SM_TAB_WINDOWS;
-		if (ran && row != NULL)
+		uint64_t created;
+		const uint32_t pid = linked_process(a, item, control, &created);
+		ran = a->tab == SM_TAB_WINDOWS || a->tab == SM_TAB_NETWORK || a->tab == SM_TAB_PERFORMANCE;
+		if (ran && pid != 0)
 		{
-			go_to(a, SM_TAB_PROCESSES, row->data.window.pid, "The window's process is no longer listed.");
+			go_to(a, SM_TAB_PROCESSES, pid, created, "The process is no longer listed.");
 		}
 		break;
 	}
@@ -2423,6 +3705,114 @@ bool sm_run_command(sm_app* a, uint32_t id, uint64_t item, uint32_t control)
 			sm_lighting_turn_off(a);
 		}
 		break;
+	case SM_CMD_STARTUP_ENABLE:
+	case SM_CMD_STARTUP_DISABLE:
+	{
+		const sm_row* row = a->tab == SM_TAB_STARTUP ? command_row(a, item, control) : NULL;
+		ran = row != NULL && row->kind == (uint32_t)SM_KIND_STARTUP;
+		if (ran)
+		{
+			set_startup(a, &row->data.startup, id == SM_CMD_STARTUP_ENABLE);
+		}
+		break;
+	}
+	case SM_CMD_CLEANUP_TICK:
+	{
+		const sm_row* row = a->tab == SM_TAB_CLEANUP ? command_row(a, item, control) : NULL;
+		ran = row != NULL && row->kind == (uint32_t)SM_KIND_CLEANUP;
+		if (ran)
+		{
+			bool* ticked = &a->cleanup.ticked[row->data.cleanup];
+			*ticked = !*ticked;
+			a->cleanup.cleaned = a->cleanup.cleaned && a->cleanup.running;
+			show_cleanup(a);
+		}
+		break;
+	}
+	case SM_CMD_CLEANUP_RUN:
+	{
+		uint64_t bytes;
+		ran = a->tab == SM_TAB_CLEANUP && !a->cleanup.running && cleanable(a, &bytes) != 0;
+		if (ran && a->unseen && !a->fixtures)
+		{
+			report(a, "Files are cleaned up only from a window you can see.");
+		}
+		else if (ran)
+		{
+			ask_clean(a);
+		}
+		break;
+	}
+	case SM_CMD_CLEANUP_CANCEL:
+		ran = a->cleanup.running;
+		if (ran)
+		{
+			sys_cancel_request(&a->cleanup.cancel);
+		}
+		break;
+	case SM_CMD_KILL_TREE:
+	case SM_CMD_SUSPEND:
+	case SM_CMD_RESUME:
+	case SM_CMD_COPY_PATH:
+	case SM_CMD_COPY_COMMAND_LINE:
+	case SM_CMD_SEARCH_ONLINE:
+	case SM_CMD_PRIORITY_LOW:
+	case SM_CMD_PRIORITY_BELOW_NORMAL:
+	case SM_CMD_PRIORITY_NORMAL:
+	case SM_CMD_PRIORITY_ABOVE_NORMAL:
+	case SM_CMD_PRIORITY_HIGH:
+	case SM_CMD_EFFICIENCY:
+	{
+		const sm_row* row = a->tab == SM_TAB_PROCESSES ? row_of(a, item, control, SM_KIND_PROCESS) : NULL;
+		ran = row != NULL;
+		if (row == NULL)
+		{
+			break;
+		}
+		if (id == SM_CMD_KILL_TREE)
+		{
+			ask_kill_tree(a, row);
+		}
+		else if (id == SM_CMD_COPY_PATH)
+		{
+			copy_text(a, row->data.process.path);
+		}
+		else if (id == SM_CMD_COPY_COMMAND_LINE)
+		{
+			copy_command_line(a, &row->data.process);
+		}
+		else if (id == SM_CMD_SEARCH_ONLINE)
+		{
+			search_online(a, &row->data.process);
+		}
+		else
+		{
+			const char* failed = change_process(a, &row->data.process, id);
+			refresh_details(a);
+			sm_update_commands(a);
+			report(a, failed);
+		}
+		break;
+	}
+	case SM_CMD_VIEW_COMPACT:
+		if (a->compact_open)
+		{
+			(void)pf_window_close(SM_COMPACT_WINDOW);
+		}
+		else if (sm_compact_show(a) != DD_OK)
+		{
+			report(a, "The compact view could not be opened.");
+		}
+		break;
+	case SM_CMD_RESTORE: sm_show_main(); break;
+	case SM_CMD_HIDE: sm_hide_to_tray(a); break;
+	case SM_CMD_TRAY:
+	case SM_CMD_TRAY_CPU:
+	case SM_CMD_TRAY_HEAT:
+	case SM_CMD_ALERT_HEAT:
+	case SM_CMD_ALERT_DISK: sm_tray_command(a, id); break;
+	case SM_CMD_EXPORT_LIST: sm_export_ask(a, false); break;
+	case SM_CMD_EXPORT_SNAPSHOT: sm_export_ask(a, true); break;
 	default: ran = false; break;
 	}
 	a->main_view.menu_item = 0;
@@ -2435,6 +3825,33 @@ static void set_disabled(sm_app* a, uint32_t id, bool disabled)
 {
 	uint8_t* state = &a->command_states[id - 1];
 	*state = disabled ? (uint8_t)(*state | UI_COMMAND_DISABLED) : (uint8_t)(*state & ~UI_COMMAND_DISABLED);
+}
+
+static void set_checked(sm_app* a, uint32_t id, bool checked)
+{
+	uint8_t* state = &a->command_states[id - 1];
+	*state = checked ? (uint8_t)(*state | UI_COMMAND_CHECKED) : (uint8_t)(*state & ~UI_COMMAND_CHECKED);
+}
+
+/* The selected process's own commands, which show what its details last said of it. */
+static void update_process_commands(sm_app* a)
+{
+	const sm_row* row = a->tab == SM_TAB_PROCESSES ? sm_table_selected_row(&a->processes) : NULL;
+	const bool known = row != NULL && (a->process_has & SM_DETAIL_SUSPENDED) != 0;
+	uint32_t id;
+	set_disabled(a, SM_CMD_KILL_TREE, row == NULL);
+	set_disabled(a, SM_CMD_SUSPEND, row == NULL || (known && a->process_suspended));
+	set_disabled(a, SM_CMD_RESUME, row == NULL || (known && !a->process_suspended));
+	set_disabled(a, SM_CMD_COPY_PATH, row == NULL || row->data.process.path.len == 0);
+	set_disabled(a, SM_CMD_COPY_COMMAND_LINE, row == NULL);
+	set_disabled(a, SM_CMD_SEARCH_ONLINE, row == NULL);
+	for (id = SM_CMD_PRIORITY_LOW; id <= SM_CMD_PRIORITY_HIGH; ++id)
+	{
+		set_disabled(a, id, row == NULL);
+		set_checked(a, id, row != NULL && a->process_priority == id - SM_CMD_PRIORITY_LOW + SM_PRIORITY_LOW);
+	}
+	set_disabled(a, SM_CMD_EFFICIENCY, row == NULL || !sm_has_efficiency_mode());
+	set_checked(a, SM_CMD_EFFICIENCY, row != NULL && a->process_efficiency);
 }
 
 void sm_update_commands(sm_app* a)
@@ -2453,19 +3870,56 @@ void sm_update_commands(sm_app* a)
 	const bool lighting_selected = lighting != NULL && lighting->data.lighting.control != SM_LIGHTING_CONNECTING;
 	set_disabled(a, SM_CMD_COPY_ROW,
 	             t == NULL ||
-	                 (sm_table_selected_row(t) == NULL && !module && sm_table_selected_row(&a->properties) == NULL));
+	                 (sm_table_selected_row(t) == NULL && !module && sm_table_selected_row(&a->details) == NULL &&
+	                  sm_table_selected_row(&a->properties) == NULL));
 	set_disabled(a, SM_CMD_SHOW, !((on_processes && (process || module)) || (on_windows && window)));
 	set_disabled(a, SM_CMD_KILL, !(on_processes && process));
 	set_disabled(a, SM_CMD_CLOSE_WINDOW, !(on_windows && top_window && sm_can_close_windows()));
 	set_disabled(a, SM_CMD_GO_TO_WINDOW, !(on_processes && process && sm_shows_windows(a)));
-	set_disabled(a, SM_CMD_GO_TO_PROCESS, !(on_windows && window));
+	{
+		uint64_t created;
+		set_disabled(a, SM_CMD_GO_TO_PROCESS, linked_process(a, 0, 0, &created) == 0);
+	}
+	update_process_commands(a);
 	set_disabled(a, SM_CMD_LIGHTING_APPLY, !(on_lighting && lighting_selected && sm_shows_lighting(a)));
 	set_disabled(a, SM_CMD_LIGHTING_SYNC_ALL,
 	             !(on_lighting && lighting_selected && a->lighting.rows.count >= 2 && sm_shows_lighting(a)));
 	set_disabled(a, SM_CMD_LIGHTING_OFF, !(on_lighting && lighting_selected && sm_shows_lighting(a)));
+	{
+		const sm_row* startup = a->tab == SM_TAB_STARTUP ? sm_table_selected_row(&a->startup) : NULL;
+		const bool on_cleanup = a->tab == SM_TAB_CLEANUP;
+		uint64_t bytes;
+		set_disabled(a, SM_CMD_STARTUP_ENABLE, startup == NULL || startup->data.startup.enabled);
+		set_disabled(a, SM_CMD_STARTUP_DISABLE, startup == NULL || !startup->data.startup.enabled);
+		set_disabled(a, SM_CMD_CLEANUP_TICK, !on_cleanup || sm_table_selected_row(&a->cleanup_table) == NULL);
+		set_disabled(a, SM_CMD_CLEANUP_RUN, !on_cleanup || a->cleanup.running || cleanable(a, &bytes) == 0);
+		set_disabled(a, SM_CMD_CLEANUP_CANCEL, !on_cleanup || !a->cleanup.running);
+	}
+	{
+		const bool alerts = a->tray.alert_heat || a->tray.alert_disk;
+		const bool icon = sm_has_tray() && (a->tray.wanted || alerts);
+		set_checked(a, SM_CMD_VIEW_COMPACT, a->compact_open);
+		set_disabled(a, SM_CMD_HIDE, !a->tray.installed);
+		set_disabled(a, SM_CMD_TRAY, !sm_has_tray());
+		set_checked(a, SM_CMD_TRAY, icon);
+		set_disabled(a, SM_CMD_TRAY_CPU, !icon);
+		set_checked(a, SM_CMD_TRAY_CPU, !a->tray.shows_heat);
+		set_disabled(a, SM_CMD_TRAY_HEAT, !icon);
+		set_checked(a, SM_CMD_TRAY_HEAT, a->tray.shows_heat);
+		set_disabled(a, SM_CMD_ALERT_HEAT, !sm_has_tray() || !sm_has_alerts());
+		set_disabled(a, SM_CMD_ALERT_DISK, !sm_has_tray() || !sm_has_alerts());
+		set_checked(a, SM_CMD_ALERT_HEAT, a->tray.alert_heat);
+		set_checked(a, SM_CMD_ALERT_DISK, a->tray.alert_disk);
+		set_disabled(a, SM_CMD_EXPORT_LIST, t == NULL || !sm_can_export(a));
+		set_disabled(a, SM_CMD_EXPORT_SNAPSHOT, !sm_can_export(a));
+	}
 	if (w != NULL)
 	{
 		ui_commands_changed(w);
+	}
+	if (a->compact_open)
+	{
+		ui_commands_changed(pf_window_ui(SM_COMPACT_WINDOW));
 	}
 }
 
@@ -2516,7 +3970,7 @@ static const ui_command command_table_init[SM_COMMANDS] = {
      .text = DD_STR("About"),
      .name = DD_STR("view_about"),
      .tier = UI_AGENT_TIER_WRITE,
-     .keys = {UI_MOD_CTRL | '6'}},
+     .keys = {UI_MOD_CTRL | '8'}},
 	{.id = SM_CMD_NEXT_TAB,
      .text = DD_STR("Next Tab"),
      .name = DD_STR("view_next_tab"),
@@ -2563,21 +4017,151 @@ static const ui_command command_table_init[SM_COMMANDS] = {
      .tier = UI_AGENT_TIER_WRITE},
 	{.id = SM_CMD_SUPPORT, .text = DD_STR("Support"), .name = DD_STR("help_support"), .tier = UI_AGENT_TIER_LAUNCH},
 	{.id = SM_CMD_AUTHOR, .text = DD_STR("Zac Walker"), .name = DD_STR("help_author"), .tier = UI_AGENT_TIER_LAUNCH},
+	{.id = SM_CMD_VIEW_STARTUP,
+     .text = DD_STR("&Startup"),
+     .name = DD_STR("view_startup"),
+     .tier = UI_AGENT_TIER_WRITE,
+     .keys = {UI_MOD_CTRL | '6'}},
+	{.id = SM_CMD_VIEW_CLEANUP,
+     .text = DD_STR("&Cleanup"),
+     .name = DD_STR("view_cleanup"),
+     .tier = UI_AGENT_TIER_WRITE,
+     .keys = {UI_MOD_CTRL | '7'}},
+	{.id = SM_CMD_STARTUP_ENABLE,
+     .text = DD_STR("Enable at Sign-in"),
+     .name = DD_STR("startup_enable"),
+     .tier = UI_AGENT_TIER_WRITE},
+	{.id = SM_CMD_STARTUP_DISABLE,
+     .text = DD_STR("Disable at Sign-in"),
+     .name = DD_STR("startup_disable"),
+     .tier = UI_AGENT_TIER_WRITE},
+	{.id = SM_CMD_CLEANUP_TICK,
+     .text = DD_STR("Tick or Untick"),
+     .name = DD_STR("cleanup_tick"),
+     .tier = UI_AGENT_TIER_WRITE},
+	{.id = SM_CMD_CLEANUP_RUN,
+     .text = DD_STR("Clean Up..."),
+     .name = DD_STR("cleanup_run"),
+     .tier = UI_AGENT_TIER_WRITE},
+	{.id = SM_CMD_CLEANUP_CANCEL,
+     .text = DD_STR("Cancel Cleanup"),
+     .name = DD_STR("cleanup_cancel"),
+     .tier = UI_AGENT_TIER_WRITE},
+	{.id = SM_CMD_KILL_TREE,
+     .text = DD_STR("Kill Process Tree"),
+     .name = DD_STR("process_kill_tree"),
+     .tier = UI_AGENT_TIER_WRITE},
+	{.id = SM_CMD_SUSPEND, .text = DD_STR("Suspend"), .name = DD_STR("process_suspend"), .tier = UI_AGENT_TIER_WRITE},
+	{.id = SM_CMD_RESUME, .text = DD_STR("Resume"), .name = DD_STR("process_resume"), .tier = UI_AGENT_TIER_WRITE},
+	{.id = SM_CMD_COPY_PATH,
+     .text = DD_STR("Copy Path"),
+     .name = DD_STR("process_copy_path"),
+     .tier = UI_AGENT_TIER_WRITE},
+	{.id = SM_CMD_COPY_COMMAND_LINE,
+     .text = DD_STR("Copy Command Line"),
+     .name = DD_STR("process_copy_command_line"),
+     .tier = UI_AGENT_TIER_WRITE},
+	{.id = SM_CMD_SEARCH_ONLINE,
+     .text = DD_STR("Search Online"),
+     .name = DD_STR("process_search_online"),
+     .tier = UI_AGENT_TIER_LAUNCH},
+	{.id = SM_CMD_PRIORITY_LOW,
+     .text = DD_STR("Low"),
+     .name = DD_STR("process_priority_low"),
+     .tier = UI_AGENT_TIER_WRITE,
+     .flags = UI_COMMAND_RADIO},
+	{.id = SM_CMD_PRIORITY_BELOW_NORMAL,
+     .text = DD_STR("Below Normal"),
+     .name = DD_STR("process_priority_below_normal"),
+     .tier = UI_AGENT_TIER_WRITE,
+     .flags = UI_COMMAND_RADIO},
+	{.id = SM_CMD_PRIORITY_NORMAL,
+     .text = DD_STR("Normal"),
+     .name = DD_STR("process_priority_normal"),
+     .tier = UI_AGENT_TIER_WRITE,
+     .flags = UI_COMMAND_RADIO},
+	{.id = SM_CMD_PRIORITY_ABOVE_NORMAL,
+     .text = DD_STR("Above Normal"),
+     .name = DD_STR("process_priority_above_normal"),
+     .tier = UI_AGENT_TIER_WRITE,
+     .flags = UI_COMMAND_RADIO},
+	{.id = SM_CMD_PRIORITY_HIGH,
+     .text = DD_STR("High"),
+     .name = DD_STR("process_priority_high"),
+     .tier = UI_AGENT_TIER_WRITE,
+     .flags = UI_COMMAND_RADIO},
+	{.id = SM_CMD_EFFICIENCY,
+     .text = DD_STR("Efficiency Mode"),
+     .name = DD_STR("process_efficiency"),
+     .tier = UI_AGENT_TIER_WRITE,
+     .flags = UI_COMMAND_CHECKABLE},
+	{.id = SM_CMD_VIEW_COMPACT,
+     .text = DD_STR("Compact View"),
+     .name = DD_STR("view_compact"),
+     .tier = UI_AGENT_TIER_WRITE,
+     .flags = UI_COMMAND_CHECKABLE,
+     .keys = {UI_MOD_CTRL | 'M'}},
+	{.id = SM_CMD_RESTORE,
+     .text = DD_STR("Show SysMate"),
+     .name = DD_STR("window_restore"),
+     .tier = UI_AGENT_TIER_WRITE},
+	{.id = SM_CMD_HIDE, .text = DD_STR("Hide to Tray"), .name = DD_STR("window_hide"), .tier = UI_AGENT_TIER_WRITE},
+	{.id = SM_CMD_TRAY,
+     .text = DD_STR("Show Tray Icon"),
+     .name = DD_STR("options_tray"),
+     .tier = UI_AGENT_TIER_WRITE,
+     .flags = UI_COMMAND_CHECKABLE},
+	{.id = SM_CMD_TRAY_CPU,
+     .text = DD_STR("Tray Shows CPU Usage"),
+     .name = DD_STR("options_tray_cpu"),
+     .tier = UI_AGENT_TIER_WRITE,
+     .flags = UI_COMMAND_RADIO},
+	{.id = SM_CMD_TRAY_HEAT,
+     .text = DD_STR("Tray Shows GPU Temperature"),
+     .name = DD_STR("options_tray_gpu_temperature"),
+     .tier = UI_AGENT_TIER_WRITE,
+     .flags = UI_COMMAND_RADIO},
+	{.id = SM_CMD_ALERT_HEAT,
+     .text = DD_STR("Notify When GPU Is Hot"),
+     .name = DD_STR("options_alert_gpu_heat"),
+     .tier = UI_AGENT_TIER_WRITE,
+     .flags = UI_COMMAND_CHECKABLE},
+	{.id = SM_CMD_ALERT_DISK,
+     .text = DD_STR("Notify When Disk Is Nearly Full"),
+     .name = DD_STR("options_alert_disk_space"),
+     .tier = UI_AGENT_TIER_WRITE,
+     .flags = UI_COMMAND_CHECKABLE},
+	{.id = SM_CMD_EXPORT_LIST,
+     .text = DD_STR("Export List..."),
+     .name = DD_STR("file_export_list"),
+     .tier = UI_AGENT_TIER_WRITE},
+	{.id = SM_CMD_EXPORT_SNAPSHOT,
+     .text = DD_STR("Save Snapshot..."),
+     .name = DD_STR("file_save_snapshot"),
+     .tier = UI_AGENT_TIER_WRITE},
 };
 
 static const ui_menu_entry main_entries[] = {
 	{.kind = UI_MENU_COMMAND, .command = SM_CMD_REFRESH},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_EXPORT_LIST},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_EXPORT_SNAPSHOT},
 	{.kind = UI_MENU_SEPARATOR},
 	{.kind = UI_MENU_COMMAND, .command = SM_CMD_VIEW_PERFORMANCE},
 	{.kind = UI_MENU_COMMAND, .command = SM_CMD_VIEW_PROCESSES},
 	{.kind = UI_MENU_COMMAND, .command = SM_CMD_VIEW_NETWORK},
 	{.kind = UI_MENU_COMMAND, .command = SM_CMD_VIEW_WINDOWS},
 	{.kind = UI_MENU_COMMAND, .command = SM_CMD_VIEW_LIGHTING},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_VIEW_STARTUP},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_VIEW_CLEANUP},
 	{.kind = UI_MENU_COMMAND, .command = SM_CMD_VIEW_ABOUT},
 	{.kind = UI_MENU_SEPARATOR},
 	{.kind = UI_MENU_COMMAND, .command = SM_CMD_NEXT_TAB},
 	{.kind = UI_MENU_COMMAND, .command = SM_CMD_PREVIOUS_TAB},
 	{.kind = UI_MENU_COMMAND, .command = SM_CMD_FOCUS_FILTER},
+	{.kind = UI_MENU_SEPARATOR},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_VIEW_COMPACT},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_HIDE},
+	{.kind = UI_MENU_SUBMENU, .menu = SM_MENU_OPTIONS, .text = DD_STR("Options")},
 	{.kind = UI_MENU_SEPARATOR},
 	{.kind = UI_MENU_COMMAND, .command = SM_CMD_REPORT_ISSUE},
 	{.kind = UI_MENU_COMMAND, .command = SM_CMD_EXIT},
@@ -2585,9 +4169,35 @@ static const ui_menu_entry main_entries[] = {
 
 /* A list's row menu: Copy, then a rule and the row's actions. */
 static const ui_menu_entry process_row_entries[] = {
-	{.kind = UI_MENU_COMMAND, .command = SM_CMD_COPY_ROW}, {.kind = UI_MENU_SEPARATOR},
-	{.kind = UI_MENU_COMMAND, .command = SM_CMD_SHOW},     {.kind = UI_MENU_COMMAND, .command = SM_CMD_GO_TO_WINDOW},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_COPY_ROW},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_COPY_PATH},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_COPY_COMMAND_LINE},
+	{.kind = UI_MENU_SEPARATOR},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_SHOW},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_GO_TO_WINDOW},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_SEARCH_ONLINE},
+	{.kind = UI_MENU_SEPARATOR},
+	{.kind = UI_MENU_SUBMENU, .menu = SM_MENU_PRIORITY, .text = DD_STR("Priority")},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_EFFICIENCY},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_SUSPEND},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_RESUME},
+	{.kind = UI_MENU_SEPARATOR},
 	{.kind = UI_MENU_COMMAND, .command = SM_CMD_KILL},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_KILL_TREE},
+};
+
+static const ui_menu_entry priority_entries[] = {
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_PRIORITY_HIGH},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_PRIORITY_ABOVE_NORMAL},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_PRIORITY_NORMAL},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_PRIORITY_BELOW_NORMAL},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_PRIORITY_LOW},
+};
+
+static const ui_menu_entry network_row_entries[] = {
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_COPY_ROW},
+	{.kind = UI_MENU_SEPARATOR},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_GO_TO_PROCESS},
 };
 
 static const ui_menu_entry module_row_entries[] = {
@@ -2616,7 +4226,55 @@ static const ui_menu_entry lighting_row_entries[] = {
 	{.kind = UI_MENU_COMMAND, .command = SM_CMD_LIGHTING_OFF},
 };
 
+static const ui_menu_entry startup_row_entries[] = {
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_COPY_ROW},
+	{.kind = UI_MENU_SEPARATOR},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_STARTUP_ENABLE},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_STARTUP_DISABLE},
+};
+
+static const ui_menu_entry cleanup_row_entries[] = {
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_COPY_ROW},
+	{.kind = UI_MENU_SEPARATOR},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_CLEANUP_TICK},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_CLEANUP_RUN},
+};
+
+static const ui_menu_entry options_entries[] = {
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_TRAY},       {.kind = UI_MENU_COMMAND, .command = SM_CMD_TRAY_CPU},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_TRAY_HEAT},  {.kind = UI_MENU_SEPARATOR},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_ALERT_HEAT}, {.kind = UI_MENU_COMMAND, .command = SM_CMD_ALERT_DISK},
+};
+
+/* The tray icon's. */
+static const ui_menu_entry tray_entries[] = {
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_RESTORE},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_VIEW_COMPACT},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_HIDE},
+	{.kind = UI_MENU_SEPARATOR},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_TRAY_CPU},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_TRAY_HEAT},
+	{.kind = UI_MENU_SEPARATOR},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_EXIT},
+};
+
 static const ui_menu menus[] = {
+	{.id = SM_MENU_OPTIONS,
+     .entries = options_entries,
+     .entry_count = sizeof options_entries / sizeof options_entries[0]},
+	{.id = SM_MENU_TRAY, .entries = tray_entries, .entry_count = sizeof tray_entries / sizeof tray_entries[0]},
+	{.id = SM_MENU_NETWORK_ROW,
+     .entries = network_row_entries,
+     .entry_count = sizeof network_row_entries / sizeof network_row_entries[0]},
+	{.id = SM_MENU_PRIORITY,
+     .entries = priority_entries,
+     .entry_count = sizeof priority_entries / sizeof priority_entries[0]},
+	{.id = SM_MENU_STARTUP_ROW,
+     .entries = startup_row_entries,
+     .entry_count = sizeof startup_row_entries / sizeof startup_row_entries[0]},
+	{.id = SM_MENU_CLEANUP_ROW,
+     .entries = cleanup_row_entries,
+     .entry_count = sizeof cleanup_row_entries / sizeof cleanup_row_entries[0]},
 	{.id = SM_MENU_MAIN, .entries = main_entries, .entry_count = sizeof main_entries / sizeof main_entries[0]},
 	{.id = SM_MENU_PROCESS_ROW,
      .entries = process_row_entries,
@@ -2673,6 +4331,10 @@ static void make_tables(sm_app* a)
 	{
 		a->command_states[SM_CMD_CLOSE_WINDOW - 1] = UI_COMMAND_HIDDEN | UI_COMMAND_DISABLED;
 	}
+	if (!sm_has_efficiency_mode())
+	{
+		a->command_states[SM_CMD_EFFICIENCY - 1] = UI_COMMAND_HIDDEN | UI_COMMAND_DISABLED;
+	}
 	memset(&a->tables, 0, sizeof a->tables);
 	make_theme(&a->theme);
 	a->tables.name = cstr("SysMate");
@@ -2719,6 +4381,10 @@ static dd_status open_window(sm_app* a)
 	desc.min_size.width = SM_MIN_WIDTH;
 	desc.min_size.height = SM_MIN_HEIGHT;
 	desc.flags = a->unseen ? (uint32_t)PF_WINDOW_OFFSCREEN : 0;
+	if (sm_keeps_settings(a))
+	{
+		sm_settings_place(SM_WINDOW, &desc.placement);
+	}
 	if ((pf_capabilities() & PF_CAP_DRAWN_CAPTION) != 0)
 	{
 		desc.flags |= (uint32_t)PF_WINDOW_DRAWN_CAPTION;
@@ -2732,12 +4398,20 @@ static dd_status app_start(void* ctx, const pf_start* start)
 	const dd_arena_mark mark = dd_arena_save(&a->scratch);
 	ui_window* w;
 	dd_status status;
+	sm_tab tab = SM_TAB_PERFORMANCE;
 	read_command_line(a, start->args);
+	if (sm_keeps_settings(a))
+	{
+		tab = sm_settings_load(a);
+	}
+	if (!sm_has_tray())
+	{
+		a->command_states[SM_CMD_HIDE - 1] = UI_COMMAND_HIDDEN | UI_COMMAND_DISABLED;
+	}
 	if (!sm_shows_windows(a))
 	{
 		a->command_states[SM_CMD_VIEW_WINDOWS - 1] = UI_COMMAND_HIDDEN | UI_COMMAND_DISABLED;
 		a->command_states[SM_CMD_GO_TO_WINDOW - 1] = UI_COMMAND_HIDDEN | UI_COMMAND_DISABLED;
-		a->command_states[SM_CMD_GO_TO_PROCESS - 1] = UI_COMMAND_HIDDEN | UI_COMMAND_DISABLED;
 	}
 	if (!sm_shows_lighting(a))
 	{
@@ -2748,10 +4422,13 @@ static dd_status app_start(void* ctx, const pf_start* start)
 	}
 	a->processes.sort_column = -1;
 	a->modules.sort_column = -1;
+	a->details.sort_column = -1;
 	a->network.sort_column = -1;
 	a->windows.sort_column = -1;
 	a->properties.sort_column = -1;
 	a->lighting.sort_column = -1;
+	a->startup.sort_column = -1;
+	a->cleanup_table.sort_column = -1;
 	a->summary_table.sort_column = -1;
 	a->lighting_last_band = -1;
 	/* Processes under the process that started them, open; child windows under their parents, closed. */
@@ -2769,6 +4446,19 @@ static dd_status app_start(void* ctx, const pf_start* start)
 		memset(&a->fixture_hardware, 0, sizeof a->fixture_hardware);
 		a->fixture_hardware.system_drive = (uint8_t)'/';
 		a->hardware = &a->fixture_hardware;
+	}
+	{
+		size_t i;
+		a->cleanup.alloc = a->alloc;
+		a->cleanup.count = sm_cleanup_places(&a->cleanup.places);
+		if (a->cleanup.count > SM_CLEANUP_PLACES)
+		{
+			a->cleanup.count = SM_CLEANUP_PLACES;
+		}
+		for (i = 0; i < a->cleanup.count; ++i)
+		{
+			a->cleanup.ticked[i] = a->cleanup.places[i].chosen;
+		}
 	}
 	if (!a->fixtures && !sm_lighting_initialize(a->alloc))
 	{
@@ -2791,7 +4481,19 @@ static dd_status app_start(void* ctx, const pf_start* start)
 	a->views_open = true;
 	sm_views_rebind_list(a, SM_ID_SUMMARY);
 	sm_views_sampled(a);
+	if (sm_keeps_settings(a) && pf_settings() != NULL)
+	{
+		sm_views_load_lists(a, pf_settings());
+		sm_switch_tab(a, tab);
+	}
+	if (a->lighting_reactive != SM_REACTIVE_MANUAL && sm_shows_lighting(a))
+	{
+		/* The lights follow the load again without the Lighting tab being opened. */
+		sm_refresh_lighting(a);
+		sm_lighting_set_reactive(a, a->lighting_reactive);
+	}
 	sm_update_commands(a);
+	sm_tray_sampled(a);
 	return DD_OK;
 }
 
@@ -2799,22 +4501,41 @@ static void app_stop(void* ctx)
 {
 	sm_app* a = (sm_app*)ctx;
 	a->views_open = false;
+	sm_tray_stop(a);
 	if (a->dns.tasks != NULL)
 	{
 		sys_strand_stop(&a->dns.strand);
 		sys_tasks_destroy(a->dns.tasks, a->alloc);
 		a->dns.tasks = NULL;
 	}
+	if (a->identity.tasks != NULL)
+	{
+		sys_strand_stop(&a->identity.strand);
+		sys_tasks_destroy(a->identity.tasks, a->alloc);
+		a->identity.tasks = NULL;
+	}
+	if (a->cleanup.tasks != NULL)
+	{
+		sys_cancel_request(&a->cleanup.cancel);
+		sys_strand_stop(&a->cleanup.strand);
+		sys_tasks_destroy(a->cleanup.tasks, a->alloc);
+		a->cleanup.tasks = NULL;
+	}
 	if (!a->fixtures)
 	{
 		sm_lighting_stop();
 	}
+	dd_arena_free(&a->loads.arena);
+	memset(&a->loads, 0, sizeof a->loads);
 	sm_table_free(&a->processes);
 	sm_table_free(&a->modules);
+	sm_table_free(&a->details);
 	sm_table_free(&a->network);
 	sm_table_free(&a->windows);
 	sm_table_free(&a->properties);
 	sm_table_free(&a->lighting);
+	sm_table_free(&a->startup);
+	sm_table_free(&a->cleanup_table);
 	sm_table_free(&a->summary_table);
 	sm_expansion_free(&a->process_tree, a->alloc);
 	sm_expansion_free(&a->network_tree, a->alloc);

@@ -1,5 +1,7 @@
 #include "model.h"
 
+#include "libdesktop/text/utf.h"
+
 #include "libdesktop/base/check.h"
 
 #include <inttypes.h>
@@ -626,6 +628,122 @@ static bool same_process(const sm_process* current, const sm_process* previous)
 	       current->created == previous->created;
 }
 
+void sm_leaders_add(sm_leaders* leaders, const sm_process* process, const double value)
+{
+	uint32_t at = leaders->count;
+	size_t length;
+	sm_leader* slot;
+	if (!(value > 0.0))
+	{
+		return;
+	}
+	while (at != 0 && leaders->items[at - 1].value < value)
+	{
+		--at;
+	}
+	if (at == SM_LEADERS)
+	{
+		return;
+	}
+	if (leaders->count < SM_LEADERS)
+	{
+		leaders->count += 1;
+	}
+	for (uint32_t i = leaders->count - 1; i > at; --i)
+	{
+		leaders->items[i] = leaders->items[i - 1];
+	}
+	slot = &leaders->items[at];
+	memset(slot, 0, sizeof *slot);
+	slot->pid = process->pid;
+	slot->created = process->created;
+	slot->value = value;
+	length = process->name.len < sizeof slot->name ? process->name.len
+	                                               : txt_utf8_floor(process->name, sizeof slot->name - 1);
+	if (length != 0)
+	{
+		memcpy(slot->name, process->name.p, length);
+	}
+}
+
+uint32_t sm_range_points(const sm_range range)
+{
+	switch (range)
+	{
+	case SM_RANGE_MINUTE: return 60;
+	case SM_RANGE_TEN_MINUTES:
+	case SM_RANGE_HOUR: return 120;
+	case SM_RANGE_DAY: return 144;
+	}
+	return 0;
+}
+
+/* 0: every reading is a point. */
+static uint64_t range_seconds(const sm_range range)
+{
+	switch (range)
+	{
+	case SM_RANGE_MINUTE: return 0;
+	case SM_RANGE_TEN_MINUTES: return 5;
+	case SM_RANGE_HOUR: return 30;
+	case SM_RANGE_DAY: return 600;
+	}
+	return 0;
+}
+
+static uint32_t last_point(const sm_history* history)
+{
+	return (history->first + history->count - 1) % history->count;
+}
+
+void sm_history_add(sm_history* history, const sm_range range, const uint64_t now_ns, const uint64_t key,
+                    const sm_reading* reading)
+{
+	const uint64_t seconds = range_seconds(range);
+	const uint64_t step = seconds != 0 ? now_ns / (seconds * UINT64_C(1000000000)) : 0;
+	const uint32_t capacity = sm_range_points(range);
+	sm_point* point;
+	if (seconds != 0 && history->count != 0 && history->step == step)
+	{
+		point = &history->points[last_point(history)];
+		if (reading->value + reading->second > point->reading.value + point->reading.second)
+		{
+			point->reading = *reading;
+		}
+		return;
+	}
+	if (history->count < capacity)
+	{
+		point = &history->points[history->count];
+		history->count += 1;
+	}
+	else
+	{
+		point = &history->points[history->first];
+		history->first = (history->first + 1) % capacity;
+	}
+	history->step = step;
+	point->key = key;
+	point->reading = *reading;
+}
+
+const sm_point* sm_history_last(const sm_history* history)
+{
+	return history->count != 0 ? &history->points[last_point(history)] : NULL;
+}
+
+const sm_point* sm_history_find(const sm_history* history, const uint64_t key)
+{
+	for (uint32_t i = 0; i < history->count && key != 0; ++i)
+	{
+		if (history->points[i].key == key)
+		{
+			return &history->points[i];
+		}
+	}
+	return NULL;
+}
+
 sm_process_usage sm_process_rates(const sm_process* current, const sm_process* previous, const uint64_t elapsed_ns,
                                   const uint32_t logical_cores)
 {
@@ -789,7 +907,9 @@ static uint64_t tree_key(const sm_row* row)
 	case SM_KIND_MODULE:
 	case SM_KIND_CONNECTION:
 	case SM_KIND_PROPERTY:
-	case SM_KIND_LIGHTING: return 0;
+	case SM_KIND_LIGHTING:
+	case SM_KIND_STARTUP:
+	case SM_KIND_CLEANUP: return 0;
 	}
 	return 0;
 }
@@ -805,7 +925,9 @@ static uint64_t tree_parent_key(const sm_row* row)
 	case SM_KIND_MODULE:
 	case SM_KIND_OWNER:
 	case SM_KIND_PROPERTY:
-	case SM_KIND_LIGHTING: return 0;
+	case SM_KIND_LIGHTING:
+	case SM_KIND_STARTUP:
+	case SM_KIND_CLEANUP: return 0;
 	}
 	return 0;
 }
@@ -1349,4 +1471,169 @@ void sm_expansion_free(sm_expansion* expansion, const dd_allocator* alloc)
 	expansion->ids = NULL;
 	expansion->count = 0;
 	expansion->capacity = 0;
+}
+
+/* ---- What the processes' and the connections' commands ask --------------------------------------------------------- */
+
+size_t sm_process_tree(const sm_table* table, const uint64_t root, uint32_t* out, const size_t capacity)
+{
+	const sm_row* rows = (const sm_row*)table->rows.items;
+	const uint32_t n = (uint32_t)table->rows.count;
+	uint32_t top = 0;
+	size_t count = 0;
+	while (top < n && rows[top].id != root)
+	{
+		++top;
+	}
+	if (top == n)
+	{
+		return 0;
+	}
+	if (capacity != 0)
+	{
+		out[0] = top;
+	}
+	count = 1;
+	for (uint32_t i = 0; i < n; ++i)
+	{
+		uint32_t r = i == top ? SM_NO_PARENT : rows[i].parent;
+		while (r != SM_NO_PARENT && r != top)
+		{
+			r = rows[r].parent;
+		}
+		if (r == top)
+		{
+			if (count < capacity)
+			{
+				out[count] = i;
+			}
+			++count;
+		}
+	}
+	return count;
+}
+
+bool sm_connection_listens(const sm_connection* connection)
+{
+	const dd_string remote = connection->remote_address;
+	if (sm_contains_folded(connection->state, dd_string_cstr("listen")))
+	{
+		return true;
+	}
+	if (!sm_contains_folded(connection->protocol, dd_string_cstr("udp")))
+	{
+		return false;
+	}
+	return remote.len < 2 ||
+	       (remote.p[remote.len - 2] == ':' && (remote.p[remote.len - 1] == '*' || remote.p[remote.len - 1] == '0'));
+}
+
+bool sm_search_url(const dd_string name, char* out, const size_t capacity)
+{
+	static const char start[] = "https://duckduckgo.com/?q=";
+	static const char end[] = "+process";
+	static const char hex[] = "0123456789ABCDEF";
+	size_t len = sizeof start - 1;
+	if (name.len == 0 || capacity < sizeof start + sizeof end)
+	{
+		return false;
+	}
+	memcpy(out, start, len);
+	for (size_t i = 0; i < name.len; ++i)
+	{
+		const uint8_t c = name.p[i];
+		const bool plain = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '.' ||
+		                   c == '-' || c == '_';
+		if (len + 3 + sizeof end > capacity)
+		{
+			return false;
+		}
+		if (plain)
+		{
+			out[len++] = (char)c;
+		}
+		else
+		{
+			out[len++] = '%';
+			out[len++] = hex[c >> 4];
+			out[len++] = hex[c & 15];
+		}
+	}
+	memcpy(out + len, end, sizeof end);
+	return true;
+}
+
+/* ---- Alerts -------------------------------------------------------------------------------------------------------- */
+
+bool sm_alert_step(sm_alert* alert, double value, bool known, double raise_at, double clear_at, uint64_t hold_ns,
+                   uint64_t now_ns)
+{
+	if (!known || value <= clear_at)
+	{
+		memset(alert, 0, sizeof *alert);
+		return false;
+	}
+	if (value < raise_at)
+	{
+		alert->waiting = false;
+		return false;
+	}
+	if (!alert->waiting)
+	{
+		alert->waiting = true;
+		alert->since_ns = now_ns;
+	}
+	if (alert->raised || now_ns - alert->since_ns < hold_ns)
+	{
+		return false;
+	}
+	alert->raised = true;
+	return true;
+}
+
+/* ---- CSV ----------------------------------------------------------------------------------------------------------- */
+
+static bool runs_as_formula(dd_string s)
+{
+	return s.len > 1 && (s.p[0] == '=' || s.p[0] == '+' || s.p[0] == '-' || s.p[0] == '@' || s.p[0] == '\t');
+}
+
+size_t sm_csv_field(dd_string text, uint8_t* out, size_t cap)
+{
+	const bool formula = runs_as_formula(text);
+	bool quoted = false;
+	size_t len = text.len + (formula ? 1u : 0u);
+	size_t n = 0;
+	size_t i;
+	for (i = 0; i < text.len; ++i)
+	{
+		quoted = quoted || text.p[i] == ',' || text.p[i] == '"' || text.p[i] == '\r' || text.p[i] == '\n';
+		len += text.p[i] == '"' ? 1u : 0u;
+	}
+	len += quoted ? 2u : 0u;
+	if (out == NULL || len > cap)
+	{
+		return len;
+	}
+	if (quoted)
+	{
+		out[n++] = '"';
+	}
+	if (formula)
+	{
+		out[n++] = '\'';
+	}
+	for (i = 0; i < text.len; ++i)
+	{
+		if (text.p[i] == '"')
+		{
+			out[n++] = '"';
+		}
+		out[n++] = text.p[i];
+	}
+	if (quoted)
+	{
+		out[n++] = '"';
+	}
+	return len;
 }

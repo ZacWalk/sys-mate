@@ -9,6 +9,8 @@
 
 #include "native_internal.h"
 
+#include <SDL3/SDL_video.h>
+
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <arpa/inet.h>
@@ -22,10 +24,12 @@
 #include <net/route.h>
 #include <netinet/in.h>
 #include <netinet/tcp_fsm.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/param.h>
+#include <sys/proc.h>
 #include <sys/proc_info.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -60,7 +64,11 @@ static struct
 	uint64_t prev_cpu_ns; /* monotonic, when prev_cpu_* was read */
 	bool has_cpu_prev;
 	double cpu_percent; /* the share and rate last measured, which a sample too soon to measure repeats */
-	double network_rate;
+	double received_rate;
+	double sent_rate;
+	uint32_t prev_cores[SM_MAX_CORES][CPU_STATE_MAX];
+	uint32_t core_count;
+	uint8_t core_percent[SM_MAX_CORES];
 	sm_interface_bytes prev_net[SM_MAX_INTERFACES];
 	size_t prev_net_count;
 	uint64_t prev_net_ns; /* monotonic, when prev_net was read */
@@ -241,6 +249,39 @@ static bool read_cpu_ticks(uint64_t* active, uint64_t* total)
 	return true;
 }
 
+/* Each logical processor's share of the ticks since the last reading, which this one replaces. The kernel's counts are
+   32 bits and wrap. */
+static void measure_cores(void)
+{
+	natural_t count = 0;
+	processor_info_array_t info = NULL;
+	mach_msg_type_number_t info_count = 0;
+	if (host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &count, &info, &info_count) != KERN_SUCCESS)
+	{
+		monitor.core_count = 0;
+		return;
+	}
+	const processor_cpu_load_info_t loads = (processor_cpu_load_info_t)(void*)info;
+	const uint32_t cores = count < SM_MAX_CORES ? (uint32_t)count : SM_MAX_CORES;
+	for (uint32_t i = 0; i < cores; ++i)
+	{
+		uint64_t total = 0;
+		uint64_t idle = 0;
+		for (int state = 0; state < CPU_STATE_MAX; ++state)
+		{
+			const uint32_t ticks = loads[i].cpu_ticks[state] - monitor.prev_cores[i][state];
+			monitor.prev_cores[i][state] = loads[i].cpu_ticks[state];
+			total += ticks;
+			idle += state == CPU_STATE_IDLE ? ticks : 0;
+		}
+		monitor.core_percent[i] = cores == monitor.core_count && total != 0
+		                              ? sm_whole_percent((double)(total - idle) * 100.0 / (double)total)
+		                              : 0;
+	}
+	monitor.core_count = cores;
+	vm_deallocate(mach_task_self(), (vm_address_t)info, info_count * sizeof(integer_t));
+}
+
 static uint64_t monotonic_ns(void)
 {
 	struct timespec now;
@@ -302,18 +343,18 @@ static bool read_interface_bytes(dd_arena* scratch, sm_interface_bytes* out, siz
 }
 
 /* The bytes the interfaces moved since the baseline, each interface counted against its own earlier reading. */
-static uint64_t interface_delta(const sm_interface_bytes* current, const size_t count, const sm_interface_bytes* before,
-                                const size_t before_count)
+static sm_interface_bytes interface_delta(const sm_interface_bytes* current, const size_t count,
+                                          const sm_interface_bytes* before, const size_t before_count)
 {
-	uint64_t total = 0;
+	sm_interface_bytes total = {0};
 	for (size_t i = 0; i < count; ++i)
 	{
 		for (size_t j = 0; j < before_count; ++j)
 		{
 			if (before[j].index == current[i].index)
 			{
-				total += sm_counter_delta(current[i].received, before[j].received) +
-				         sm_counter_delta(current[i].sent, before[j].sent);
+				total.received += sm_counter_delta(current[i].received, before[j].received);
+				total.sent += sm_counter_delta(current[i].sent, before[j].sent);
 				break;
 			}
 		}
@@ -437,6 +478,7 @@ bool sm_monitor_initialize(const dd_allocator* alloc)
 	system_monitor_read_disk();
 
 	monitor.has_cpu_prev = read_cpu_ticks(&monitor.prev_cpu_active, &monitor.prev_cpu_total);
+	measure_cores();
 	monitor.prev_cpu_ns = monotonic_ns();
 	dd_arena scratch;
 	dd_arena_init_growable(&scratch, alloc, 0);
@@ -480,11 +522,14 @@ void sm_monitor_sample(sm_sample* out)
 		out->cpu_percent = monitor.cpu_percent;
 		if (!monitor.has_cpu_prev || cpu_long_enough)
 		{
+			measure_cores();
 			monitor.prev_cpu_active = active;
 			monitor.prev_cpu_total = total;
 			monitor.prev_cpu_ns = now_ns;
 			monitor.has_cpu_prev = true;
 		}
+		out->core_count = monitor.core_count;
+		memcpy(out->core_percent, monitor.core_percent, monitor.core_count);
 	}
 
 	out->memory_total_bytes = sysctl_u64("hw.memsize");
@@ -519,27 +564,28 @@ void sm_monitor_sample(sm_sample* out)
 		{
 			if (monitor.has_net_prev)
 			{
-				const uint64_t delta = interface_delta(current, current_count, monitor.prev_net,
-				                                       monitor.prev_net_count);
-				const double rate = sm_counter_rate(delta, now_ns - monitor.prev_net_ns);
-				if (rate >= 0.0)
-				{
-					monitor.network_rate = rate;
-				}
+				const sm_interface_bytes delta = interface_delta(current, current_count, monitor.prev_net,
+				                                                 monitor.prev_net_count);
+				const uint64_t elapsed_ns = now_ns - monitor.prev_net_ns;
+				monitor.received_rate = sm_counter_rate(delta.received, elapsed_ns);
+				monitor.sent_rate = sm_counter_rate(delta.sent, elapsed_ns);
 			}
 			memcpy(monitor.prev_net, current, current_count * sizeof current[0]);
 			monitor.prev_net_count = current_count;
 			monitor.prev_net_ns = now_ns;
 			monitor.has_net_prev = true;
 		}
-		out->network_bytes_per_second = monitor.network_rate;
+		out->network_received_per_second = monitor.received_rate;
+		out->network_sent_per_second = monitor.sent_rate;
+		out->network_bytes_per_second = monitor.received_rate + monitor.sent_rate;
 	}
 	else
 	{
 		/* No baseline across a failed read: the next good one starts a new interval rather than measuring the
 		   counters' whole total as one. */
 		monitor.has_net_prev = false;
-		monitor.network_rate = 0.0;
+		monitor.received_rate = 0.0;
+		monitor.sent_rate = 0.0;
 	}
 	dd_arena_free(&scratch);
 
@@ -577,6 +623,12 @@ static void read_process_usage(sm_process* p, const mach_timebase_info_data_t* t
 dd_status sm_process_network_status(dd_error* error)
 {
 	return dd_fail(error, DD_UNSUPPORTED, dd_string_cstr("macOS does not expose per-process network traffic."));
+}
+
+/* The listing with usage reads nothing per process that a sample each second could not afford. */
+dd_status sm_snapshot_loads(dd_arena* arena, sm_process_slice* out)
+{
+	return sm_snapshot_processes(arena, true, out);
 }
 
 dd_status sm_snapshot_processes(dd_arena* arena, const bool usage, sm_process_slice* out)
@@ -932,6 +984,11 @@ bool sm_lists_windows(void)
 	return false;
 }
 
+void sm_window_keep_on_top(void* window)
+{
+	(void)SDL_SetWindowAlwaysOnTop((SDL_Window*)window, true);
+}
+
 bool sm_can_close_windows(void)
 {
 	return false;
@@ -966,14 +1023,141 @@ dd_string sm_file_browser_name(void)
 	return dd_string_cstr("Finder");
 }
 
+/* What the system says of the listed process: false when it has gone, or its PID is another's now. */
+static bool read_listed(const sm_process* process, struct proc_bsdinfo* bsd)
+{
+	memset(bsd, 0, sizeof *bsd);
+	return proc_pidinfo((pid_t)process->pid, PROC_PIDTBSDINFO, 0, bsd, sizeof *bsd) == (int)sizeof *bsd &&
+	       process_created_stamp(bsd) == process->created;
+}
+
+const char* sm_suspend_process(const sm_process* process, const bool suspend, const dd_allocator* alloc)
+{
+	struct proc_bsdinfo bsd;
+	(void)alloc;
+	if ((pid_t)process->pid == getpid())
+	{
+		return "SysMate cannot suspend itself.";
+	}
+	if (!read_listed(process, &bsd))
+	{
+		return "The process has exited since the list was refreshed.";
+	}
+	if (kill((pid_t)process->pid, suspend ? SIGSTOP : SIGCONT) != 0)
+	{
+		return suspend ? "The process could not be suspended. Access may be denied."
+		               : "The process could not be resumed. Access may be denied.";
+	}
+	return NULL;
+}
+
+const char* sm_set_process_priority(const sm_process* process, const sm_priority priority, const dd_allocator* alloc)
+{
+	struct proc_bsdinfo bsd;
+	int nice_value;
+	(void)alloc;
+	if (!sm_priority_to_nice(priority, &nice_value))
+	{
+		return "That priority cannot be set.";
+	}
+	if (!read_listed(process, &bsd))
+	{
+		return "The process has exited since the list was refreshed.";
+	}
+	if (setpriority(PRIO_PROCESS, (id_t)process->pid, nice_value) != 0)
+	{
+		return errno == EACCES || errno == EPERM ? "Could not change the priority. Access is denied."
+		                                         : "The priority could not be changed.";
+	}
+	return NULL;
+}
+
+/* The arguments as KERN_PROCARGS2 gives them: their count, the program's path, zeros, then each argument and its zero. */
+static dd_string command_line_of(const pid_t pid, dd_arena* scratch, dd_arena* arena)
+{
+	int name[3] = {CTL_KERN, KERN_PROCARGS2, (int)pid};
+	size_t size = 0;
+	int count = 0;
+	if (sysctl(name, 3, NULL, &size, NULL, 0) != 0 || size <= sizeof count)
+	{
+		return dd_string_make(NULL, 0);
+	}
+	uint8_t* text = dd_arena_alloc(scratch, size, 1);
+	if (text == NULL || sysctl(name, 3, text, &size, NULL, 0) != 0 || size <= sizeof count)
+	{
+		return dd_string_make(NULL, 0);
+	}
+	memcpy(&count, text, sizeof count);
+	size_t start = sizeof count;
+	while (start < size && text[start] != 0)
+	{
+		++start;
+	}
+	while (start < size && text[start] == 0)
+	{
+		++start;
+	}
+	size_t end = start;
+	for (int i = 0; i < count && end < size; ++i)
+	{
+		while (end < size && text[end] != 0)
+		{
+			++end;
+		}
+		end += end < size ? 1u : 0u;
+	}
+	return sm_join_arguments(dd_string_make(text + start, end - start), arena);
+}
+
+bool sm_read_process_details(const sm_process* process, dd_arena* arena, sm_process_details* out)
+{
+	struct proc_bsdinfo bsd;
+	struct proc_taskinfo task;
+	dd_arena scratch;
+	const pid_t pid = (pid_t)process->pid;
+	memset(out, 0, sizeof *out);
+	if (!read_listed(process, &bsd))
+	{
+		return false;
+	}
+	out->started = sm_local_time_text((int64_t)bsd.pbi_start_tvsec, arena);
+	out->priority = (uint32_t)sm_priority_of_nice((int)bsd.pbi_nice);
+	out->suspended = bsd.pbi_status == SSTOP;
+	out->handles = bsd.pbi_nfiles;
+	out->has |= SM_DETAIL_SUSPENDED | SM_DETAIL_HANDLES;
+	memset(&task, 0, sizeof task);
+	if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task, sizeof task) == (int)sizeof task)
+	{
+		out->threads = (uint32_t)task.pti_threadnum;
+		out->has |= SM_DETAIL_THREADS;
+	}
+	dd_arena_init_growable(&scratch, arena->alloc, 0);
+	out->command_line = command_line_of(pid, &scratch, arena);
+	dd_arena_free(&scratch);
+	return true;
+}
+
+void sm_read_process_identity(const sm_process* process, const dd_allocator* alloc, sm_process_identity* out)
+{
+	struct proc_bsdinfo bsd;
+	char buffer[4096];
+	struct passwd record;
+	struct passwd* found = NULL;
+	(void)alloc;
+	memset(out, 0, sizeof *out);
+	if (read_listed(process, &bsd) && getpwuid_r(bsd.pbi_uid, &record, buffer, sizeof buffer, &found) == 0 &&
+	    found != NULL)
+	{
+		snprintf(out->user, sizeof out->user, "%s", record.pw_name);
+	}
+}
+
 const char* sm_terminate_process(const sm_process* process, const dd_allocator* alloc)
 {
 	(void)alloc;
 	const pid_t pid = (pid_t)process->pid;
 	struct proc_bsdinfo bsd;
-	memset(&bsd, 0, sizeof bsd);
-	if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, sizeof bsd) != (int)sizeof bsd ||
-	    process_created_stamp(&bsd) != process->created)
+	if (!read_listed(process, &bsd))
 	{
 		return "The process has exited since the list was refreshed.";
 	}

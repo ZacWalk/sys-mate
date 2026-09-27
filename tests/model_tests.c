@@ -982,7 +982,175 @@ static void test_table_refusal_fails_whole(dd_test* t)
 	dd_test_refuse_each(t, list_rows, NULL);
 }
 
+/* The tree under a process is root first, whatever is filtered out, and takes no process that only reuses a PID. */
+static void test_process_tree(dd_test* t)
+{
+	sm_table table;
+	uint32_t found[8];
+	memset(&table, 0, sizeof table);
+	table.sort_column = -1;
+	table.tree = true;
+	sm_table_begin(&table, t->alloc);
+	add_child_row(&table, 4, "vim", 4, 3, 40);
+	add_child_row(&table, 1, "init", 1, 0, 10);
+	add_child_row(&table, 3, "bash", 3, 1, 30);
+	add_child_row(&table, 5, "other", 5, 0, 50);
+	add_child_row(&table, 6, "older", 6, 3, 20);
+	sm_table_finish(&table, text("other"));
+	if (DD_EXPECT_EQ_U64(t, 3, sm_process_tree(&table, 1, found, 8)))
+	{
+		DD_EXPECT_EQ_U64(t, 1, found[0]);
+		DD_EXPECT_EQ_U64(t, 0, found[1]);
+		DD_EXPECT_EQ_U64(t, 2, found[2]);
+	}
+	DD_EXPECT_EQ_U64(t, 3, sm_process_tree(&table, 1, found, 1));
+	DD_EXPECT_EQ_U64(t, 1, sm_process_tree(&table, 4, found, 8));
+	DD_EXPECT_EQ_U64(t, 0, sm_process_tree(&table, 9, found, 8));
+	sm_table_free(&table);
+}
+
+static void test_connection_listens(dd_test* t)
+{
+	static const struct
+	{
+		const char* protocol;
+		const char* remote;
+		const char* state;
+		bool listens;
+	} cases[] = {
+		{"TCP", "0.0.0.0:0", "LISTENING", true},
+		{"TCP", "", "Listen", true},
+		{"TCP", "10.0.0.1:443", "ESTABLISHED", false},
+		{"UDP", "*:*", "", true},
+		{"UDPv6", "", "", true},
+		{"UDP", "0.0.0.0:0", "", true},
+		{"UDP", "10.0.0.1:53", "", false},
+	};
+	for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i)
+	{
+		sm_connection c;
+		memset(&c, 0, sizeof c);
+		c.protocol = text(cases[i].protocol);
+		c.remote_address = text(cases[i].remote);
+		c.state = text(cases[i].state);
+		DD_EXPECT(t, sm_connection_listens(&c) == cases[i].listens);
+	}
+}
+
+static void test_search_url(dd_test* t)
+{
+	char url[64];
+	DD_EXPECT(t, sm_search_url(text("a b&c.exe"), url, sizeof url));
+	DD_EXPECT_STR(t, "https://duckduckgo.com/?q=a%20b%26c.exe+process", text(url));
+	DD_EXPECT(t, !sm_search_url(text(""), url, sizeof url));
+	DD_EXPECT(t, !sm_search_url(text("a name far too long to fit in the space there is"), url, sizeof url));
+}
+
+static void test_leaders(dd_test* t)
+{
+	sm_leaders l = {0};
+	sm_process p = {0};
+	p.name = (dd_string)DD_STR("a");
+	for (uint32_t i = 1; i <= 5; ++i)
+	{
+		static const double used[] = {0.0, 3.0, 9.0, 1.0, 5.0};
+		p.pid = i;
+		sm_leaders_add(&l, &p, used[i - 1]);
+	}
+	DD_EXPECT_EQ_U64(t, 3, l.count);
+	DD_EXPECT_EQ_U64(t, 3, l.items[0].pid);
+	DD_EXPECT_EQ_U64(t, 5, l.items[1].pid);
+	DD_EXPECT_EQ_U64(t, 2, l.items[2].pid);
+	/* 38 letters and a character of two bytes: it is left out whole. */
+	p.name = (dd_string)DD_STR("abcdefghijklmnopqrstuvwxyzabcdefghijkl\xC3\xA9");
+	sm_leaders_add(&l, &p, 100.0);
+	DD_EXPECT_EQ_U64(t, 38, strlen(l.items[0].name));
+	DD_EXPECT_EQ_U64(t, 3, l.items[1].pid);
+}
+
+static void test_history_keeps_peaks(dd_test* t)
+{
+	static sm_history minute;
+	static sm_history hour;
+	memset(&minute, 0, sizeof minute);
+	memset(&hour, 0, sizeof hour);
+	DD_EXPECT(t, sm_history_last(&hour) == NULL && sm_history_find(&hour, 1) == NULL);
+	for (uint64_t i = 1; i <= 90; ++i)
+	{
+		sm_reading r = {0};
+		r.value = i == 40 ? 95.0 : 10.0;
+		r.time = (int64_t)i;
+		sm_history_add(&minute, SM_RANGE_MINUTE, i * UINT64_C(1000000000), i, &r);
+		sm_history_add(&hour, SM_RANGE_HOUR, i * UINT64_C(1000000000), i, &r);
+	}
+	DD_EXPECT_EQ_U64(t, 60, minute.count);
+	DD_EXPECT_EQ_U64(t, 31, minute.points[minute.first].key);
+	DD_EXPECT_EQ_U64(t, 90, sm_history_last(&minute)->key);
+	DD_EXPECT(t, sm_history_find(&minute, 30) == NULL && sm_history_find(&minute, 31) != NULL);
+	/* Steps of 30 seconds: 1-29, 30-59, 60-89 and 90. */
+	DD_EXPECT_EQ_U64(t, 4, hour.count);
+	if (DD_EXPECT(t, sm_history_find(&hour, 30) != NULL))
+	{
+		DD_EXPECT_NEAR(t, 95.0, sm_history_find(&hour, 30)->reading.value, 0.0);
+		DD_EXPECT_EQ_I64(t, 40, sm_history_find(&hour, 30)->reading.time);
+	}
+}
+
+/* An alert waits for its hold, comes once, and comes again only after the reading has fallen well clear. */
+static void test_alert_step(dd_test* t)
+{
+	sm_alert a = {0};
+	DD_EXPECT(t, !sm_alert_step(&a, 84.0, true, 85.0, 80.0, 30, 0));
+	DD_EXPECT(t, !sm_alert_step(&a, 85.0, true, 85.0, 80.0, 30, 100));
+	DD_EXPECT(t, !sm_alert_step(&a, 90.0, true, 85.0, 80.0, 30, 129));
+	/* A dip below the level starts the wait again. */
+	DD_EXPECT(t, !sm_alert_step(&a, 84.0, true, 85.0, 80.0, 30, 130));
+	DD_EXPECT(t, !sm_alert_step(&a, 90.0, true, 85.0, 80.0, 30, 140));
+	DD_EXPECT(t, sm_alert_step(&a, 90.0, true, 85.0, 80.0, 30, 170));
+	DD_EXPECT(t, !sm_alert_step(&a, 90.0, true, 85.0, 80.0, 30, 300));
+	DD_EXPECT(t, !sm_alert_step(&a, 82.0, true, 85.0, 80.0, 30, 310));
+	DD_EXPECT(t, !sm_alert_step(&a, 90.0, true, 85.0, 80.0, 30, 320));
+	DD_EXPECT(t, !sm_alert_step(&a, 90.0, true, 85.0, 80.0, 30, 400));
+	DD_EXPECT(t, !sm_alert_step(&a, 80.0, true, 85.0, 80.0, 30, 410));
+	DD_EXPECT(t, !sm_alert_step(&a, 90.0, true, 85.0, 80.0, 30, 420));
+	DD_EXPECT(t, sm_alert_step(&a, 90.0, true, 85.0, 80.0, 30, 450));
+	/* A reading lost is not a reading fallen, but nothing is known to be still true of it. */
+	DD_EXPECT(t, !sm_alert_step(&a, 90.0, false, 85.0, 80.0, 30, 460));
+	DD_EXPECT(t, !a.raised && !a.waiting);
+	DD_EXPECT(t, sm_alert_step(&a, 90.0, true, 85.0, 80.0, 0, 470));
+}
+
+static void expect_csv(dd_test* t, const char* expected, const char* field)
+{
+	uint8_t out[64];
+	const size_t len = sm_csv_field(text(field), out, sizeof out);
+	DD_EXPECT_STR(t, expected, dd_string_make(out, len));
+	DD_EXPECT_EQ_U64(t, len, sm_csv_field(text(field), NULL, 0));
+}
+
+static void test_csv_field(dd_test* t)
+{
+	uint8_t small[2] = {7, 7};
+	expect_csv(t, "", "");
+	expect_csv(t, "plain text", "plain text");
+	expect_csv(t, "\"a,b\"", "a,b");
+	expect_csv(t, "\"say \"\"hi\"\"\"", "say \"hi\"");
+	expect_csv(t, "\"two\nlines\"", "two\nlines");
+	expect_csv(t, "-", "-");
+	expect_csv(t, "'=1+1", "=1+1");
+	expect_csv(t, "\"'@SUM(1,2)\"", "@SUM(1,2)");
+	DD_EXPECT_EQ_U64(t, 3, sm_csv_field(text("abc"), small, sizeof small));
+	DD_EXPECT(t, small[0] == 7 && small[1] == 7);
+}
+
 static const dd_test_case model_cases[] = {
+	{"alert_step", test_alert_step},
+	{"csv_field", test_csv_field},
+	{"leaders", test_leaders},
+	{"history_keeps_peaks", test_history_keeps_peaks},
+	{"process_tree", test_process_tree},
+	{"connection_listens", test_connection_listens},
+	{"search_url", test_search_url},
 	{"network_groups", test_network_groups},
 	{"table_refusal_fails_whole", test_table_refusal_fails_whole},
 	{"sort_magnitude", test_sort_magnitude},

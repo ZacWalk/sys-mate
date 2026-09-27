@@ -9,6 +9,8 @@
 
 #include "native_internal.h"
 
+#include <SDL3/SDL_video.h>
+
 #include "libdesktop/sys/launch.h"
 #include "libdesktop/sys/system.h"
 
@@ -28,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
@@ -62,6 +65,8 @@ typedef struct sm_disk_busy
 {
 	char name[32];
 	uint64_t busy_ms;
+	uint64_t read_bytes;
+	uint64_t written_bytes;
 } sm_disk_busy;
 
 typedef struct sm_pid_value
@@ -79,13 +84,20 @@ static struct
 	bool has_cpu;
 	double cpu_percent; /* the shares and rate last measured, which a sample too soon to measure repeats */
 	double disk_percent;
-	double network_rate;
+	double disk_read_rate;
+	double disk_written_rate;
+	double received_rate;
+	double sent_rate;
 	sm_cpu_times cpu;
+	sm_cpu_times cores[SM_MAX_CORES];
+	uint32_t core_count;
+	uint8_t core_percent[SM_MAX_CORES];
 	struct timespec cpu_at; /* when cpu was read */
 	sm_disk_busy disks[SM_MAX_DISKS];
 	size_t disk_count;
 	bool has_network;
-	uint64_t network_bytes;
+	uint64_t received_bytes;
+	uint64_t sent_bytes;
 	struct timespec sampled;
 	char gpu_busy[SM_PATH_BYTES];
 	bool tcp_readable;
@@ -530,28 +542,12 @@ static dd_string executable_path(dd_arena* arena, const uint32_t pid)
 	return read_link(arena, path);
 }
 
-static bool read_cpu_times(dd_arena* arena, sm_cpu_times* times)
+/* One line of /proc/stat: cpu user nice system idle iowait irq softirq steal. Guest time is in user already. */
+static bool cpu_line(const dd_string line, size_t at, sm_cpu_times* times)
 {
-	dd_string stat;
-	if (!read_file(arena, "/proc/stat", &stat))
-	{
-		return false;
-	}
-	dd_string line;
-	size_t pos = 0;
-	if (!next_line(stat, &pos, &line))
-	{
-		return false;
-	}
-	size_t at = 0;
-	dd_string word;
-	if (!next_word(line, &at, &word) || !dd_string_eq(word, dd_string_cstr("cpu")))
-	{
-		return false;
-	}
-	/* cpu user nice system idle iowait irq softirq steal: guest time is in user already. */
 	uint64_t values[8] = {0};
 	size_t count = 0;
+	dd_string word;
 	while (count < 8 && next_word(line, &at, &word))
 	{
 		parse_u64_or_zero(word, 10, &values[count]);
@@ -572,6 +568,40 @@ static bool read_cpu_times(dd_arena* arena, sm_cpu_times* times)
 		}
 	}
 	return true;
+}
+
+/* The processors' times together, then each online one's, up to SM_MAX_CORES. */
+static bool read_cpu_times(dd_arena* arena, sm_cpu_times* times, sm_cpu_times* cores, uint32_t* core_count)
+{
+	dd_string stat;
+	dd_string line;
+	dd_string word;
+	size_t pos = 0;
+	size_t at = 0;
+	*core_count = 0;
+	if (!read_file(arena, "/proc/stat", &stat) || !next_line(stat, &pos, &line) || !next_word(line, &at, &word) ||
+	    !dd_string_eq(word, dd_string_cstr("cpu")) || !cpu_line(line, at, times))
+	{
+		return false;
+	}
+	while (*core_count < SM_MAX_CORES && next_line(stat, &pos, &line))
+	{
+		at = 0;
+		if (!next_word(line, &at, &word) || !starts_with(word, dd_string_cstr("cpu")) ||
+		    !cpu_line(line, at, &cores[*core_count]))
+		{
+			break;
+		}
+		++*core_count;
+	}
+	return true;
+}
+
+static double busy_share(const sm_cpu_times* now, const sm_cpu_times* before)
+{
+	return now->total > before->total && now->busy > before->busy
+	           ? (double)(now->busy - before->busy) * 100.0 / (double)(now->total - before->total)
+	           : 0.0;
 }
 
 static bool whole_disk(const dd_string name)
@@ -623,20 +653,26 @@ static size_t read_disk_busy(dd_arena* arena, sm_disk_busy* disks)
 		memcpy(disks[count].name, words[2].p, length);
 		disks[count].name[length] = '\0';
 		disks[count].busy_ms = busy;
+		/* Sectors are 512 bytes here, whatever the disk's are. */
+		parse_u64_or_zero(words[5], 10, &disks[count].read_bytes);
+		parse_u64_or_zero(words[9], 10, &disks[count].written_bytes);
+		disks[count].read_bytes *= 512;
+		disks[count].written_bytes *= 512;
 		++count;
 	}
 	return count;
 }
 
 /* Bytes received and sent by every interface but the loopback. */
-static bool read_network_bytes(dd_arena* arena, uint64_t* total)
+static bool read_network_bytes(dd_arena* arena, uint64_t* received_total, uint64_t* sent_total)
 {
 	dd_string dev;
 	if (!read_file(arena, "/proc/net/dev", &dev))
 	{
 		return false;
 	}
-	uint64_t sum = 0;
+	*received_total = 0;
+	*sent_total = 0;
 	dd_string line;
 	size_t pos = 0;
 	while (next_line(dev, &pos, &line))
@@ -671,9 +707,9 @@ static bool read_network_bytes(dd_arena* arena, uint64_t* total)
 		uint64_t sent = 0;
 		parse_u64_or_zero(words[0], 10, &received);
 		parse_u64_or_zero(words[8], 10, &sent);
-		sum += received + sent;
+		*received_total += received;
+		*sent_total += sent;
 	}
-	*total = sum;
 	return true;
 }
 
@@ -774,6 +810,21 @@ static void find_gpu_busy_path(void)
 			return;
 		}
 	}
+}
+
+/* One of amdgpu's memory files, beside its gpu_busy_percent; zero without them. */
+static uint64_t gpu_memory(dd_arena* scratch, const char* name)
+{
+	const char* end = strrchr(monitor.gpu_busy, '/');
+	char path[SM_PATH_BYTES + 32];
+	dd_string text;
+	uint64_t bytes = 0;
+	if (end == NULL)
+	{
+		return 0;
+	}
+	snprintf(path, sizeof path, "%.*s/%s", (int)(end - monitor.gpu_busy), monitor.gpu_busy, name);
+	return read_file(scratch, path, &text) && parse_u64(trim(text), 10, &bytes) ? bytes : 0;
 }
 
 static void read_gpu_temperature(dd_arena* scratch, sm_sample* out)
@@ -1047,9 +1098,9 @@ bool sm_monitor_initialize(const dd_allocator* alloc)
 	dd_arena_init_growable(&scratch, monitor.alloc, 0);
 	collect_hardware(&scratch);
 	find_gpu_busy_path();
-	monitor.has_cpu = read_cpu_times(&scratch, &monitor.cpu);
+	monitor.has_cpu = read_cpu_times(&scratch, &monitor.cpu, monitor.cores, &monitor.core_count);
 	monitor.disk_count = read_disk_busy(&scratch, monitor.disks);
-	monitor.has_network = read_network_bytes(&scratch, &monitor.network_bytes);
+	monitor.has_network = read_network_bytes(&scratch, &monitor.received_bytes, &monitor.sent_bytes);
 	clock_gettime(CLOCK_MONOTONIC, &monitor.sampled);
 	monitor.cpu_at = monitor.sampled;
 	dd_arena_free(&scratch);
@@ -1096,20 +1147,32 @@ void sm_monitor_sample(sm_sample* out)
 	const bool rebase = long_enough || !monitor.has_network;
 
 	sm_cpu_times times;
-	if (read_cpu_times(&scratch, &times))
+	sm_cpu_times cores[SM_MAX_CORES];
+	uint32_t core_count = 0;
+	if (read_cpu_times(&scratch, &times, cores, &core_count))
 	{
 		/* CPU time is a share of the ticks over an interval of at least SM_MIN_RATE_NS, from the reading that last set
 		   the baseline: a sample closer than that to it leaves the baseline, so it never measures a moment. */
 		const bool cpu_long_enough = monitor.has_cpu && elapsed_between(monitor.cpu_at, now) >= SM_MIN_RATE_NS;
 		if (cpu_long_enough && times.total > monitor.cpu.total)
 		{
-			const uint64_t busy = times.busy - (times.busy < monitor.cpu.busy ? times.busy : monitor.cpu.busy);
-			monitor.cpu_percent = (double)busy * 100.0 / (double)(times.total - monitor.cpu.total);
+			monitor.cpu_percent = busy_share(&times, &monitor.cpu);
+			for (uint32_t i = 0; i < core_count; ++i)
+			{
+				/* A processor brought on or taken off line moves the others: they start again. */
+				monitor.core_percent[i] = core_count == monitor.core_count
+				                              ? sm_whole_percent(busy_share(&cores[i], &monitor.cores[i]))
+				                              : 0;
+			}
 		}
 		out->cpu_percent = monitor.cpu_percent;
+		out->core_count = core_count;
+		memcpy(out->core_percent, monitor.core_percent, core_count);
 		if (!monitor.has_cpu || cpu_long_enough)
 		{
 			monitor.cpu = times;
+			memcpy(monitor.cores, cores, core_count * sizeof cores[0]);
+			monitor.core_count = core_count;
 			monitor.cpu_at = now;
 			monitor.has_cpu = true;
 		}
@@ -1120,6 +1183,8 @@ void sm_monitor_sample(sm_sample* out)
 	const size_t disk_count = read_disk_busy(&scratch, disks);
 	if (long_enough)
 	{
+		uint64_t read_bytes = 0;
+		uint64_t written_bytes = 0;
 		for (size_t i = 0; i < disk_count; ++i)
 		{
 			for (size_t j = 0; j < monitor.disk_count; ++j)
@@ -1132,6 +1197,12 @@ void sm_monitor_sample(sm_sample* out)
 				                                                      UINT64_C(1000000),
 				                                                  elapsed_ns);
 				const double percent = busy_ns_per_second / 1e9 * 100.0;
+				if (disks[i].read_bytes >= monitor.disks[j].read_bytes &&
+				    disks[i].written_bytes >= monitor.disks[j].written_bytes)
+				{
+					read_bytes += disks[i].read_bytes - monitor.disks[j].read_bytes;
+					written_bytes += disks[i].written_bytes - monitor.disks[j].written_bytes;
+				}
 				if (percent > out->disk_percent)
 				{
 					out->disk_percent = percent;
@@ -1139,25 +1210,36 @@ void sm_monitor_sample(sm_sample* out)
 			}
 		}
 		monitor.disk_percent = out->disk_percent;
+		monitor.disk_read_rate = sm_counter_rate(read_bytes, elapsed_ns);
+		monitor.disk_written_rate = sm_counter_rate(written_bytes, elapsed_ns);
 	}
 	else
 	{
 		out->disk_percent = monitor.disk_percent;
 	}
 
-	uint64_t bytes = 0;
-	if (read_network_bytes(&scratch, &bytes))
+	out->has_disk_rates = disk_count != 0;
+	out->disk_read_per_second = monitor.disk_read_rate;
+	out->disk_written_per_second = monitor.disk_written_rate;
+
+	uint64_t received = 0;
+	uint64_t sent = 0;
+	if (read_network_bytes(&scratch, &received, &sent))
 	{
 		if (long_enough)
 		{
-			monitor.network_rate = monitor.has_network && bytes >= monitor.network_bytes
-			                           ? sm_counter_rate(bytes - monitor.network_bytes, elapsed_ns)
-			                           : 0.0;
+			const bool measured = monitor.has_network && received >= monitor.received_bytes &&
+			                      sent >= monitor.sent_bytes;
+			monitor.received_rate = measured ? sm_counter_rate(received - monitor.received_bytes, elapsed_ns) : 0.0;
+			monitor.sent_rate = measured ? sm_counter_rate(sent - monitor.sent_bytes, elapsed_ns) : 0.0;
 		}
-		out->network_bytes_per_second = monitor.network_rate;
+		out->network_received_per_second = monitor.received_rate;
+		out->network_sent_per_second = monitor.sent_rate;
+		out->network_bytes_per_second = monitor.received_rate + monitor.sent_rate;
 		if (rebase)
 		{
-			monitor.network_bytes = bytes;
+			monitor.received_bytes = received;
+			monitor.sent_bytes = sent;
 			monitor.has_network = true;
 		}
 	}
@@ -1166,7 +1248,8 @@ void sm_monitor_sample(sm_sample* out)
 		/* No baseline across a failed read: the next good one starts a new interval rather than measuring the
 		   counters' whole total as one. */
 		monitor.has_network = false;
-		monitor.network_rate = 0.0;
+		monitor.received_rate = 0.0;
+		monitor.sent_rate = 0.0;
 	}
 	if (rebase)
 	{
@@ -1185,6 +1268,8 @@ void sm_monitor_sample(sm_sample* out)
 			out->gpu_available = true;
 			out->gpu_percent = busy > 100 ? 100.0 : (double)busy;
 		}
+		out->gpu_memory_used = gpu_memory(&scratch, "mem_info_vram_used");
+		out->gpu_memory_total = gpu_memory(&scratch, "mem_info_vram_total");
 	}
 
 	/* The kernel's open file descriptions are its handles: file-nr is allocated, unused, maximum. */
@@ -1627,7 +1712,8 @@ static bool read_process_fds(dd_arena* arena, dd_arena* scratch, sm_process* p, 
 	return complete;
 }
 
-dd_status sm_snapshot_processes(dd_arena* arena, const bool usage, sm_process_slice* out)
+/* Every process. A light listing has the usage /proc gives cheaply: no path, GPU time or traffic. */
+static dd_status snapshot(dd_arena* arena, const bool usage, const bool light, sm_process_slice* out)
 {
 	sm_list result;
 	sm_list pids;
@@ -1639,11 +1725,12 @@ dd_status sm_snapshot_processes(dd_arena* arena, const bool usage, sm_process_sl
 	const long page_size = sysconf(_SC_PAGESIZE);
 	const long ticks = usage ? sysconf(_SC_CLK_TCK) : 0;
 	dd_status status = process_ids(&scratch, &pids);
-	const bool has_drm = usage && access("/sys/class/drm", F_OK) == 0;
+	const bool has_drm = usage && !light && access("/sys/class/drm", F_OK) == 0;
 	sm_list sockets;
 	struct stat own_net;
-	const bool has_network = usage && stat("/proc/self/ns/net", &own_net) == 0 && read_tcp_sockets(&scratch, &sockets);
-	if (usage)
+	const bool has_network = usage && !light && stat("/proc/self/ns/net", &own_net) == 0 &&
+	                         read_tcp_sockets(&scratch, &sockets);
+	if (usage && !light)
 	{
 		monitor.tcp_readable = has_network;
 	}
@@ -1659,7 +1746,10 @@ dd_status sm_snapshot_processes(dd_arena* arena, const bool usage, sm_process_sl
 			process.pid = pid;
 			process.parent_pid = stat.parent_pid;
 			process.created = stat.start_time;
-			process.path = executable_path(arena, pid);
+			if (!light)
+			{
+				process.path = executable_path(arena, pid);
+			}
 			process.name = dd_arena_string(arena, process_name(&scratch, pid, process.path, stat.name));
 			process.working_set = page_size > 0 ? stat.resident_pages * (uint64_t)page_size : 0;
 			process.memory_bytes = process.working_set;
@@ -1703,6 +1793,16 @@ dd_status sm_snapshot_processes(dd_arena* arena, const bool usage, sm_process_sl
 	out->p = (sm_process*)result.items;
 	out->len = result.count;
 	return DD_OK;
+}
+
+dd_status sm_snapshot_processes(dd_arena* arena, const bool usage, sm_process_slice* out)
+{
+	return snapshot(arena, usage, false, out);
+}
+
+dd_status sm_snapshot_loads(dd_arena* arena, sm_process_slice* out)
+{
+	return snapshot(arena, true, true, out);
 }
 
 dd_status sm_snapshot_modules(const uint32_t pid, dd_arena* arena, sm_module_slice* out)
@@ -1945,6 +2045,11 @@ bool sm_lists_windows(void)
 	return false;
 }
 
+void sm_window_keep_on_top(void* window)
+{
+	(void)SDL_SetWindowAlwaysOnTop((SDL_Window*)window, true);
+}
+
 bool sm_can_close_windows(void)
 {
 	return false;
@@ -1979,7 +2084,9 @@ dd_string sm_file_browser_name(void)
 	return dd_string_cstr("File Manager");
 }
 
-const char* sm_terminate_process(const sm_process* process, const dd_allocator* alloc)
+/* Null when signal was sent to the listed process; denied and failed are what to say when it was not. */
+static const char* signal_process(const sm_process* process, const int signal, const dd_allocator* alloc,
+                                  const char* denied, const char* failed)
 {
 	const pid_t pid = (pid_t)process->pid;
 	/* A pidfd holds the process itself, as a Windows handle does, so the start time read once it is open names the
@@ -2004,7 +2111,7 @@ const char* sm_terminate_process(const sm_process* process, const dd_allocator* 
 		return "The process has exited since the list was refreshed.";
 	}
 
-	const int result = pidfd >= 0 ? (int)syscall(SYS_pidfd_send_signal, pidfd, SIGKILL, NULL, 0) : kill(pid, SIGKILL);
+	const int result = pidfd >= 0 ? (int)syscall(SYS_pidfd_send_signal, pidfd, signal, NULL, 0) : kill(pid, signal);
 	const int reason = errno;
 	if (pidfd >= 0)
 	{
@@ -2014,7 +2121,166 @@ const char* sm_terminate_process(const sm_process* process, const dd_allocator* 
 	{
 		return NULL;
 	}
-	return reason == EPERM ? "Could not terminate the process. Access is denied." : "Failed to terminate the process.";
+	return reason == EPERM ? denied : failed;
+}
+
+const char* sm_terminate_process(const sm_process* process, const dd_allocator* alloc)
+{
+	return signal_process(process, SIGKILL, alloc, "Could not terminate the process. Access is denied.",
+	                      "Failed to terminate the process.");
+}
+
+const char* sm_suspend_process(const sm_process* process, const bool suspend, const dd_allocator* alloc)
+{
+	if ((pid_t)process->pid == getpid())
+	{
+		return "SysMate cannot suspend itself.";
+	}
+	return suspend ? signal_process(process, SIGSTOP, alloc, "Could not suspend the process. Access is denied.",
+	                                "The process could not be suspended.")
+	               : signal_process(process, SIGCONT, alloc, "Could not resume the process. Access is denied.",
+	                                "The process could not be resumed.");
+}
+
+const char* sm_set_process_priority(const sm_process* process, const sm_priority priority, const dd_allocator* alloc)
+{
+	int nice_value;
+	if (!sm_priority_to_nice(priority, &nice_value))
+	{
+		return "That priority cannot be set.";
+	}
+	/* Signal 0 sends nothing: it checks that this is still the listed process. */
+	const char* gone = signal_process(process, 0, alloc, NULL, NULL);
+	if (gone != NULL)
+	{
+		return gone;
+	}
+	if (setpriority(PRIO_PROCESS, (id_t)process->pid, nice_value) != 0)
+	{
+		return errno == EACCES || errno == EPERM ? "Could not change the priority. Access is denied."
+		                                         : "The priority could not be changed.";
+	}
+	return NULL;
+}
+
+/* When the system started, in seconds of UTC, from /proc/stat; 0 when it does not say. */
+static uint64_t boot_seconds(dd_arena* scratch)
+{
+	dd_string text;
+	dd_string line;
+	size_t pos = 0;
+	uint64_t seconds = 0;
+	if (read_file(scratch, "/proc/stat", &text))
+	{
+		while (next_line(text, &pos, &line))
+		{
+			if (line.len > 6 && memcmp(line.p, "btime ", 6) == 0)
+			{
+				(void)parse_u64(trim(dd_string_make(line.p + 6, line.len - 6)), 10, &seconds);
+				break;
+			}
+		}
+	}
+	return seconds;
+}
+
+/* The process's state and its threads: the fields of its stat file that a listing has no use for. */
+static void read_state(const uint32_t pid, dd_arena* scratch, sm_process_details* out)
+{
+	char path[64];
+	dd_string text;
+	dd_string word;
+	size_t start;
+	size_t pos = 0;
+	size_t index = 0;
+	uint64_t threads;
+	snprintf(path, sizeof path, "/proc/%" PRIu32 "/stat", pid);
+	if (!read_file(scratch, path, &text))
+	{
+		return;
+	}
+	for (start = text.len; start > 0 && text.p[start - 1] != ')'; --start)
+	{
+	}
+	const dd_string rest = dd_string_make(text.p + start, text.len - start);
+	while (index <= 17 && next_word(rest, &pos, &word))
+	{
+		if (index == 0)
+		{
+			out->suspended = word.len != 0 && word.p[0] == 'T';
+			out->has |= SM_DETAIL_SUSPENDED;
+		}
+		else if (index == 17 && parse_u64(word, 10, &threads))
+		{
+			out->threads = (uint32_t)threads;
+			out->has |= SM_DETAIL_THREADS;
+		}
+		++index;
+	}
+}
+
+bool sm_read_process_details(const sm_process* process, dd_arena* arena, sm_process_details* out)
+{
+	dd_arena scratch;
+	sm_process_stat stat;
+	char path[64];
+	dd_string text;
+	memset(out, 0, sizeof *out);
+	dd_arena_init_growable(&scratch, arena->alloc, 0);
+	if (!read_stat(&scratch, process->pid, &stat) || stat.start_time != process->created)
+	{
+		dd_arena_free(&scratch);
+		return false;
+	}
+	read_state(process->pid, &scratch, out);
+	const uint64_t boot = boot_seconds(&scratch);
+	const long ticks = sysconf(_SC_CLK_TCK);
+	if (boot != 0 && ticks > 0)
+	{
+		out->started = sm_local_time_text((int64_t)(boot + stat.start_time / (uint64_t)ticks), arena);
+	}
+	errno = 0;
+	const int nice_value = getpriority(PRIO_PROCESS, (id_t)process->pid);
+	if (errno == 0)
+	{
+		out->priority = (uint32_t)sm_priority_of_nice(nice_value);
+	}
+	snprintf(path, sizeof path, "/proc/%" PRIu32 "/fd", process->pid);
+	DIR* files = opendir(path);
+	if (files != NULL)
+	{
+		const struct dirent* entry;
+		while ((entry = readdir(files)) != NULL)
+		{
+			out->handles += entry->d_name[0] != '.' ? 1u : 0u;
+		}
+		closedir(files);
+		out->has |= SM_DETAIL_HANDLES;
+	}
+	snprintf(path, sizeof path, "/proc/%" PRIu32 "/cmdline", process->pid);
+	if (read_file(&scratch, path, &text))
+	{
+		out->command_line = sm_join_arguments(text, arena);
+	}
+	dd_arena_free(&scratch);
+	return true;
+}
+
+void sm_read_process_identity(const sm_process* process, const dd_allocator* alloc, sm_process_identity* out)
+{
+	char path[64];
+	char buffer[4096];
+	struct stat status;
+	struct passwd record;
+	struct passwd* found = NULL;
+	(void)alloc;
+	memset(out, 0, sizeof *out);
+	snprintf(path, sizeof path, "/proc/%" PRIu32, process->pid);
+	if (stat(path, &status) == 0 && getpwuid_r(status.st_uid, &record, buffer, sizeof buffer, &found) == 0 &&
+	    found != NULL)
+	{
+		snprintf(out->user, sizeof out->user, "%s", record.pw_name);
+	}
 }
 
 const char* sm_show_window_process(const sm_window* window, const dd_allocator* alloc)

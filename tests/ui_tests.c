@@ -8,9 +8,14 @@
 
 #include "app.h"
 
+#include "libdesktop/sys/file.h"
+#include "libdesktop/sys/info.h"
+#include "libdesktop/sys/path.h"
+#include "libdesktop/sys/settings.h"
 #include "libdesktop/sys/sync.h"
 #include "libdesktop/sys/time.h"
 
+#include <stdio.h>
 #include <string.h>
 
 enum
@@ -141,16 +146,21 @@ static dd_status select_tab(sm_app* a, sm_tab tab)
 	           dd_string_make(NULL, 0));
 }
 
-static void send_key(uint16_t code, uint16_t mods)
+static void send_key_to(uint64_t window, uint16_t code, uint16_t mods)
 {
 	pf_input in;
 	memset(&in, 0, sizeof in);
 	in.kind = (uint8_t)PF_IN_KEY_DOWN;
 	in.key = code;
 	in.mods = mods;
-	(void)pf_window_input(SM_WINDOW, &in, NULL);
+	(void)pf_window_input(window, &in, NULL);
 	in.kind = (uint8_t)PF_IN_KEY_UP;
-	(void)pf_window_input(SM_WINDOW, &in, NULL);
+	(void)pf_window_input(window, &in, NULL);
+}
+
+static void send_key(uint16_t code, uint16_t mods)
+{
+	send_key_to(SM_WINDOW, code, mods);
 }
 
 static void send_text(const char* utf8)
@@ -352,14 +362,14 @@ static void test_offscreen_startup_and_snapshot(dd_test* t)
 		DD_EXPECT_NEAR(t, icon.x, a->main_view.cards[SM_CHART_CPU].box.control.bounds.x, 0.5);
 		DD_EXPECT(t, icon.x + icon.width <= tabs.x && tabs.y + tabs.height <= icon.y + icon.height);
 		DD_EXPECT_NEAR(t, icon.y + icon.height, a->main_view.pages.control.bounds.y, 0.5);
-		const uint32_t last = a->history_count - 1;
-		a->history[SM_CHART_CPU][last].value = 29.5;
-		a->history[SM_CHART_DISK][last].value = 29.4;
+		const uint32_t last = a->history[SM_CHART_CPU][SM_RANGE_MINUTE].count - 1;
+		a->history[SM_CHART_CPU][SM_RANGE_MINUTE].points[last].reading.value = 29.5;
+		a->history[SM_CHART_DISK][SM_RANGE_MINUTE].points[last].reading.value = 29.4;
 		a->sample.gpu_temperature_c = 0.0;
 		DD_EXPECT_STR(t, "n/a", sm_chart_value(a, SM_CHART_GPU_TEMP, true, &a->scratch));
 		a->sample.gpu_available = false;
 		a->sample.gpu_temperature_c = 48.9;
-		a->history[SM_CHART_GPU_TEMP][last].value = a->sample.gpu_temperature_c;
+		a->history[SM_CHART_GPU_TEMP][SM_RANGE_MINUTE].points[last].reading.value = a->sample.gpu_temperature_c;
 		sm_views_sampled(a);
 		DD_EXPECT(t, pump_until(frame_drawn, &info.frames));
 		expect_header_ink(t, &a->main_view);
@@ -727,11 +737,14 @@ static void test_network_failed_text(dd_test* t)
 	DD_EXPECT_EQ_I64(t, 0, end(t));
 }
 
-static uint32_t open_menu_commands(dd_test* t)
+/* A command's bit in the masks below. */
+#define COMMAND_BIT(command) (UINT64_C(1) << ((command) - 1))
+
+static uint64_t open_menu_commands(dd_test* t)
 {
 	const ui_snapshot* snap = NULL;
 	dd_pack pack = dd_pack_alloc(t->alloc);
-	uint32_t commands = 0;
+	uint64_t commands = 0;
 	if (DD_EXPECT_OK(t, ui_window_snapshot(pf_window_ui(SM_WINDOW), &pack, &snap)))
 	{
 		const ui_snapshot_node_list nodes = ui_snapshot_nodes(snap);
@@ -740,10 +753,15 @@ static uint32_t open_menu_commands(dd_test* t)
 			const ui_snapshot_node* n = &nodes.p[i];
 			if (n->role == UI_ROLE_MENU_ITEM && n->surface != 0)
 			{
-				DD_EXPECT(t, n->command > 0 && n->command <= SM_COMMANDS);
+				DD_EXPECT(t, n->command <= SM_COMMANDS);
+				if (n->command == 0)
+				{
+					/* The one row that is no command opens the options. */
+					DD_EXPECT_STR(t, "Options", ui_snapshot_string(snap, n->name));
+				}
 				if (n->command > 0 && n->command <= SM_COMMANDS)
 				{
-					commands |= 1u << (n->command - 1);
+					commands |= COMMAND_BIT(n->command);
 				}
 			}
 		}
@@ -776,7 +794,10 @@ static void test_flat_application_menu(dd_test* t)
 		}
 		dd_block_free(&snap->block, t->alloc);
 	}
-	const uint32_t flat_commands = (1u << SM_CMD_REPORT_ISSUE) - 1u;
+	const uint64_t flat_commands = (COMMAND_BIT(SM_CMD_REPORT_ISSUE + 1) - 1) | COMMAND_BIT(SM_CMD_VIEW_STARTUP) |
+	                               COMMAND_BIT(SM_CMD_VIEW_CLEANUP) | COMMAND_BIT(SM_CMD_VIEW_COMPACT) |
+	                               COMMAND_BIT(SM_CMD_EXPORT_LIST) | COMMAND_BIT(SM_CMD_EXPORT_SNAPSHOT) |
+	                               (sm_has_tray() ? COMMAND_BIT(SM_CMD_HIDE) : 0);
 	DD_EXPECT_EQ_U64(t, flat_commands, open_menu_commands(t));
 	send_key(PF_KEY_ESCAPE, 0);
 	DD_EXPECT_EQ_U64(t, 0, open_menu_commands(t));
@@ -815,7 +836,7 @@ static void test_windows_tab_where_listed(dd_test* t)
 	ui_window* w = pf_window_ui(SM_WINDOW);
 	const bool listed = sm_lists_windows();
 	const bool lighting = sm_lighting_supported();
-	const uint32_t view_windows = 1u << (SM_CMD_VIEW_WINDOWS - 1);
+	const uint64_t view_windows = COMMAND_BIT(SM_CMD_VIEW_WINDOWS);
 	DD_EXPECT(t, pump_until(frame_drawn, NULL));
 	DD_EXPECT(t, listed == sm_shows_windows(a));
 	DD_EXPECT(t, lighting == sm_shows_lighting(a));
@@ -829,7 +850,7 @@ static void test_windows_tab_where_listed(dd_test* t)
 
 	DD_EXPECT_OK(t, select_tab(a, SM_TAB_NETWORK));
 	DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_NEXT_TAB, 0, UI_VIA_TEST));
-	DD_EXPECT_EQ_U64(t, (uint64_t)(listed ? SM_TAB_WINDOWS : SM_TAB_ABOUT), a->tab);
+	DD_EXPECT_EQ_U64(t, (uint64_t)(listed ? SM_TAB_WINDOWS : lighting ? SM_TAB_LIGHTING : SM_TAB_STARTUP), a->tab);
 	DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_PREVIOUS_TAB, 0, UI_VIA_TEST));
 	DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_NETWORK, a->tab);
 
@@ -858,7 +879,7 @@ static void test_windows_tab_where_listed(dd_test* t)
 		}
 		dd_block_free(&snap->block, t->alloc);
 	}
-	const uint32_t commands = open_menu_commands(t);
+	const uint64_t commands = open_menu_commands(t);
 	DD_EXPECT(t, commands != 0);
 	DD_EXPECT(t, ((commands & view_windows) != 0) == listed);
 	send_key(PF_KEY_ESCAPE, 0);
@@ -1454,6 +1475,17 @@ static void test_lighting_tab_and_sync(dd_test* t)
 		DD_EXPECT(t, palette_count == SM_LIGHTING_PALETTE_COUNT);
 		if (DD_EXPECT(t, click_swatch(t, a, 10)))
 		{
+			/* The form's rows span the panel, so their labels line up. */
+			const sm_main_view* v = &a->main_view;
+			const ld_rectf panel = v->lighting_palette.control.bounds;
+			const ld_rectf rows[] = {v->lighting_mode_row.control.bounds, v->lighting_color_row.control.bounds,
+			                         v->lighting_brightness_row.control.bounds,
+			                         v->lighting_reactive_row.control.bounds};
+			for (size_t r = 0; r < sizeof rows / sizeof rows[0]; ++r)
+			{
+				DD_EXPECT_NEAR(t, panel.x, rows[r].x, 0.5);
+				DD_EXPECT_NEAR(t, panel.width, rows[r].width, 0.5);
+			}
 			keyboard = sm_table_selected_row(&a->lighting);
 			if (DD_EXPECT(t, keyboard != NULL))
 			{
@@ -1558,6 +1590,19 @@ static void test_command_tiers(dd_test* t)
 		{SM_CMD_GO_TO_PROCESS, UI_AGENT_TIER_READ},   {SM_CMD_SHOW, UI_AGENT_TIER_LAUNCH},
 		{SM_CMD_REPORT_ISSUE, UI_AGENT_TIER_LAUNCH},  {SM_CMD_SUPPORT, UI_AGENT_TIER_LAUNCH},
 		{SM_CMD_AUTHOR, UI_AGENT_TIER_LAUNCH},        {SM_CMD_EXIT, UI_AGENT_TIER_REFUSED},
+		{SM_CMD_VIEW_STARTUP, UI_AGENT_TIER_WRITE},   {SM_CMD_VIEW_CLEANUP, UI_AGENT_TIER_WRITE},
+		{SM_CMD_STARTUP_ENABLE, UI_AGENT_TIER_WRITE}, {SM_CMD_STARTUP_DISABLE, UI_AGENT_TIER_WRITE},
+		{SM_CMD_CLEANUP_TICK, UI_AGENT_TIER_WRITE},   {SM_CMD_CLEANUP_RUN, UI_AGENT_TIER_WRITE},
+		{SM_CMD_CLEANUP_CANCEL, UI_AGENT_TIER_WRITE}, {SM_CMD_KILL_TREE, UI_AGENT_TIER_WRITE},
+		{SM_CMD_SUSPEND, UI_AGENT_TIER_WRITE},        {SM_CMD_RESUME, UI_AGENT_TIER_WRITE},
+		{SM_CMD_COPY_PATH, UI_AGENT_TIER_WRITE},      {SM_CMD_COPY_COMMAND_LINE, UI_AGENT_TIER_WRITE},
+		{SM_CMD_SEARCH_ONLINE, UI_AGENT_TIER_LAUNCH}, {SM_CMD_PRIORITY_LOW, UI_AGENT_TIER_WRITE},
+		{SM_CMD_PRIORITY_HIGH, UI_AGENT_TIER_WRITE},  {SM_CMD_EFFICIENCY, UI_AGENT_TIER_WRITE},
+		{SM_CMD_VIEW_COMPACT, UI_AGENT_TIER_WRITE},   {SM_CMD_RESTORE, UI_AGENT_TIER_WRITE},
+		{SM_CMD_HIDE, UI_AGENT_TIER_WRITE},           {SM_CMD_TRAY, UI_AGENT_TIER_WRITE},
+		{SM_CMD_TRAY_CPU, UI_AGENT_TIER_WRITE},       {SM_CMD_TRAY_HEAT, UI_AGENT_TIER_WRITE},
+		{SM_CMD_ALERT_HEAT, UI_AGENT_TIER_WRITE},     {SM_CMD_ALERT_DISK, UI_AGENT_TIER_WRITE},
+		{SM_CMD_EXPORT_LIST, UI_AGENT_TIER_WRITE},    {SM_CMD_EXPORT_SNAPSHOT, UI_AGENT_TIER_WRITE},
 	};
 	if (!begin(t))
 	{
@@ -1573,7 +1618,899 @@ static void test_command_tiers(dd_test* t)
 	}
 }
 
+static dd_string shown_cell(const sm_table* table, size_t row, size_t cell)
+{
+	const sm_row* r = sm_table_shown_row(table, row);
+	return r != NULL ? r->cells[cell] : dd_string_make(NULL, 0);
+}
+
+static bool command_enabled(const sm_app* a, uint32_t command)
+{
+	return (a->command_states[command - 1] & UI_COMMAND_DISABLED) == 0;
+}
+
+static dd_status press(uint32_t view, uint32_t id)
+{
+	return act(view, id, UI_DO_PRESS, 0, 0.0, dd_string_make(NULL, 0));
+}
+
+static dd_status choose_row(sm_app* a, uint32_t id, const sm_table* table, size_t row)
+{
+	return act(a->main_view.view.index, id, UI_DO_SELECT, sm_table_shown_row(table, row)->id, 0.0,
+	           dd_string_make(NULL, 0));
+}
+
+/* What starts at sign-in: the fixture's three apps, turned off and on by button, key and command. */
+static void test_startup_tab(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		const uint32_t view = a->main_view.view.index;
+		ui_window* w = pf_window_ui(SM_WINDOW);
+		uint64_t zeta = 0;
+		DD_EXPECT(t, pump_until(frame_drawn, NULL));
+		send_key('6', PF_MOD_CTRL);
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_STARTUP, (uint64_t)a->tab);
+		if (!DD_EXPECT_EQ_U64(t, 3, sm_table_shown_count(&a->startup)))
+		{
+			DD_EXPECT_EQ_I64(t, 0, end(t));
+			return;
+		}
+		DD_EXPECT(t, !command_enabled(a, SM_CMD_STARTUP_ENABLE) && !command_enabled(a, SM_CMD_STARTUP_DISABLE));
+
+		DD_EXPECT_OK(t, act(view, SM_ID_STARTUP_FILTER, UI_DO_SET_TEXT, 0, 0.0, dd_string_cstr("zeta")));
+		DD_EXPECT_EQ_U64(t, 1, sm_table_shown_count(&a->startup));
+		DD_EXPECT_OK(t, choose_row(a, SM_ID_STARTUP, &a->startup, 0));
+		zeta = a->startup.selected;
+		DD_EXPECT_STR(t, "Enabled", shown_cell(&a->startup, 0, 1));
+		DD_EXPECT(t, !command_enabled(a, SM_CMD_STARTUP_ENABLE) && command_enabled(a, SM_CMD_STARTUP_DISABLE));
+
+		DD_EXPECT_OK(t, press(view, SM_ID_STARTUP_DISABLE));
+		DD_EXPECT_STR(t, "Disabled", shown_cell(&a->startup, 0, 1));
+		DD_EXPECT_EQ_U64(t, zeta, a->startup.selected);
+		DD_EXPECT(t, command_enabled(a, SM_CMD_STARTUP_ENABLE) && !command_enabled(a, SM_CMD_STARTUP_DISABLE));
+		DD_EXPECT_OK(t, press(view, SM_ID_STARTUP_REFRESH));
+		DD_EXPECT_STR(t, "Disabled", shown_cell(&a->startup, 0, 1));
+		DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_STARTUP_ENABLE, 0, UI_VIA_TEST));
+		DD_EXPECT_STR(t, "Enabled", shown_cell(&a->startup, 0, 1));
+
+		/* Not from another tab, whatever is selected here. */
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_NETWORK));
+		DD_EXPECT(t, !command_enabled(a, SM_CMD_STARTUP_DISABLE));
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
+static size_t cleanup_row(const sm_app* a, uint32_t place)
+{
+	size_t i = 0;
+	while (i < sm_table_shown_count(&a->cleanup_table) &&
+	       sm_table_shown_row(&a->cleanup_table, i)->data.cleanup != place)
+	{
+		++i;
+	}
+	return i;
+}
+
+/* A clean from start to finish: measure, tick, ask, think again, ask, clear, and what it then says. */
+static void test_cleanup_tab(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		const sm_cleanup* c = &a->cleanup;
+		const uint32_t view = a->main_view.view.index;
+		ui_window* w = pf_window_ui(SM_WINDOW);
+		const size_t last = c->count - 1;
+		DD_EXPECT(t, pump_until(frame_drawn, NULL));
+		DD_EXPECT(t, !c->scanned); /* nothing is measured until the tab is opened */
+		send_key('7', PF_MOD_CTRL);
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_CLEANUP, (uint64_t)a->tab);
+		DD_EXPECT(t,
+		          c->running && !command_enabled(a, SM_CMD_CLEANUP_RUN) && command_enabled(a, SM_CMD_CLEANUP_CANCEL));
+		DD_EXPECT_STR(t, "Measuring", shown_cell(&a->cleanup_table, 0, 2));
+
+		sm_take_sample(a);
+		DD_EXPECT(t,
+		          !c->running && command_enabled(a, SM_CMD_CLEANUP_RUN) && !command_enabled(a, SM_CMD_CLEANUP_CANCEL));
+		if (!DD_EXPECT_EQ_U64(t, c->count, sm_table_shown_count(&a->cleanup_table)))
+		{
+			DD_EXPECT_EQ_I64(t, 0, end(t));
+			return;
+		}
+		DD_EXPECT_STR(t, "10.0 MB", shown_cell(&a->cleanup_table, cleanup_row(a, 0), 2));
+		DD_EXPECT_STR(t, "10", shown_cell(&a->cleanup_table, cleanup_row(a, 0), 3));
+
+		/* Nothing ticked, nothing to run. */
+		for (size_t i = 0; i < c->count; ++i)
+		{
+			if (c->ticked[i])
+			{
+				DD_EXPECT_OK(t, choose_row(a, SM_ID_CLEANUP, &a->cleanup_table, cleanup_row(a, (uint32_t)i)));
+				DD_EXPECT_OK(t, press(view, SM_ID_CLEANUP_TICK));
+			}
+			DD_EXPECT(t, !c->ticked[i]);
+		}
+		DD_EXPECT(t, !command_enabled(a, SM_CMD_CLEANUP_RUN));
+		DD_EXPECT_STATUS(t, DD_ACCESS_DENIED, ui_command_run(w, SM_CMD_CLEANUP_RUN, 0, UI_VIA_TEST));
+		DD_EXPECT(t, !a->dialog_open);
+
+		/* The first and last places: the question names those two and no other. */
+		DD_EXPECT_OK(t, choose_row(a, SM_ID_CLEANUP, &a->cleanup_table, cleanup_row(a, 0)));
+		DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_CLEANUP_TICK, 0, UI_VIA_TEST));
+		DD_EXPECT_OK(t, choose_row(a, SM_ID_CLEANUP, &a->cleanup_table, cleanup_row(a, (uint32_t)last)));
+		DD_EXPECT_OK(t, press(view, SM_ID_CLEANUP_TICK));
+		DD_EXPECT_STR(t, "Yes", shown_cell(&a->cleanup_table, cleanup_row(a, (uint32_t)last), 0));
+
+		DD_EXPECT_OK(t, press(view, SM_ID_CLEANUP_RUN));
+		DD_EXPECT(t, a->dialog_open);
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_ASK_CLEAN, a->question.ask);
+		DD_EXPECT_EQ_U64(t, 1 | (UINT64_C(1) << last), a->question.places);
+		DD_EXPECT_OK(t, act(a->dialog_view.view.index, 0, UI_DO_DISMISS, 0, 0.0, dd_string_make(NULL, 0)));
+		DD_EXPECT(t, pump_until(dialog_closed, NULL));
+		DD_EXPECT(t, !c->running && !c->cleaned);
+		DD_EXPECT_EQ_U64(t, 10, c->sizes[0].files);
+
+		DD_EXPECT_OK(t, press(view, SM_ID_CLEANUP_RUN));
+		send_key(PF_KEY_ENTER, 0); /* OK is the question's default */
+		DD_EXPECT(t, pump_until(dialog_closed, NULL));
+		if (c->running)
+		{
+			sm_take_sample(a);
+		}
+		DD_EXPECT(t, c->cleaned && !c->running);
+		DD_EXPECT_EQ_U64(t, 1, c->sizes[0].files);
+		DD_EXPECT_EQ_U64(t, 0, c->sizes[last].files);
+		DD_EXPECT_EQ_U64(t, 20, c->sizes[1].files); /* not ticked, not touched */
+		DD_EXPECT_EQ_U64(t, 1, c->skipped);
+		DD_EXPECT_EQ_U64(t, ((last + 1) * 10 + 9) * 1024 * 1024, c->freed);
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
+/* The value a named row of the details shows, or an empty string. */
+static dd_string detail(const sm_app* a, const char* name)
+{
+	for (size_t i = 0; i < sm_table_shown_count(&a->details); ++i)
+	{
+		if (dd_string_eq(shown_cell(&a->details, i, 0), dd_string_cstr(name)))
+		{
+			return shown_cell(&a->details, i, 1);
+		}
+	}
+	return dd_string_make(NULL, 0);
+}
+
+/* The selected process's details, and the commands that change it: each shows in the details and in what can be done
+   next. Copying and searching are only checked to be on offer, for they reach the user's clipboard and browser. */
+static void test_performance_peaks(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		const uint32_t view = a->main_view.view.index;
+		const dd_string none = {0};
+		const sm_point* point;
+		uint64_t frames = 0;
+		uint64_t key;
+		DD_EXPECT(t, pump_until(frame_drawn, NULL));
+		DD_EXPECT(t, !command_enabled(a, SM_CMD_GO_TO_PROCESS));
+		for (int i = 0; i < 4; ++i)
+		{
+			sm_take_sample(a);
+		}
+		point = sm_history_last(&a->history[SM_CHART_CPU][SM_RANGE_MINUTE]);
+		if (DD_EXPECT(t, point != NULL && point->reading.leaders.count == 3))
+		{
+			const uint32_t busiest = point->reading.leaders.items[0].pid;
+			key = point->key;
+			DD_EXPECT(t, point->reading.leaders.items[0].value > 20.0);
+			DD_EXPECT(t, strstr(point->reading.title, point->reading.leaders.items[0].name) != NULL);
+			/* The one before was the other's doing. */
+			DD_EXPECT(
+				t, sm_history_find(&a->history[SM_CHART_CPU][SM_RANGE_MINUTE], key - 1)->reading.leaders.items[0].pid !=
+					   busiest);
+
+			act(view, SM_ID_CARD_CHART + SM_CHART_CPU, UI_DO_SELECT, key, 0.0, none);
+			DD_EXPECT_EQ_U64(t, key, a->kept_point);
+			DD_EXPECT(t, strstr(a->main_view.peak_text, point->reading.leaders.items[0].name) != NULL);
+			sm_take_sample(a);
+			DD_EXPECT_EQ_U64(t, key, a->kept_point);
+			DD_EXPECT(t, command_enabled(a, SM_CMD_GO_TO_PROCESS));
+
+			/* Another range lets it go. */
+			act(view, SM_ID_RANGES, UI_DO_SELECT, SM_ID_RANGE + SM_RANGE_HOUR, 0.0, none);
+			DD_EXPECT_EQ_U64(t, SM_RANGE_HOUR, a->range);
+			DD_EXPECT_EQ_U64(t, 0, a->kept_point);
+			DD_EXPECT(t, !command_enabled(a, SM_CMD_GO_TO_PROCESS));
+			act(view, SM_ID_RANGES, UI_DO_SELECT, SM_ID_RANGE + SM_RANGE_MINUTE, 0.0, none);
+			DD_EXPECT_EQ_U64(t, SM_RANGE_MINUTE, a->range);
+
+			act(view, SM_ID_CARD_CHART + SM_CHART_CPU, UI_DO_SELECT, key, 0.0, none);
+			DD_EXPECT(t, pump_until(frame_drawn, &frames));
+			press(view, SM_ID_PEAK_PROCESS);
+			DD_EXPECT_EQ_U64(t, SM_TAB_PROCESSES, a->tab);
+			if (DD_EXPECT(t, sm_table_selected_row(&a->processes) != NULL))
+			{
+				DD_EXPECT_EQ_U64(t, busiest, sm_table_selected_row(&a->processes)->data.process.pid);
+			}
+
+			/* A later process of the same pid is not the one that was busy. */
+			DD_EXPECT_OK(t, select_tab(a, SM_TAB_PERFORMANCE));
+			act(view, SM_ID_CARD_CHART + SM_CHART_CPU, UI_DO_SELECT, key, 0.0, none);
+			DD_EXPECT_EQ_U64(t, 0, a->kept_point);
+			sm_keep_point(a, SM_CHART_CPU, key);
+			for (uint32_t i = 0; i < a->history[SM_CHART_CPU][SM_RANGE_MINUTE].count; ++i)
+			{
+				sm_point* p = &a->history[SM_CHART_CPU][SM_RANGE_MINUTE].points[i];
+				if (p->key == key)
+				{
+					p->reading.leaders.items[0].created += 1;
+				}
+			}
+			press(view, SM_ID_PEAK_PROCESS);
+			DD_EXPECT_EQ_U64(t, SM_TAB_PERFORMANCE, a->tab);
+		}
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
+static void test_process_details(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		ui_window* w = pf_window_ui(SM_WINDOW);
+		DD_EXPECT(t, pump_until(frame_drawn, NULL));
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_PROCESSES));
+		DD_EXPECT_EQ_U64(t, 0, sm_table_shown_count(&a->details));
+		DD_EXPECT(t, (a->main_view.details_empty.label.control.flags & UI_HIDDEN) == 0);
+		for (uint32_t id = SM_CMD_KILL_TREE; id <= SM_CMD_EFFICIENCY; ++id)
+		{
+			DD_EXPECT(t, !command_enabled(a, id));
+		}
+
+		choose_row(a, SM_ID_PROCESSES, &a->processes, 0);
+		DD_EXPECT_STR(t, "41001", detail(a, "PID"));
+		DD_EXPECT_STR(t, "FIXTURE\\user", detail(a, "User"));
+		DD_EXPECT_STR(t, "Fixture Software", detail(a, "Publisher"));
+		DD_EXPECT_STR(t, "Running", detail(a, "Status"));
+		DD_EXPECT_STR(t, "Normal", detail(a, "Priority"));
+		DD_EXPECT_STR(t, "12", detail(a, "Threads"));
+		DD_EXPECT(t, detail(a, "Command line").len != 0 && detail(a, "Services").len == 0);
+		DD_EXPECT(t, command_enabled(a, SM_CMD_COPY_PATH) && command_enabled(a, SM_CMD_COPY_COMMAND_LINE) &&
+		                 command_enabled(a, SM_CMD_SEARCH_ONLINE));
+		DD_EXPECT(t, command_enabled(a, SM_CMD_SUSPEND) && !command_enabled(a, SM_CMD_RESUME));
+		DD_EXPECT(t, (a->command_states[SM_CMD_PRIORITY_NORMAL - 1] & UI_COMMAND_CHECKED) != 0);
+
+		DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_SUSPEND, 0, UI_VIA_TEST));
+		DD_EXPECT_STR(t, "Suspended", detail(a, "Status"));
+		DD_EXPECT(t, !command_enabled(a, SM_CMD_SUSPEND) && command_enabled(a, SM_CMD_RESUME));
+		DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_RESUME, 0, UI_VIA_TEST));
+		DD_EXPECT_STR(t, "Running", detail(a, "Status"));
+
+		static const char* const priorities[] = {"Low", "Below normal", "Normal", "Above normal", "High"};
+		for (uint32_t i = 0; i < 5; ++i)
+		{
+			DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_PRIORITY_LOW + i, 0, UI_VIA_TEST));
+			DD_EXPECT_STR(t, priorities[i], detail(a, "Priority"));
+			DD_EXPECT(t, (a->command_states[SM_CMD_PRIORITY_LOW + i - 1] & UI_COMMAND_CHECKED) != 0);
+		}
+		DD_EXPECT(t, (a->command_states[SM_CMD_PRIORITY_NORMAL - 1] & UI_COMMAND_CHECKED) == 0);
+		if (sm_has_efficiency_mode())
+		{
+			DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_EFFICIENCY, 0, UI_VIA_TEST));
+			DD_EXPECT_STR(t, "On", detail(a, "Efficiency mode"));
+			DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_EFFICIENCY, 0, UI_VIA_TEST));
+			DD_EXPECT_STR(t, "Off", detail(a, "Efficiency mode"));
+		}
+
+		/* A child says what started it, and an unsigned program says so. */
+		choose_row(a, SM_ID_PROCESSES, &a->processes, 1);
+		DD_EXPECT(t, detail(a, "Started by").len != 0);
+		DD_EXPECT_STR(t, "Not signed", detail(a, "Publisher"));
+		choose_row(a, SM_ID_PROCESSES, &a->processes, 2);
+		DD_EXPECT_STR(t, "Fixture Service", detail(a, "Services"));
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
+/* Ending a tree asks first, naming how many go; Cancel ends none, and OK the process and what is under it. */
+static void test_kill_tree(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		ui_window* w = pf_window_ui(SM_WINDOW);
+		DD_EXPECT(t, pump_until(frame_drawn, NULL));
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_PROCESSES));
+		choose_row(a, SM_ID_PROCESSES, &a->processes, 0);
+
+		DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_KILL_TREE, 0, UI_VIA_TEST));
+		DD_EXPECT(t, a->dialog_open);
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_ASK_KILL_TREE, a->question.ask);
+		DD_EXPECT_OK(t, act(a->dialog_view.view.index, 0, UI_DO_DISMISS, 0, 0.0, dd_string_make(NULL, 0)));
+		DD_EXPECT(t, pump_until(dialog_closed, NULL));
+		DD_EXPECT_EQ_U64(t, 3, sm_table_shown_count(&a->processes));
+
+		DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_KILL_TREE, 0, UI_VIA_TEST));
+		send_key(PF_KEY_ENTER, 0);
+		DD_EXPECT(t, pump_until(dialog_closed, NULL));
+		if (DD_EXPECT_EQ_U64(t, 1, sm_table_shown_count(&a->processes)))
+		{
+			DD_EXPECT_EQ_U64(t, 41002, sm_table_shown_row(&a->processes, 0)->data.process.pid);
+		}
+		DD_EXPECT(t, !a->message_open);
+		DD_EXPECT_EQ_U64(t, 0, sm_table_shown_count(&a->details));
+		DD_EXPECT(t, !command_enabled(a, SM_CMD_KILL_TREE));
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
+/* Listening only leaves the one socket that waits; a connection, and its process's row, lead to the process; and the
+   list is taken afresh by itself. */
+static void test_network_tools(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		const uint32_t view = a->main_view.view.index;
+		const dd_string none = dd_string_make(NULL, 0);
+		DD_EXPECT(t, pump_until(frame_drawn, NULL));
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_NETWORK));
+		const size_t all = sm_table_shown_count(&a->network);
+		DD_EXPECT(t, !command_enabled(a, SM_CMD_GO_TO_PROCESS));
+
+		DD_EXPECT_OK(t, act(view, SM_ID_NETWORK_LISTENING, UI_DO_TOGGLE, 0, 1.0, none));
+		DD_EXPECT(t, a->listening_only);
+		DD_EXPECT_EQ_U64(t, 2, sm_table_shown_count(&a->network));
+		choose_row(a, SM_ID_NETWORK, &a->network, 1);
+		DD_EXPECT(t, !command_enabled(a, SM_CMD_GO_TO_PROCESS)); /* its process is not known */
+		DD_EXPECT_OK(t, act(view, SM_ID_NETWORK_LISTENING, UI_DO_TOGGLE, 0, 0.0, none));
+		DD_EXPECT_EQ_U64(t, all, sm_table_shown_count(&a->network));
+
+		for (size_t row = 0; row < 2; ++row)
+		{
+			DD_EXPECT_OK(t, select_tab(a, SM_TAB_NETWORK));
+			choose_row(a, SM_ID_NETWORK, &a->network, row);
+			DD_EXPECT(t, command_enabled(a, SM_CMD_GO_TO_PROCESS));
+			DD_EXPECT_OK(t, press(view, SM_ID_NETWORK_PROCESS));
+			DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_PROCESSES, a->tab);
+			const sm_row* process = sm_table_selected_row(&a->processes);
+			DD_EXPECT(t, process != NULL && process->data.process.pid == 41001);
+		}
+
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_NETWORK));
+		const uint64_t kept = sm_table_shown_row(&a->network, 1)->id;
+		choose_row(a, SM_ID_NETWORK, &a->network, 1);
+		a->network_samples = SM_NETWORK_SAMPLES - 1;
+		sm_take_sample(a);
+		DD_EXPECT_EQ_U64(t, 0, a->network_samples);
+		DD_EXPECT_EQ_U64(t, kept, a->network.selected);
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
+/* An agent's hidden window over the real computer neither measures it unasked nor clears it at all. */
+static void test_cleanup_is_refused_unseen(dd_test* t)
+{
+	if (!begin_as(t, false))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		DD_EXPECT(t, a->unseen);
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_CLEANUP));
+		DD_EXPECT(t, !a->cleanup.scanned && !a->cleanup.running);
+		a->cleanup.ticked[0] = true;
+		a->cleanup.known[0] = true;
+		a->cleanup.sizes[0].files = 1;
+		(void)sm_run_command(a, SM_CMD_CLEANUP_RUN, 0, 0);
+		DD_EXPECT(t, a->question.ask != (uint32_t)SM_ASK_CLEAN);
+		DD_EXPECT(t, !a->cleanup.running);
+		if (a->dialog_open)
+		{
+			DD_EXPECT_OK(t, act(a->dialog_view.view.index, 0, UI_DO_DISMISS, 0, 0.0, dd_string_make(NULL, 0)));
+			DD_EXPECT(t, pump_until(dialog_closed, NULL));
+		}
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
+/* What is kept comes back: every choice, a list's order and a column's width, and a device's look. The test's store is
+   in memory, so the user's is neither read nor written. */
+static void test_settings_come_back(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		ld_rect heading;
+		pf_placement place;
+		sm_lighting_state look = {0};
+		sm_lighting_state found = {0};
+		DD_EXPECT(t, pump_until(frame_drawn, NULL));
+		DD_EXPECT(t, !sm_keeps_settings(a));
+
+		/* An empty store gives what a first run has. */
+		DD_EXPECT_EQ_U64(t, SM_TAB_PERFORMANCE, sm_settings_load(a));
+		DD_EXPECT(t, a->range == SM_RANGE_MINUTE && !a->listening_only && !a->tray.wanted && !a->tray.shows_heat &&
+		                 !a->tray.alert_heat && !a->tray.alert_disk);
+		sm_settings_place(SM_WINDOW, &place);
+		DD_EXPECT(t, !place.valid);
+
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_PROCESSES));
+		if (header_bounds(t, SM_ID_PROCESSES, "Memory", &heading))
+		{
+			click((heading.left + heading.right) / 2, (heading.top + heading.bottom) / 2);
+		}
+		DD_EXPECT_EQ_I64(t, SM_PROCESS_MEMORY, a->processes.sort_column);
+		const bool ascending = a->processes.sort_ascending;
+		ui_table_column* name = process_name_column(a);
+		if (DD_EXPECT(t, name != NULL))
+		{
+			name->width = 333.0f;
+		}
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_NETWORK));
+		a->range = SM_RANGE_DAY;
+		a->listening_only = true;
+		a->tray = (sm_tray){.wanted = true, .shows_heat = true, .alert_heat = true, .alert_disk = true};
+		a->lighting_reactive = SM_REACTIVE_GPU_LOAD;
+		sm_settings_save(a);
+
+		a->range = SM_RANGE_MINUTE;
+		a->listening_only = false;
+		memset(&a->tray, 0, sizeof a->tray);
+		a->lighting_reactive = SM_REACTIVE_MANUAL;
+		sm_table_sort(&a->processes, (dd_string){0}, SM_PROCESS_NAME, !ascending);
+		if (name != NULL)
+		{
+			name->width = 90.0f;
+		}
+		DD_EXPECT_EQ_U64(t, SM_TAB_NETWORK, sm_settings_load(a));
+		sm_views_load_lists(a, pf_settings());
+		DD_EXPECT_EQ_U64(t, SM_RANGE_DAY, a->range);
+		DD_EXPECT(t, a->listening_only && a->tray.wanted && a->tray.shows_heat && a->tray.alert_heat &&
+		                 a->tray.alert_disk);
+		DD_EXPECT_EQ_U64(t, UI_CHECK_ON, a->main_view.network_listening.value);
+		DD_EXPECT_EQ_U64(t, SM_REACTIVE_GPU_LOAD, a->lighting_reactive);
+		DD_EXPECT_EQ_I64(t, SM_PROCESS_MEMORY, a->processes.sort_column);
+		DD_EXPECT(t, a->processes.sort_ascending == ascending);
+		DD_EXPECT_NEAR(t, 333.0, (double)process_name_column(a)->width, 0.5);
+
+		/* The place is one a window may be opened at again; the other window's is its own. */
+		sm_settings_save_place(SM_WINDOW);
+		sm_settings_place(SM_WINDOW, &place);
+		DD_EXPECT(t, place.valid && place.bounds.right > place.bounds.left && place.bounds.bottom > place.bounds.top);
+		sm_settings_place(SM_COMPACT_WINDOW, &place);
+		DD_EXPECT(t, !place.valid);
+
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_LIGHTING));
+		if (DD_EXPECT(t, sm_table_shown_count(&a->lighting) >= 2))
+		{
+			const sm_lighting_device* device = &sm_table_shown_row(&a->lighting, 0)->data.lighting;
+			look = a->lighting_draft;
+			look.color = (sm_rgb_color){.r = 1, .g = 2, .b = 3};
+			look.speed = 4;
+			DD_EXPECT(t, !sm_settings_load_lighting(device, &found));
+			sm_settings_save_lighting(device, &look);
+			DD_EXPECT(t, sm_settings_load_lighting(device, &found));
+			DD_EXPECT(t, found.mode == look.mode && found.color.r == 1 && found.color.g == 2 && found.color.b == 3 &&
+			                 found.speed == 4 && found.brightness == look.brightness);
+			DD_EXPECT(t, !sm_settings_load_lighting(&sm_table_shown_row(&a->lighting, 1)->data.lighting, &found));
+		}
+		/* The run's own choices again, which its end acts on. */
+		memset(&a->tray, 0, sizeof a->tray);
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
+/* A store another version or a hand has written holds nothing that can be out of range. */
+static void test_settings_refuse_nonsense(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		sys_settings* s = pf_settings();
+		DD_EXPECT(t, pump_until(frame_drawn, NULL));
+		const float width = process_name_column(a) != NULL ? process_name_column(a)->width : 0.0f;
+		(void)sys_settings_set_u32(s, dd_string_cstr("view"), dd_string_cstr("tab"), 99);
+		(void)sys_settings_set_u32(s, dd_string_cstr("view"), dd_string_cstr("range"), SM_RANGES);
+		(void)sys_settings_set_i32(s, dd_string_cstr("lists"), dd_string_cstr("processes_sort_0"), 999);
+		(void)sys_settings_set_u32(s, dd_string_cstr("lists"), dd_string_cstr("processes_width_0"), 4000000);
+		(void)sys_settings_set_i32(s, dd_string_cstr("window"), dd_string_cstr("left"), 100);
+		(void)sys_settings_set_i32(s, dd_string_cstr("window"), dd_string_cstr("top"), 0);
+		(void)sys_settings_set_i32(s, dd_string_cstr("window"), dd_string_cstr("right"), 50);
+		(void)sys_settings_set_i32(s, dd_string_cstr("window"), dd_string_cstr("bottom"), 10);
+		DD_EXPECT_EQ_U64(t, SM_TAB_PERFORMANCE, sm_settings_load(a));
+		DD_EXPECT_EQ_U64(t, SM_RANGE_MINUTE, a->range);
+		const int32_t sorted = a->processes.sort_column;
+		sm_views_load_lists(a, s);
+		DD_EXPECT_EQ_I64(t, sorted, a->processes.sort_column);
+		if (process_name_column(a) != NULL)
+		{
+			DD_EXPECT_NEAR(t, (double)width, (double)process_name_column(a)->width, 0.0);
+		}
+		pf_placement place;
+		sm_settings_place(SM_WINDOW, &place);
+		DD_EXPECT(t, !place.valid);
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
+static bool compact_drawn(sm_app* a, const void* ctx)
+{
+	pf_window_info info;
+	(void)a;
+	(void)ctx;
+	return pf_window_get(SM_COMPACT_WINDOW, &info) == DD_OK && info.frames > 0;
+}
+
+static bool menu_opened(sm_app* a, const void* ctx)
+{
+	(void)a;
+	return open_menu_commands(*(dd_test* const*)ctx) != 0;
+}
+
+static bool compact_gone(sm_app* a, const void* ctx)
+{
+	(void)ctx;
+	return !a->compact_open && !pf_window_exists(SM_COMPACT_WINDOW);
+}
+
+/* The compact view shows the four charts and their values, follows the samples, and closes by its command, by Show
+   SysMate, and with the main window. */
+static void test_compact_view(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		ui_window* w = pf_window_ui(SM_WINDOW);
+		const sm_compact_view* v = &a->compact_view;
+		DD_EXPECT(t, pump_until(frame_drawn, NULL));
+		DD_EXPECT(t, !a->compact_open);
+		send_key('M', PF_MOD_CTRL);
+		DD_EXPECT(t, a->compact_open && pump_until(compact_drawn, NULL));
+		DD_EXPECT(t, (a->command_states[SM_CMD_VIEW_COMPACT - 1] & UI_COMMAND_CHECKED) != 0);
+		if (a->compact_open)
+		{
+			static const uint32_t charts[SM_COMPACT_CARDS] = {SM_CHART_CPU, SM_CHART_MEMORY, SM_CHART_GPU,
+			                                                  SM_CHART_NETWORK};
+			const ui_snapshot* snap = NULL;
+			dd_pack pack = dd_pack_alloc(t->alloc);
+			sm_take_sample(a);
+			if (DD_EXPECT_OK(t, ui_window_snapshot(pf_window_ui(SM_COMPACT_WINDOW), &pack, &snap)))
+			{
+				for (size_t i = 0; i < SM_COMPACT_CARDS; ++i)
+				{
+					const ui_snapshot_node* value = find_node(snap, v->view.index, SM_ID_CARD_VALUE + charts[i]);
+					const ui_snapshot_node* chart = find_node(snap, v->view.index, SM_ID_CARD_CHART + charts[i]);
+					if (DD_EXPECT(t, value != NULL && chart != NULL))
+					{
+						DD_EXPECT_STR(t, a->main_view.cards[charts[i]].value_text,
+						              ui_snapshot_string(snap, value->name));
+						DD_EXPECT(t, value->width > 0 && chart->width > 100 && chart->height >= 20);
+						DD_EXPECT(t, value->x + value->width <= 240 * 4 && chart->y > value->y);
+					}
+				}
+				dd_block_free(&snap->block, t->alloc);
+			}
+
+			/* The commands that would act on a list out of sight do nothing here. */
+			const sm_tab tab = a->tab;
+			send_key_to(SM_COMPACT_WINDOW, '1' + SM_TAB_NETWORK, PF_MOD_CTRL);
+			DD_EXPECT(t, a->compact_open);
+			DD_EXPECT_EQ_U64(t, tab, a->tab);
+			send_key_to(SM_COMPACT_WINDOW, 'M', PF_MOD_CTRL);
+			DD_EXPECT(t, pump_until(compact_gone, NULL));
+			DD_EXPECT(t, (a->command_states[SM_CMD_VIEW_COMPACT - 1] & UI_COMMAND_CHECKED) == 0);
+			DD_EXPECT(t, pf_window_exists(SM_WINDOW));
+
+			DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_VIEW_COMPACT, 0, UI_VIA_TEST));
+			DD_EXPECT(t, a->compact_open);
+			DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_RESTORE, 0, UI_VIA_TEST));
+			DD_EXPECT(t, pump_until(compact_gone, NULL));
+
+			/* The tray's menu waits for the main window to come back. */
+			{
+				uint8_t bytes[12] = {(uint8_t)PF_TRAY_MENU};
+				DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_VIEW_COMPACT, 0, UI_VIA_TEST));
+				DD_EXPECT(t, a->compact_open);
+				DD_EXPECT_OK(t, pf_post(&a->main_view.view, SM_POST_TRAY, a->main_view.view.generation,
+				                        dd_view_u8_make(bytes, sizeof bytes)));
+				DD_EXPECT(t, pump_until(compact_gone, NULL));
+				DD_EXPECT(t, pump_until(menu_opened, &t) && !a->tray.menu_waits);
+				send_key(PF_KEY_ESCAPE, 0);
+				DD_EXPECT_EQ_U64(t, 0, open_menu_commands(t));
+			}
+
+			/* Left open: the main window's end takes it along. */
+			DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_VIEW_COMPACT, 0, UI_VIA_TEST));
+			DD_EXPECT(t, a->compact_open);
+			DD_EXPECT_OK(t, pf_window_close(SM_WINDOW));
+			DD_EXPECT(t, pump_until(compact_gone, NULL));
+		}
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
+static size_t inked(const uint8_t* pixels, uint8_t blue, uint8_t green, uint8_t red)
+{
+	size_t n = 0;
+	for (size_t i = 0; i < (size_t)SM_TRAY_SIZE * SM_TRAY_SIZE; ++i)
+	{
+		const uint8_t* p = pixels + i * 4;
+		n += p[0] == blue && p[1] == green && p[2] == red ? 1u : 0u;
+	}
+	return n;
+}
+
+/* The icon's number: its digits' own pixels, and its colour by how high it is. */
+static void test_tray_icon_drawn(dd_test* t)
+{
+	static uint8_t p[SM_TRAY_SIZE * SM_TRAY_SIZE * 4];
+	const size_t square = 16; /* one of a digit's pixels, 4 by 4 */
+	sm_tray_draw(1, true, false, p);
+	DD_EXPECT_EQ_U64(t, 8 * square, inked(p, 0xFF, 0xFF, 0xFF));
+	DD_EXPECT_EQ_U64(t, 255, p[3]);
+	sm_tray_draw(74, true, false, p);
+	DD_EXPECT_EQ_U64(t, (7 + 9) * square, inked(p, 0xFF, 0xFF, 0xFF));
+	sm_tray_draw(75, true, false, p);
+	DD_EXPECT_EQ_U64(t, (7 + 11) * square, inked(p, 0x30, 0xB4, 0xFF));
+	sm_tray_draw(90, true, false, p);
+	DD_EXPECT_EQ_U64(t, (12 + 12) * square, inked(p, 0x50, 0x60, 0xFF));
+	/* Three digits are narrower: 3 by 4. */
+	sm_tray_draw(100, true, false, p);
+	DD_EXPECT_EQ_U64(t, (8 + 12 + 12) * 12, inked(p, 0x50, 0x60, 0xFF));
+	/* A temperature is hot where the alert is. */
+	sm_tray_draw(84, true, true, p);
+	DD_EXPECT(t, inked(p, 0x30, 0xB4, 0xFF) != 0);
+	sm_tray_draw(85, true, true, p);
+	DD_EXPECT(t, inked(p, 0x50, 0x60, 0xFF) != 0);
+	/* No reading is two dashes, whatever the value. */
+	sm_tray_draw(99, false, true, p);
+	DD_EXPECT_EQ_U64(t, 6 * square, inked(p, 0xFF, 0xFF, 0xFF));
+}
+
+static bool checked(const sm_app* a, uint32_t command)
+{
+	return (a->command_states[command - 1] & UI_COMMAND_CHECKED) != 0;
+}
+
+/* The options, and the alerts they turn on, from samples made up here. No icon is ever put on the tray by a run nobody
+   sees, so nothing is sent. */
+static void test_tray_options_and_alerts(dd_test* t)
+{
+	const uint64_t second = UINT64_C(1000000000);
+	if (!begin(t))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		ui_window* w = pf_window_ui(SM_WINDOW);
+		char tip[128];
+		DD_EXPECT(t, pump_until(frame_drawn, NULL));
+		DD_EXPECT(t, !command_enabled(a, SM_CMD_HIDE) && !command_enabled(a, SM_CMD_TRAY_CPU));
+		DD_EXPECT_EQ_U64(t, sm_has_tray(), command_enabled(a, SM_CMD_TRAY));
+		if (sm_has_tray())
+		{
+			DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_TRAY, 0, UI_VIA_TEST));
+			DD_EXPECT(t, a->tray.wanted && checked(a, SM_CMD_TRAY) && !a->tray.installed);
+			DD_EXPECT(t, checked(a, SM_CMD_TRAY_CPU) && !checked(a, SM_CMD_TRAY_HEAT));
+			DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_TRAY_HEAT, 0, UI_VIA_TEST));
+			DD_EXPECT(t, a->tray.shows_heat && !checked(a, SM_CMD_TRAY_CPU) && checked(a, SM_CMD_TRAY_HEAT));
+			DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_TRAY_CPU, 0, UI_VIA_TEST));
+			DD_EXPECT(t, !a->tray.shows_heat);
+			DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_TRAY, 0, UI_VIA_TEST));
+			DD_EXPECT(t, !a->tray.wanted && !checked(a, SM_CMD_TRAY));
+		}
+		if (sm_has_tray() && sm_has_alerts())
+		{
+			/* An alert needs the icon, and goes with it. */
+			DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_ALERT_HEAT, 0, UI_VIA_TEST));
+			DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_ALERT_DISK, 0, UI_VIA_TEST));
+			DD_EXPECT(t, checked(a, SM_CMD_ALERT_HEAT) && checked(a, SM_CMD_ALERT_DISK) && checked(a, SM_CMD_TRAY));
+			DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_TRAY, 0, UI_VIA_TEST));
+			DD_EXPECT(t, !a->tray.alert_heat && !a->tray.alert_disk && !checked(a, SM_CMD_ALERT_DISK));
+		}
+
+		a->sample.gpu_temperature_c = 86.0;
+		a->sample.disk_total_bytes = UINT64_C(500) << 30;
+		a->sample.disk_free_bytes = UINT64_C(9) << 30;
+		DD_EXPECT_EQ_U64(t, 0, sm_check_alerts(a, 0)); /* neither is asked for */
+		a->tray.alert_heat = true;
+		a->tray.alert_disk = true;
+		DD_EXPECT_EQ_U64(t, SM_ALERT_DISK, sm_check_alerts(a, second));
+		DD_EXPECT_EQ_U64(t, 0, sm_check_alerts(a, 30 * second));
+		DD_EXPECT_EQ_U64(t, SM_ALERT_HEAT, sm_check_alerts(a, 31 * second));
+		DD_EXPECT_EQ_U64(t, 0, sm_check_alerts(a, 90 * second));
+		a->sample.disk_free_bytes = (UINT64_C(10) << 30) + 1;
+		DD_EXPECT_EQ_U64(t, 0, sm_check_alerts(a, 91 * second));
+		a->sample.disk_free_bytes = UINT64_C(9) << 30;
+		DD_EXPECT_EQ_U64(t, 0, sm_check_alerts(a, 92 * second)); /* it never got clear */
+		a->sample.disk_free_bytes = UINT64_C(12) << 30;
+		DD_EXPECT_EQ_U64(t, 0, sm_check_alerts(a, 93 * second));
+		a->sample.disk_free_bytes = UINT64_C(9) << 30;
+		DD_EXPECT_EQ_U64(t, SM_ALERT_DISK, sm_check_alerts(a, 94 * second));
+
+		a->sample.cpu_percent = 12.4;
+		a->sample.memory_load = 51;
+		a->sample.gpu_available = true;
+		a->sample.gpu_percent = 30.0;
+		sm_tray_tip(a, tip, sizeof tip);
+		DD_EXPECT_STR(t,
+		              "CPU 12%\nMemory 51%\nGPU 30%, 86 \xC2\xB0"
+		              "C\n9.0 GB free",
+		              dd_string_cstr(tip));
+		a->sample.gpu_available = false;
+		a->sample.gpu_temperature_c = 0.0;
+		sm_tray_tip(a, tip, sizeof tip);
+		DD_EXPECT_STR(t, "CPU 12%\nMemory 51%\n9.0 GB free", dd_string_cstr(tip));
+		memset(&a->tray, 0, sizeof a->tray);
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
+static bool holds(dd_string text, const char* part)
+{
+	const size_t len = strlen(part);
+	for (size_t i = 0; i + len <= text.len; ++i)
+	{
+		if (memcmp(text.p + i, part, len) == 0)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+static size_t lines_of(dd_string text)
+{
+	size_t n = 0;
+	for (size_t i = 0; i < text.len; ++i)
+	{
+		n += text.p[i] == '\n' ? 1u : 0u;
+	}
+	return n;
+}
+
+/* Every list as CSV, the filter's rows only, and the snapshot, which leaves out what may be private; and the files. */
+static void test_export(dd_test* t)
+{
+	static const sm_tab lists[] = {SM_TAB_PROCESSES, SM_TAB_NETWORK, SM_TAB_WINDOWS,
+	                               SM_TAB_LIGHTING,  SM_TAB_STARTUP, SM_TAB_CLEANUP};
+	if (!begin(t))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		const uint32_t view = a->main_view.view.index;
+		const dd_arena_mark mark = dd_arena_save(&a->scratch);
+		dd_string text;
+		DD_EXPECT(t, pump_until(frame_drawn, NULL));
+		DD_EXPECT(t, !command_enabled(a, SM_CMD_EXPORT_LIST) && !command_enabled(a, SM_CMD_EXPORT_SNAPSHOT));
+		DD_EXPECT_EQ_U64(t, 0, sm_list_csv(a, &a->scratch).len);
+		for (size_t i = 0; i < sizeof lists / sizeof lists[0]; ++i)
+		{
+			DD_EXPECT_OK(t, select_tab(a, lists[i]));
+			text = sm_list_csv(a, &a->scratch);
+			/* A child window starts under a closed row. */
+			const size_t hidden = lists[i] == SM_TAB_WINDOWS ? 1 : 0;
+			DD_EXPECT_EQ_U64(t, sm_table_shown_count(sm_tab_table(a, a->tab)) - hidden + 1, lines_of(text));
+			DD_EXPECT(t, holds(text, "\xEF\xBB\xBF") && sm_views_columns(lists[i]) >= 2);
+		}
+
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_STARTUP));
+		DD_EXPECT_OK(t, act(view, SM_ID_STARTUP_FILTER, UI_DO_SET_TEXT, 0, 0.0, dd_string_cstr("zeta")));
+		text = sm_list_csv(a, &a->scratch);
+		DD_EXPECT_EQ_U64(t, 2, lines_of(text));
+		DD_EXPECT(t, holds(text, "Enabled"));
+
+		/* What is under a closed row is out of view, and out of the file. */
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_PROCESSES));
+		const uint64_t parent = sm_table_shown_row(&a->processes, 0)->id;
+		const size_t open_lines = lines_of(sm_list_csv(a, &a->scratch));
+		DD_EXPECT_OK(t, act(view, SM_ID_PROCESSES, UI_DO_COLLAPSE, parent, 0.0, dd_string_make(NULL, 0)));
+		DD_EXPECT_EQ_U64(t, open_lines - 1, lines_of(sm_list_csv(a, &a->scratch)));
+		DD_EXPECT_OK(t, act(view, SM_ID_PROCESSES, UI_DO_EXPAND, parent, 0.0, dd_string_make(NULL, 0)));
+
+		/* Away from Processes, a process's CPU and disk use come from the last sample. */
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_STARTUP));
+		{
+			sm_table listing = {0};
+			sm_table_begin(&listing, a->alloc);
+			sm_take_sample(a);
+			sm_take_sample(a);
+			DD_EXPECT(t, sm_read_listing(a, SM_LIST_PROCESSES, 0, &listing));
+			sm_add_usage(a, &listing);
+			for (size_t i = 0; i < listing.rows.count; ++i)
+			{
+				const sm_row* row = (const sm_row*)(const void*)listing.rows.items + i;
+				DD_EXPECT(t, row->usage.cpu_percent >= 0.0 && row->usage.bytes_per_second >= 0.0);
+				DD_EXPECT(t, holds(row->cells[SM_PROCESS_CPU], "%"));
+			}
+			sm_table_free(&listing);
+		}
+
+		text = sm_snapshot_text(a, &a->scratch);
+		DD_EXPECT(t, holds(text, "\r\nPerformance\r\n") && holds(text, "\r\nCPU: ") && holds(text, "\r\nStartup\r\n") &&
+		                 holds(text, "\r\nProcesses\r\n") && holds(text, "\r\nNetwork\r\n"));
+		DD_EXPECT(t, holds(text, "41001") && holds(text, "41002"));
+		DD_EXPECT(t, !holds(text, "Command line"));
+
+		for (int snapshot = 0; snapshot < 2; ++snapshot)
+		{
+			static uint8_t storage[1024];
+			static uint8_t path[1200];
+			static uint8_t head[3];
+			dd_string temp = {0};
+			sys_file file;
+			size_t done = 0;
+			if (!DD_EXPECT_OK(t,
+			                  sys_folder_path(SYS_FOLDER_TEMP, dd_slice_u8_make(storage, sizeof storage), &temp, NULL)))
+			{
+				break;
+			}
+			const int n = snprintf((char*)path, sizeof path, "%.*s/sys-mate-export-%u.txt", (int)temp.len,
+			                       (const char*)temp.p, (unsigned)sys_process_id());
+			const dd_string at = dd_string_make(path, (size_t)n);
+			DD_EXPECT_OK(t, sm_export_to(a, snapshot != 0, at));
+			if (DD_EXPECT_OK(t,
+			                 sys_file_open(at,
+			                               (sys_open_mode){.access = SYS_ACCESS_READ, .disposition = SYS_OPEN_EXISTING},
+			                               &file, NULL)))
+			{
+				DD_EXPECT_OK(t, sys_file_read_at(&file, 0, dd_slice_u8_make(head, sizeof head), &done, NULL));
+				DD_EXPECT_EQ_U64(t, 3, done);
+				DD_EXPECT(t, (head[0] == 0xEF) == (snapshot == 0));
+				sys_file_close(&file);
+			}
+			DD_EXPECT_OK(t, sys_path_delete(at, NULL));
+			/* A place that cannot be written says so. */
+			DD_EXPECT(t, sm_export_to(a, snapshot != 0, dd_string_cstr("")) != DD_OK);
+		}
+		dd_arena_restore(&a->scratch, mark);
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
 static const dd_test_case ui_cases[] = {
+	{"settings_come_back", test_settings_come_back},
+	{"settings_refuse_nonsense", test_settings_refuse_nonsense},
+	{"compact_view", test_compact_view},
+	{"tray_icon_drawn", test_tray_icon_drawn},
+	{"tray_options_and_alerts", test_tray_options_and_alerts},
+	{"export", test_export},
 	{"offscreen_startup_and_snapshot", test_offscreen_startup_and_snapshot},
 	{"cpu_rendering", test_cpu_rendering},
 	{"tabs_and_commands", test_tabs_and_commands},
@@ -1592,6 +2529,13 @@ static const dd_test_case ui_cases[] = {
 	{"links_between_processes_and_windows", test_links_between_processes_and_windows},
 	{"pick_window", test_pick_window},
 	{"lighting_tab_and_sync", test_lighting_tab_and_sync},
+	{"startup_tab", test_startup_tab},
+	{"cleanup_tab", test_cleanup_tab},
+	{"cleanup_is_refused_unseen", test_cleanup_is_refused_unseen},
+	{"process_details", test_process_details},
+	{"kill_tree", test_kill_tree},
+	{"network_tools", test_network_tools},
+	{"performance_peaks", test_performance_peaks},
 	{"window_resize_and_close", test_window_resize_and_close},
 };
 

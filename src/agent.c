@@ -13,8 +13,8 @@
 #include <stdio.h>
 #include <string.h>
 
-static const char* const tab_names[SM_TAB_COUNT] = {"Performance", "Processes", "Network",
-                                                    "Windows",     "Lighting",  "About"};
+static const char* const tab_names[SM_TAB_COUNT] = {"Performance", "Processes", "Network", "Windows",
+                                                    "Lighting",    "Startup",   "Cleanup", "About"};
 static const char* const chart_names[SM_CHARTS] = {"CPU", "Memory", "Disk", "Network", "GPU", "GPU Temp"};
 
 static dd_string cstr(const char* s)
@@ -1205,23 +1205,6 @@ static void run_lighting_set(void* ctx, ui_agent_call* call)
 }
 /* ---- What the window shows ------------------------------------------------------------------------------------- */
 
-/* Whether a tree's shown row is in view: no closed row above it. hide_below carries the walk through the rows in
-   order - the depth below which rows hide, UINT32_MAX for none. A table that is not a tree's has every row in view. */
-static bool in_view(sm_app* a, const sm_table* t, const sm_row* row, uint32_t* hide_below)
-{
-	const sm_expansion* set = t->tree ? sm_tree_of(a, t) : NULL;
-	if (set == NULL || row == NULL)
-	{
-		return row != NULL;
-	}
-	if (*hide_below != UINT32_MAX && row->depth > *hide_below)
-	{
-		return false;
-	}
-	*hide_below = sm_expansion_is_open(set, row->id) ? UINT32_MAX : row->depth;
-	return true;
-}
-
 /* Two spaces a level, as deep as 16 levels. */
 static void add_indent(ld_string_buf* text, uint32_t depth)
 {
@@ -1311,7 +1294,7 @@ static void view(void* ctx, ui_agent_out* out, size_t listed)
 		size_t said = 0;
 		for (i = 0; i < count; ++i)
 		{
-			rows += in_view(a, t, sm_table_shown_row(t, i), &hide_below) ? 1u : 0u;
+			rows += sm_row_in_view(a, t, sm_table_shown_row(t, i), &hide_below) ? 1u : 0u;
 		}
 		txt_json_writer_member_text(out->json, cstr("filter"), filter);
 		txt_json_writer_member_integer(out->json, cstr("rows"), (int64_t)rows);
@@ -1336,7 +1319,7 @@ static void view(void* ctx, ui_agent_out* out, size_t listed)
 		{
 			const sm_row* shown = sm_table_shown_row(t, i);
 			dd_string row;
-			if (!in_view(a, t, shown, &hide_below))
+			if (!sm_row_in_view(a, t, shown, &hide_below))
 			{
 				continue;
 			}

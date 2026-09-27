@@ -1,3 +1,8 @@
+/* localtime_r is POSIX, which -std=c17 hides. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include "native_internal.h"
 
 #include "libdesktop/sys/launch.h"
@@ -5,6 +10,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 void sm_record_gpu_temperature(sm_sample* sample, const double celsius)
 {
@@ -14,6 +20,73 @@ void sm_record_gpu_temperature(sm_sample* sample, const double celsius)
 		sample->gpu_temperature_c = celsius;
 	}
 }
+
+/* ---- A process's details, on Linux and macOS --------------------------------------------------------------------- */
+
+#ifndef _WIN32
+bool sm_priority_to_nice(const sm_priority priority, int* nice_value)
+{
+	switch (priority)
+	{
+	case SM_PRIORITY_LOW: *nice_value = 19; return true;
+	case SM_PRIORITY_BELOW_NORMAL: *nice_value = 10; return true;
+	case SM_PRIORITY_NORMAL: *nice_value = 0; return true;
+	case SM_PRIORITY_ABOVE_NORMAL: *nice_value = -5; return true;
+	case SM_PRIORITY_HIGH: *nice_value = -10; return true;
+	case SM_PRIORITY_UNKNOWN:
+	case SM_PRIORITY_REALTIME: break;
+	}
+	return false;
+}
+
+sm_priority sm_priority_of_nice(const int nice_value)
+{
+	return nice_value >= 15   ? SM_PRIORITY_LOW
+	       : nice_value > 0   ? SM_PRIORITY_BELOW_NORMAL
+	       : nice_value == 0  ? SM_PRIORITY_NORMAL
+	       : nice_value > -10 ? SM_PRIORITY_ABOVE_NORMAL
+	                          : SM_PRIORITY_HIGH;
+}
+
+dd_string sm_local_time_text(const int64_t seconds, dd_arena* arena)
+{
+	const time_t time = (time_t)seconds;
+	struct tm local;
+	char text[64];
+	if (localtime_r(&time, &local) == NULL || strftime(text, sizeof text, "%Y-%m-%d %H:%M:%S", &local) == 0)
+	{
+		return dd_string_make(NULL, 0);
+	}
+	return sm_text(arena, text);
+}
+
+dd_string sm_join_arguments(dd_string text, dd_arena* arena)
+{
+	while (text.len != 0 && text.p[text.len - 1] == 0)
+	{
+		--text.len;
+	}
+	const dd_slice_u8 out = dd_arena_bytes(arena, text.len);
+	for (size_t i = 0; i < out.len; ++i)
+	{
+		out.p[i] = text.p[i] != 0 ? text.p[i] : (uint8_t)' ';
+	}
+	return dd_string_make(out.p, out.len);
+}
+
+bool sm_has_efficiency_mode(void)
+{
+	return false;
+}
+
+const char* sm_set_process_efficiency(const sm_process* process, const bool on, const dd_allocator* alloc)
+{
+	(void)process;
+	(void)on;
+	(void)alloc;
+	return "Efficiency mode is a Windows feature.";
+}
+#endif
 
 /* ---- The process order -------------------------------------------------------------------------------------------- */
 
@@ -226,6 +299,23 @@ dd_status sm_processes_open(sm_cursor* it, const bool usage, const dd_allocator*
 		sort_processes(list.p, list.len, &it->arena);
 	}
 	return cursor_taken(it, status, list.p, list.len, err);
+}
+
+dd_status sm_loads_open(sm_cursor* it, const dd_allocator* alloc, dd_error* err)
+{
+	sm_process_slice list = {0};
+	dd_status status = cursor_begin(it, SM_LIST_PROCESSES, alloc, err);
+	if (status != DD_OK)
+	{
+		return status;
+	}
+	status = sm_snapshot_loads(&it->arena, &list);
+	return cursor_taken(it, status, list.p, list.len, err);
+}
+
+uint8_t sm_whole_percent(const double percent)
+{
+	return percent >= 100.0 ? 100 : percent > 0.0 ? (uint8_t)(percent + 0.5) : 0;
 }
 
 #ifndef _WIN32
@@ -1035,7 +1125,7 @@ void sm_xenta_build_lighting_report(const sm_lighting_state* state, const uint8_
 		out[1] = (uint8_t)SM_XENTA_LIGHT_REPORT_SIZE;
 	}
 
-	out[3] = high_nibble_mode ? (uint8_t)((mode_code << 4) & 0xF0u) : (uint8_t)(mode_code & 0x0Fu);
+	out[3] = (uint8_t)(high_nibble_mode ? (mode_code << 4) & 0xF0u : mode_code & 0x0Fu);
 	/* Preserve deep-sleep nibbles in the upper halves of bytes 4 and 5. */
 	out[4] = (uint8_t)((out[4] & 0xF0u) | (speed_val & 0x0Fu));
 	out[5] = (uint8_t)((out[5] & 0xF0u) | (bright_val & 0x0Fu));
@@ -1082,4 +1172,130 @@ bool sm_xenta_decode_lighting_report(const uint8_t* report, const size_t len, co
 	out->direction = 0;
 	out->random_color = false;
 	return true;
+}
+
+/* ---- Desktop entries --------------------------------------------------------------------------------------------- */
+
+/* The next line of text from *at, without its end: false past the last. */
+static bool entry_line(const dd_string text, size_t* at, dd_string* line)
+{
+	const size_t start = *at;
+	size_t end = start;
+	if (start >= text.len)
+	{
+		return false;
+	}
+	while (end < text.len && text.p[end] != '\n')
+	{
+		++end;
+	}
+	*at = end < text.len ? end + 1 : end;
+	if (end > start && text.p[end - 1] == '\r')
+	{
+		--end;
+	}
+	*line = dd_string_make(text.p + start, end - start);
+	return true;
+}
+
+static dd_string entry_trimmed(dd_string s)
+{
+	while (s.len != 0 && (s.p[0] == ' ' || s.p[0] == '\t'))
+	{
+		s = dd_string_make(s.p + 1, s.len - 1);
+	}
+	while (s.len != 0 && (s.p[s.len - 1] == ' ' || s.p[s.len - 1] == '\t'))
+	{
+		--s.len;
+	}
+	return s;
+}
+
+static bool entry_key(const dd_string line, const dd_string key, dd_string* value)
+{
+	size_t i = 0;
+	while (i < line.len && line.p[i] != '=')
+	{
+		++i;
+	}
+	if (i == line.len || !dd_string_eq(entry_trimmed(dd_string_make(line.p, i)), key))
+	{
+		return false;
+	}
+	*value = entry_trimmed(dd_string_make(line.p + i + 1, line.len - i - 1));
+	return true;
+}
+
+/* Whether a line opens a group, and if so whether it is the one that describes the program. */
+static bool entry_group(const dd_string line, bool* main)
+{
+	const dd_string trimmed = entry_trimmed(line);
+	if (trimmed.len == 0 || trimmed.p[0] != '[')
+	{
+		return false;
+	}
+	*main = dd_string_eq(trimmed, dd_string_cstr("[Desktop Entry]"));
+	return true;
+}
+
+dd_string sm_desktop_entry_value(const dd_string text, const dd_string key)
+{
+	dd_string line;
+	dd_string value;
+	size_t at = 0;
+	bool main = false;
+	while (entry_line(text, &at, &line))
+	{
+		if (!entry_group(line, &main) && main && entry_key(line, key, &value))
+		{
+			return value;
+		}
+	}
+	return dd_string_make(NULL, 0);
+}
+
+static size_t entry_put(uint8_t* out, const size_t len, const dd_string line)
+{
+	if (line.len != 0)
+	{
+		memcpy(out + len, line.p, line.len);
+	}
+	out[len + line.len] = '\n';
+	return len + line.len + 1;
+}
+
+dd_string sm_desktop_entry_enable(dd_arena* arena, const dd_string text, const bool enabled)
+{
+	const dd_string hidden = dd_string_cstr("Hidden");
+	const dd_string gnome = dd_string_cstr("X-GNOME-Autostart-enabled");
+	const dd_string on = dd_string_cstr(enabled ? "Hidden=false" : "Hidden=true");
+	const dd_string gnome_on = dd_string_cstr(enabled ? "X-GNOME-Autostart-enabled=true"
+	                                                  : "X-GNOME-Autostart-enabled=false");
+	const dd_slice_u8 out = dd_arena_bytes(arena, text.len + on.len + gnome_on.len + 3);
+	dd_string line;
+	dd_string value;
+	size_t at = 0;
+	size_t len = 0;
+	bool main = false;
+	bool set = false;
+	if (out.len == 0)
+	{
+		return dd_string_make(NULL, 0);
+	}
+	while (entry_line(text, &at, &line))
+	{
+		const bool group = entry_group(line, &main);
+		if (!group && main && (entry_key(line, hidden, &value) || entry_key(line, gnome, &value)))
+		{
+			continue;
+		}
+		len = entry_put(out.p, len, line);
+		if (group && main && !set)
+		{
+			len = entry_put(out.p, len, on);
+			len = entry_put(out.p, len, gnome_on);
+			set = true;
+		}
+	}
+	return set ? dd_string_make(out.p, len) : dd_string_make(NULL, 0);
 }

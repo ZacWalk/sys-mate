@@ -30,10 +30,39 @@ dropped, and it reports a failure as the device's status text. A request is refu
 not running or its eight slots are all in use. LampArray changes go through Windows' own lighting API, which
 `sm_win_lamp_poll` drains.
 
+## Cleanup
+
+Measuring and clearing take as long as the disk does, so one background worker does both, one pass at a time. The UI
+thread sets what the pass reads before posting it and changes none of it until the pass ends. The worker writes a
+place's results and then sets its `job_done` atomically, and sets `job_ended` last; the UI thread reads a result only
+after its flag. Cancel and closing the window stop the pass between files.
+
+One engine deletes for every system, and each system adds only a table of places. These rules keep it from deleting
+what it should not:
+
+- A place's own folders stay; only what they hold goes.
+- Links are never followed. Only the trash has its own links deleted. A folder is checked again just before it is
+  entered, since it may have become a link after it was listed.
+- A file is kept until both its created and modified times are older than the place's age limit.
+- A folder that holds the home folder, one of the user's own folders or the Windows folder is refused, whatever the
+  environment variables say. Where a variable alone names the folder, its path must also include `Temp` or `Tmp`.
+- If the home folder cannot be found, or the paths cannot be compared, the folder is refused.
+
+Windows empties the Recycle Bin through its own calls, so none of this applies to it.
+
+## Process identity
+
+Finding who runs a process may ask a directory server, and checking a signature reads the whole file, so a second
+background worker does both, for one process at a time. The answer is kept with the PID and creation time it was asked
+for, and shown only for that process.
+
 ## Where this lives
 
 - `src/app.c`: `show_tab` and `refresh_processes` control when process sampling runs.
 - `src/native_win_network.c`: `consume_network`, `sm_win_process_network_sample`, `sm_process_sampling_stop`.
 - `src/native_win_lighting.c`: `hid_queue`, `run_hid_job`, `hid_finish` and `poll_hid`: the request, strand and
   currency path.
+- `src/native_cleanup.c`: the places, `walk` and `clear_entry`, and `is_protected`, which refuses a folder.
+- `src/app.c`: `start_worker` makes each worker; `cleanup_worker` and `take_cleanup_results` are the two sides of a
+  cleanup pass, and `check_identity` and `request_identity` those of an identity check.
 - `src/model.c`: `sm_currency_next` and `sm_currency_is_latest`, the requests' numbers.

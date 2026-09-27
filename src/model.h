@@ -15,6 +15,10 @@
 enum
 {
 	SM_CELLS = 6,
+	SM_LEADERS = 3,        /* the processes named beside a reading */
+	SM_LEADER_BYTES = 40,  /* a name there, cut to fit */
+	SM_READING_BYTES = 80, /* a reading's title */
+	SM_HISTORY_POINTS = 144,
 	SM_FILTER_BYTES = 1024
 };
 
@@ -42,8 +46,76 @@ typedef enum sm_kind
 	SM_KIND_OWNER,
 	SM_KIND_WINDOW,
 	SM_KIND_PROPERTY,
-	SM_KIND_LIGHTING
+	SM_KIND_LIGHTING,
+	SM_KIND_STARTUP,
+	SM_KIND_CLEANUP
 } sm_kind;
+
+/* A process beside a reading: what it is, and its share in the reading's own unit. */
+typedef struct sm_leader
+{
+	uint32_t pid;
+	uint64_t created;
+	double value;
+	char name[SM_LEADER_BYTES];
+} sm_leader;
+
+/* The busiest processes, greatest first. */
+typedef struct sm_leaders
+{
+	uint32_t count;
+	sm_leader items[SM_LEADERS];
+} sm_leaders;
+
+/* Puts process where value ranks it, or nowhere: one that used nothing is not named. */
+void sm_leaders_add(sm_leaders* leaders, const sm_process* process, double value);
+
+/* How far back the charts reach. */
+typedef enum sm_range
+{
+	SM_RANGE_MINUTE = 0,
+	SM_RANGE_TEN_MINUTES,
+	SM_RANGE_HOUR,
+	SM_RANGE_DAY
+} sm_range;
+
+enum
+{
+	SM_RANGES = SM_RANGE_DAY + 1
+};
+
+/* One sample of a chart: its value, its second series', and who was responsible. */
+typedef struct sm_reading
+{
+	double value;
+	double second;                /* 0 for a chart of one series */
+	int64_t time;                 /* UTC */
+	char title[SM_READING_BYTES]; /* the local time and the first leader, as the chart's own readout says them */
+	sm_leaders leaders;
+} sm_reading;
+
+/* A chart's point: the highest reading of its step, so a spike a second long still shows in a day's chart. */
+typedef struct sm_point
+{
+	uint64_t key;
+	sm_reading reading;
+} sm_point;
+
+/* A ring of one range's points. */
+typedef struct sm_history
+{
+	sm_point points[SM_HISTORY_POINTS];
+	uint32_t count;
+	uint32_t first; /* the oldest's index, once the ring is full */
+	uint64_t step;  /* the step the last point is of */
+} sm_history;
+
+uint32_t sm_range_points(sm_range range);
+/* Adds a reading taken at now_ns on the monotonic clock: a point of its own, named by key, or part of the last one. */
+void sm_history_add(sm_history* history, sm_range range, uint64_t now_ns, uint64_t key, const sm_reading* reading);
+/* The latest point, or null before the first. */
+const sm_point* sm_history_last(const sm_history* history);
+const sm_point* sm_history_find(const sm_history* history, uint64_t key);
 
 typedef enum sm_process_column
 {
@@ -86,6 +158,8 @@ typedef struct sm_row
 		sm_connection connection;
 		sm_window window;
 		sm_lighting_device lighting;
+		sm_startup_item startup;
+		uint32_t cleanup; /* the place's index in sm_cleanup_places */
 	} data;
 } sm_row;
 
@@ -213,6 +287,14 @@ const sm_row* sm_table_find(const sm_table* table, uint64_t id);
 /* A new row of kind at the end of the table, its cells to be filled: null when the arena refuses it. */
 sm_row* sm_table_add(sm_table* table, sm_kind kind);
 
+/* The process root's row and every row under it, as indices into the rows of a finished tree table, root first: how many
+   there are, of which the first capacity are written to out. */
+size_t sm_process_tree(const sm_table* table, uint64_t root, uint32_t* out, size_t capacity);
+/* Whether a connection waits for others to reach it: a listening TCP socket, or a UDP one with no one remote end. */
+bool sm_connection_listens(const sm_connection* connection);
+/* The address of a web search for a process by name, percent-encoded: false where it does not fit. */
+bool sm_search_url(dd_string name, char* out, size_t capacity);
+
 /* Which rows of a tree table are open, by identity, through refreshes: the rows that differ from the default, sorted,
    in memory from the application's allocator. A zeroed set is empty. */
 typedef struct sm_expansion
@@ -229,5 +311,26 @@ bool sm_expansion_set(sm_expansion* expansion, const dd_allocator* alloc, uint64
 /* Forgets the rows the table no longer has, using scratch for the while; all are kept where scratch is refused. */
 void sm_expansion_keep(sm_expansion* expansion, const sm_table* table, dd_arena* scratch);
 void sm_expansion_free(sm_expansion* expansion, const dd_allocator* alloc);
+
+/* ---- Alerts -------------------------------------------------------------------------------------------------------- */
+
+/* One alert: when its reading first stood at the level that raises it, and whether it has been raised. */
+typedef struct sm_alert
+{
+	uint64_t since_ns;
+	bool waiting;
+	bool raised;
+} sm_alert;
+
+/* True once, when value has stood at raise_at or more for hold_ns; again only after it has fallen to clear_at or less,
+   so that a reading about the level does not raise it over and over. A value not known starts it afresh. */
+bool sm_alert_step(sm_alert* alert, double value, bool known, double raise_at, double clear_at, uint64_t hold_ns,
+                   uint64_t now_ns);
+
+/* ---- CSV ----------------------------------------------------------------------------------------------------------- */
+
+/* text as one CSV field into out, where it fits cap, and the bytes it takes. Quoted where it must be; text a spreadsheet
+   would run as a formula has an apostrophe before it. */
+size_t sm_csv_field(dd_string text, uint8_t* out, size_t cap);
 
 #endif

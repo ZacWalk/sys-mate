@@ -45,6 +45,12 @@ typedef struct sm_monitor_state
 	PDH_HCOUNTER network;
 	PDH_HCOUNTER gpu;
 	PDH_HCOUNTER handles;
+	PDH_HCOUNTER cores;
+	PDH_HCOUNTER network_received;
+	PDH_HCOUNTER network_sent;
+	PDH_HCOUNTER disk_read;
+	PDH_HCOUNTER disk_written;
+	PDH_HCOUNTER gpu_memory;
 	bool initialized;
 	bool gpu_sampled;
 	bool collected; /* a PDH collection has been made: rates come from the interval since the last one */
@@ -388,22 +394,19 @@ dd_status sm_snapshot_network(dd_arena* arena, sm_connection_slice* out)
 
 static void read_process_gpu(sm_process* processes, size_t count);
 
-static void read_process_memory(sm_process* process, HANDLE handle, bool usage)
+static void read_process_memory(sm_process* process, HANDLE handle)
 {
-	if (usage)
+	PROCESS_MEMORY_COUNTERS_EX2 private_counters = {.cb = sizeof private_counters, .PrivateWorkingSetSize = SIZE_MAX};
+	if (GetProcessMemoryInfo(handle, (PROCESS_MEMORY_COUNTERS*)&private_counters, sizeof private_counters))
 	{
-		PROCESS_MEMORY_COUNTERS_EX2 counters = {.cb = sizeof counters, .PrivateWorkingSetSize = SIZE_MAX};
-		if (GetProcessMemoryInfo(handle, (PROCESS_MEMORY_COUNTERS*)&counters, sizeof counters))
+		process->working_set = private_counters.WorkingSetSize;
+		process->counters |= SM_PROCESS_HAS_WORKING_SET;
+		if (private_counters.PrivateWorkingSetSize != SIZE_MAX)
 		{
-			process->working_set = counters.WorkingSetSize;
-			process->counters |= SM_PROCESS_HAS_WORKING_SET;
-			if (counters.PrivateWorkingSetSize != SIZE_MAX)
-			{
-				process->memory_bytes = counters.PrivateWorkingSetSize;
-				process->counters |= SM_PROCESS_HAS_MEMORY;
-			}
-			return;
+			process->memory_bytes = private_counters.PrivateWorkingSetSize;
+			process->counters |= SM_PROCESS_HAS_MEMORY;
 		}
+		return;
 	}
 	PROCESS_MEMORY_COUNTERS counters = {.cb = sizeof counters};
 	if (GetProcessMemoryInfo(handle, &counters, sizeof counters))
@@ -446,7 +449,7 @@ dd_status sm_snapshot_processes(dd_arena* arena, const bool usage, sm_process_sl
 			const HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process.pid);
 			if (handle != NULL)
 			{
-				read_process_memory(&process, handle, usage);
+				read_process_memory(&process, handle);
 				process.path = process_path(arena, handle);
 				if (process_times(handle, &process.created, &process.cpu_ns) && usage)
 				{
@@ -637,6 +640,11 @@ static BOOL CALLBACK collect_window(HWND hwnd, LPARAM parameter)
 bool sm_lists_windows(void)
 {
 	return true;
+}
+
+void sm_window_keep_on_top(void* window)
+{
+	(void)SetWindowPos((HWND)window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 bool sm_can_close_windows(void)
@@ -844,6 +852,13 @@ bool sm_monitor_initialize(const dd_allocator* alloc)
 		monitor.network = add_counter(monitor.query, L"\\Network Interface(*)\\Bytes Total/sec");
 		monitor.handles = add_counter(monitor.query, L"\\Process(_Total)\\Handle Count");
 		monitor.gpu = add_counter(monitor.query, L"\\GPU Engine(*)\\Utilization Percentage");
+		/* By processor group, where "Processor" counts only the first group's. */
+		monitor.cores = add_counter(monitor.query, L"\\Processor Information(*)\\% Processor Time");
+		monitor.network_received = add_counter(monitor.query, L"\\Network Interface(*)\\Bytes Received/sec");
+		monitor.network_sent = add_counter(monitor.query, L"\\Network Interface(*)\\Bytes Sent/sec");
+		monitor.disk_read = add_counter(monitor.query, L"\\PhysicalDisk(_Total)\\Disk Read Bytes/sec");
+		monitor.disk_written = add_counter(monitor.query, L"\\PhysicalDisk(_Total)\\Disk Write Bytes/sec");
+		monitor.gpu_memory = add_counter(monitor.query, L"\\GPU Adapter Memory(*)\\Dedicated Usage");
 		PdhCollectQueryData(monitor.query);
 		monitor.collected = true;
 		monitor.collected_ms = GetTickCount64();
@@ -932,10 +947,10 @@ static bool loopback_instance(const wchar_t* name)
 	return false;
 }
 
-static double read_network(void)
+static double read_network(const PDH_HCOUNTER counter)
 {
 	DWORD count = 0;
-	const PDH_FMT_COUNTERVALUE_ITEM_W* items = read_array(monitor.network, &count);
+	const PDH_FMT_COUNTERVALUE_ITEM_W* items = read_array(counter, &count);
 	double result = 0.0;
 	for (DWORD i = 0; i < count; ++i)
 	{
@@ -945,6 +960,55 @@ static double read_network(void)
 		}
 	}
 	return result;
+}
+
+static double read_gpu_memory(void)
+{
+	DWORD count = 0;
+	const PDH_FMT_COUNTERVALUE_ITEM_W* items = read_array(monitor.gpu_memory, &count);
+	double result = 0.0;
+	for (DWORD i = 0; i < count; ++i)
+	{
+		if (items[i].FmtValue.CStatus == PDH_CSTATUS_VALID_DATA || items[i].FmtValue.CStatus == PDH_CSTATUS_NEW_DATA)
+		{
+			result += items[i].FmtValue.doubleValue;
+		}
+	}
+	return result;
+}
+
+/* Each logical processor's load, in order of group and number: the instances are "group,number", with totals between
+   them. */
+static void read_cores(sm_sample* out)
+{
+	DWORD count = 0;
+	const PDH_FMT_COUNTERVALUE_ITEM_W* items = read_array(monitor.cores, &count);
+	uint32_t keys[SM_MAX_CORES];
+	uint32_t found = 0;
+	for (DWORD i = 0; i < count && found < SM_MAX_CORES; ++i)
+	{
+		const wchar_t* name = items[i].szName;
+		wchar_t* end = NULL;
+		const unsigned long group = name != NULL ? wcstoul(name, &end, 10) : 0;
+		if (name == NULL || end == name || *end != L',' || end[1] < L'0' || end[1] > L'9')
+		{
+			continue;
+		}
+		const uint32_t key = (uint32_t)(group * 1024 + wcstoul(end + 1, NULL, 10));
+		const uint8_t percent = items[i].FmtValue.CStatus == PDH_CSTATUS_VALID_DATA
+		                            ? sm_whole_percent(items[i].FmtValue.doubleValue)
+		                            : 0;
+		uint32_t at = found;
+		for (; at > 0 && keys[at - 1] > key; --at)
+		{
+			keys[at] = keys[at - 1];
+			out->core_percent[at] = out->core_percent[at - 1];
+		}
+		keys[at] = key;
+		out->core_percent[at] = percent;
+		++found;
+	}
+	out->core_count = found;
 }
 
 static int compare_process_pid(const void* left, const void* right)
@@ -1072,7 +1136,7 @@ static double read_gpu(bool* available)
 	return fmin(fmax(busiest, 0.0), 100.0);
 }
 
-static void read_gpu_temperature(sm_sample* out)
+static void read_gpu_adapters(sm_sample* out)
 {
 	D3DKMT_ENUMADAPTERS adapters = {0};
 	if (D3DKMTEnumAdapters(&adapters) < 0)
@@ -1090,6 +1154,14 @@ static void read_gpu_temperature(sm_sample* out)
 		if (D3DKMTQueryAdapterInfo(&query) >= 0)
 		{
 			sm_record_gpu_temperature(out, (double)data.Temperature / 10.0);
+		}
+		D3DKMT_SEGMENTSIZEINFO memory = {0};
+		query.Type = KMTQAITYPE_GETSEGMENTSIZE;
+		query.pPrivateDriverData = &memory;
+		query.PrivateDriverDataSize = sizeof memory;
+		if (D3DKMTQueryAdapterInfo(&query) >= 0)
+		{
+			out->gpu_memory_total += memory.DedicatedVideoMemorySize;
 		}
 		const D3DKMT_CLOSEADAPTER close = {.hAdapter = handle};
 		(void)D3DKMTCloseAdapter(&close);
@@ -1118,9 +1190,17 @@ void sm_monitor_sample(sm_sample* out)
 	out->disk_percent = read_counter(monitor.disk);
 	const double handles = read_counter(monitor.handles);
 	out->handle_count = handles > 0.0 ? (uint64_t)handles : 0;
-	out->network_bytes_per_second = read_network();
+	out->network_bytes_per_second = read_network(monitor.network);
+	out->network_received_per_second = read_network(monitor.network_received);
+	out->network_sent_per_second = read_network(monitor.network_sent);
+	out->has_disk_rates = monitor.disk_read != NULL && monitor.disk_written != NULL;
+	out->disk_read_per_second = read_counter(monitor.disk_read);
+	out->disk_written_per_second = read_counter(monitor.disk_written);
+	read_cores(out);
+	const double gpu_memory = read_gpu_memory();
+	out->gpu_memory_used = gpu_memory > 0.0 ? (uint64_t)gpu_memory : 0;
 	out->gpu_percent = read_gpu(&out->gpu_available);
-	read_gpu_temperature(out);
+	read_gpu_adapters(out);
 
 	MEMORYSTATUSEX memory;
 	memset(&memory, 0, sizeof memory);

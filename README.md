@@ -3,25 +3,35 @@
 [![Build](https://github.com/ZacWalk/sys-mate/actions/workflows/build.yml/badge.svg)](https://github.com/ZacWalk/sys-mate/actions/workflows/build.yml)
 
 SysMate is a lightweight system monitor for Windows, Linux and macOS, written in C17 on
-[libdesktop](../libdesktop/README.md). It shows live resource usage, running processes and their modules, network
-connections, desktop windows and system information.
+[libdesktop](../libdesktop/README.md). It shows live resource usage and what caused a spike,
+running processes, network connections and desktop windows, manages startup apps, and clears temporary files and caches.
 
-![SysMate on Windows with the 6502 artwork and live CPU, memory, disk, network, GPU and GPU temperature charts](screenshot.png)
+![SysMate on Windows with the 6502 artwork, chart ranges from 1 minute to 24 hours, and live CPU, memory, disk, network, GPU and GPU temperature charts](screenshot.png)
 
 ## Tabs
 
 | Tab | What you can do |
 |:---:|---|
-| <img src="src/res/sys-mate.png" width="80" alt=""><br>**Performance** | Watch CPU, memory, disk, network, GPU load and GPU temperature over the last minute, sampled every second. SysMate reads GPU temperature from existing drivers without installing drivers or hooks. Unavailable readings show `n/a`. |
-| <img src="src/res/processes.png" width="80" alt=""><br>**Processes** | Follow the process tree and check memory, CPU, disk I/O, GPU and network usage. Select a process to see its modules. |
-| <img src="src/res/network.png" width="80" alt=""><br>**Network** | Browse IPv4 and IPv6 sockets by process. **Resolve names** is off by default. Turning it on uses reverse DNS and may send remote IP addresses to your DNS provider. |
+| <img src="src/res/sys-mate.png" width="80" alt=""><br>**Performance** | Watch CPU, memory, disk, network, GPU load and GPU temperature over the last minute, 10 minutes, hour or 24 hours. Click a peak to see which processes were busiest. SysMate reads GPU temperature from existing drivers without installing drivers or hooks. Unavailable readings show `n/a`. |
+| <img src="src/res/processes.png" width="80" alt=""><br>**Processes** | Follow the process tree and check memory, CPU, disk I/O, GPU and network usage. Select a process for its details and modules. Kill it or its whole tree, suspend it, change its priority or search for it online. |
+| <img src="src/res/network.png" width="80" alt=""><br>**Network** | Browse IPv4 and IPv6 sockets by process, or only the listening ones, and go to the process that owns one. **Resolve names** is off by default. Turning it on uses reverse DNS and may send remote IP addresses to your DNS provider. |
 | <img src="src/res/windows.png" width="80" alt=""><br>**Windows** | On Windows, inspect parent and child windows, view their properties or close a top-level window. Drag the finder onto a window to select it. Use **Go to Process** and **Go to Window** to switch between the two views. |
 | <img src="src/res/lighting.png" width="80" alt=""><br>**Lighting** | On Windows, adjust color, brightness and effects on [supported lighting devices](docs/monitoring.md#rgb-lighting) and sync them across devices. |
+| <img src="src/res/startup.png" width="80" alt=""><br>**Startup** | See the apps that start when you sign in, and turn them on or off. |
+| <img src="src/res/cleanup.png" width="80" alt=""><br>**Cleanup** | See how much space [temporary files, caches, crash dumps and the Recycle Bin](docs/monitoring.md#cleanup) take, and clear the ones you tick. SysMate asks first, then deletes the files for good. |
 | <img src="src/res/about.png" width="80" alt=""><br>**About** | Copy a summary of your computer, OS, CPU, GPU, RAM and system drive, plus user and uptime on Windows and Linux. **Support** opens [SysMate's issue tracker](https://github.com/ZacWalk/sys-mate/issues); **Report an Issue** opens a new issue form. |
 
 Drag the artwork or the empty space above the tabs to move the window. The **...** button beside the window controls
 opens the app menu. Click a column heading to sort, drag its right edge to resize, or right-click a row for its actions.
-See [monitoring and controls](docs/monitoring.md) for shortcuts and platform-specific counters.
+
+The app menu also has:
+
+- **Compact View**: a small window with four charts that stays above the others.
+- **Options**: a tray icon with the CPU usage or GPU temperature, and notifications when the GPU is hot or the disk is
+  nearly full.
+- **Export List** and **Save Snapshot**: the current list as CSV, or the state of the computer as text.
+
+See [monitoring and controls](docs/monitoring.md) for shortcuts, details and platform-specific counters.
 
 ## Building
 

@@ -1,3 +1,8 @@
+/* The POSIX calls below, which -std=c17 hides. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 /* SysMate by Zac Walker
  *
  * Monitoring suite: hardware and performance sampling, process/module/connection/window cursors, socket-owner
@@ -9,6 +14,8 @@
 #include "native_internal.h"
 
 #include "libdesktop/sys/info.h"
+#include "libdesktop/sys/thread.h"
+#include "libdesktop/sys/time.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -23,8 +30,10 @@
 #include <psapi.h>
 #elif defined(__linux__)
 #include <netinet/in.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -55,6 +64,75 @@ static void test_monitor_lifecycle_and_sample(dd_test* t)
 	DD_EXPECT(t, sample.memory_load <= 100);
 	DD_EXPECT(t, sample.cpu_percent >= 0.0);
 	sm_monitor_shutdown();
+}
+
+/* A sample taken a measurable interval after the first has every logical processor's share, and rates that agree. */
+static void test_sample_parts(dd_test* t)
+{
+	sm_sample sample;
+	uint32_t i;
+	sm_monitor_initialize(t->alloc);
+	sys_sleep_ms(300);
+	sm_monitor_sample(&sample);
+	DD_EXPECT(t, sample.core_count == sm_monitor_hardware()->logical_cores || sample.core_count == SM_MAX_CORES);
+	for (i = 0; i < sample.core_count && i < SM_MAX_CORES; ++i)
+	{
+		DD_EXPECT(t, sample.core_percent[i] <= 100);
+	}
+	DD_EXPECT(t, sample.network_received_per_second >= 0.0 && sample.network_sent_per_second >= 0.0);
+	DD_EXPECT_NEAR(t, sample.network_bytes_per_second,
+	               sample.network_received_per_second + sample.network_sent_per_second, 2.0);
+	DD_EXPECT(t, sample.disk_read_per_second >= 0.0 && sample.disk_written_per_second >= 0.0);
+	DD_EXPECT(t, sample.gpu_memory_total == 0 || sample.gpu_memory_used <= sample.gpu_memory_total);
+	sm_monitor_shutdown();
+}
+
+/* The light listing: this process is in it as the full one has it, with its times. */
+static void test_loads(dd_test* t)
+{
+	enum
+	{
+		RUNS = 20
+	};
+	const uint32_t self = sys_process_id();
+	uint64_t created[2] = {0};
+	uint64_t memory[2] = {0, 0};
+	uint64_t total_ns = 0;
+	size_t count = 0;
+	uint32_t run;
+	for (run = 0; run < RUNS + 1; ++run)
+	{
+		sm_cursor it;
+		dd_error err;
+		static sm_process batch[64];
+		static uint8_t text[64 * 1024];
+		size_t n = 0;
+		const uint64_t start = sys_monotonic_ns();
+		const dd_status opened = run == 0 ? sm_processes_open(&it, false, t->alloc, &err)
+		                                  : sm_loads_open(&it, t->alloc, &err);
+		DD_EXPECT(t, opened == DD_OK);
+		count = 0;
+		while (sm_processes_next(&it, batch, 64, dd_slice_u8_make(text, sizeof text), &n, &err) == DD_OK && n != 0)
+		{
+			size_t i;
+			count += n;
+			for (i = 0; i < n; ++i)
+			{
+				if (batch[i].pid == self)
+				{
+					created[run != 0] = batch[i].created;
+					memory[run != 0] = (batch[i].counters & SM_PROCESS_HAS_MEMORY) != 0 ? batch[i].memory_bytes : 0;
+					DD_EXPECT(t, batch[i].name.len != 0);
+				}
+			}
+		}
+		sm_cursor_close(&it);
+		total_ns += run != 0 ? sys_monotonic_ns() - start : 0;
+	}
+	DD_EXPECT(t, created[0] != 0 && created[0] == created[1]);
+	DD_EXPECT(t, memory[0] != 0 && memory[1] != 0);
+	(void)fprintf(stdout, "the light listing: %u processes in %u us\n", (unsigned)count,
+	              (unsigned)(total_ns / RUNS / 1000));
 }
 
 static void test_gpu_temperature(dd_test* t)
@@ -163,14 +241,13 @@ static void test_processes_cursor(dd_test* t)
 }
 
 #if defined(_WIN32) || defined(__linux__)
-static bool sample_self(dd_test* t, sm_cursor* cursor, sm_process* result)
+static bool sample_process(dd_test* t, sm_cursor* cursor, uint32_t pid, sm_process* result)
 {
 	dd_error error = {0};
 	if (!DD_EXPECT_OK(t, sm_processes_open(cursor, true, t->alloc, &error)))
 	{
 		return false;
 	}
-	const uint32_t pid = sys_process_id();
 	uint8_t text[8192];
 	for (;;)
 	{
@@ -188,6 +265,143 @@ static bool sample_self(dd_test* t, sm_cursor* cursor, sm_process* result)
 			return true;
 		}
 	}
+}
+
+static bool sample_self(dd_test* t, sm_cursor* cursor, sm_process* result)
+{
+	return sample_process(t, cursor, sys_process_id(), result);
+}
+
+/* The process a test suspends and changes: one of its own, that only waits. */
+typedef struct waiting_child
+{
+	uint32_t pid;
+#if defined(_WIN32)
+	PROCESS_INFORMATION info;
+#endif
+} waiting_child;
+
+static bool start_child(waiting_child* child)
+{
+#if defined(_WIN32)
+	STARTUPINFOW start = {.cb = sizeof start};
+	wchar_t command[] = L"ping.exe -n 60 127.0.0.1";
+	if (!CreateProcessW(NULL, command, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &start, &child->info))
+	{
+		return false;
+	}
+	child->pid = child->info.dwProcessId;
+	return true;
+#else
+	const pid_t pid = fork();
+	if (pid == 0)
+	{
+		(void)sleep(60);
+		_exit(0);
+	}
+	child->pid = (uint32_t)pid;
+	return pid > 0;
+#endif
+}
+
+static void end_child(const waiting_child* child)
+{
+#if defined(_WIN32)
+	(void)TerminateProcess(child->info.hProcess, 0);
+	(void)WaitForSingleObject(child->info.hProcess, 5000);
+	CloseHandle(child->info.hThread);
+	CloseHandle(child->info.hProcess);
+#else
+	(void)kill((pid_t)child->pid, SIGKILL);
+	(void)waitpid((pid_t)child->pid, NULL, 0);
+#endif
+}
+
+/* The state a signal or a suspend leaves can take a moment to show. */
+static bool reads_suspended(const sm_process* p, dd_arena* arena, bool suspended)
+{
+	for (int tries = 0; tries < 100; ++tries)
+	{
+		sm_process_details d;
+		if (sm_read_process_details(p, arena, &d) && (d.has & SM_DETAIL_SUSPENDED) != 0 && d.suspended == suspended)
+		{
+			return true;
+		}
+#if defined(_WIN32)
+		Sleep(10);
+#else
+		(void)usleep(10000);
+#endif
+	}
+	return false;
+}
+
+/* What is read of a process, and what is done to one, on a child of the test's own. */
+static void test_process_details_and_actions(dd_test* t)
+{
+	waiting_child child;
+	sm_process p;
+	sm_process self;
+	sm_process_details d;
+	sm_process_identity who;
+	sm_cursor cursor;
+	dd_arena arena;
+	bool found;
+	memset(&child, 0, sizeof child);
+	if (!DD_EXPECT(t, start_child(&child)))
+	{
+		return;
+	}
+	dd_arena_init_growable(&arena, t->alloc, 0);
+	found = sample_process(t, &cursor, child.pid, &p);
+	sm_cursor_close(&cursor);
+	if (DD_EXPECT(t, found) && DD_EXPECT(t, sm_read_process_details(&p, &arena, &d)))
+	{
+		DD_EXPECT(t, (d.has & SM_DETAIL_THREADS) != 0 && d.threads >= 1);
+		DD_EXPECT(t, d.started.len != 0);
+		DD_EXPECT(t, d.command_line.len != 0);
+		DD_EXPECT(t, d.priority != SM_PRIORITY_UNKNOWN);
+		DD_EXPECT(t, !d.suspended);
+
+		DD_EXPECT(t, sm_suspend_process(&p, true, t->alloc) == NULL);
+		DD_EXPECT(t, reads_suspended(&p, &arena, true));
+		DD_EXPECT(t, sm_suspend_process(&p, false, t->alloc) == NULL);
+		DD_EXPECT(t, reads_suspended(&p, &arena, false));
+
+		DD_EXPECT(t, sm_set_process_priority(&p, SM_PRIORITY_BELOW_NORMAL, t->alloc) == NULL);
+		DD_EXPECT(t, sm_read_process_details(&p, &arena, &d));
+		DD_EXPECT_EQ_U64(t, SM_PRIORITY_BELOW_NORMAL, d.priority);
+		DD_EXPECT(t, sm_set_process_priority(&p, SM_PRIORITY_REALTIME, t->alloc) != NULL);
+		if (sm_has_efficiency_mode())
+		{
+			DD_EXPECT(t, sm_set_process_efficiency(&p, true, t->alloc) == NULL);
+			DD_EXPECT(t, sm_read_process_details(&p, &arena, &d) && d.efficiency);
+			DD_EXPECT(t, sm_set_process_efficiency(&p, false, t->alloc) == NULL);
+			DD_EXPECT(t, sm_read_process_details(&p, &arena, &d) && !d.efficiency);
+		}
+
+#if defined(_WIN32)
+		p.path = dd_string_cstr("C:\\Windows\\System32\\ping.exe");
+#endif
+		memset(&who, 0, sizeof who);
+		sm_read_process_identity(&p, t->alloc, &who);
+		DD_EXPECT(t, who.user[0] != '\0');
+#if defined(_WIN32)
+		DD_EXPECT_EQ_U64(t, SM_SIGNATURE_VALID, who.signature);
+		DD_EXPECT(t, strstr(who.publisher, "Microsoft") != NULL);
+#endif
+		/* Another process under the same PID is not the one listed, and is left alone. */
+		p.created += 1000000000;
+		DD_EXPECT(t, sm_suspend_process(&p, true, t->alloc) != NULL);
+		DD_EXPECT(t, !sm_read_process_details(&p, &arena, &d));
+	}
+	end_child(&child);
+
+	found = sample_self(t, &cursor, &self);
+	sm_cursor_close(&cursor);
+	DD_EXPECT(t, found && sm_suspend_process(&self, true, t->alloc) != NULL);
+	sm_process_sampling_stop();
+	dd_arena_free(&arena);
 }
 #endif
 
@@ -638,10 +852,13 @@ static void test_system_summary(dd_test* t)
 
 static const dd_test_case monitoring_cases[] = {
 	{"monitor_lifecycle_and_sample", test_monitor_lifecycle_and_sample},
+	{"sample_parts", test_sample_parts},
+	{"loads", test_loads},
 	{"gpu_temperature", test_gpu_temperature},
 	{"processes_cursor", test_processes_cursor},
 #if defined(_WIN32) || defined(__linux__)
 	{"process_network_loopback", test_process_network_loopback},
+	{"process_details_and_actions", test_process_details_and_actions},
 #endif
 #if defined(__linux__)
 	{"process_network_time_wait", test_process_network_time_wait},
