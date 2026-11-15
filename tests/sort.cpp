@@ -11,9 +11,11 @@
 namespace
 {
 	int g_failures = 0;
+	int g_checks = 0;
 
 	void Check(const bool ok, const char* what)
 	{
+		++g_checks;
 		if (!ok)
 		{
 			++g_failures;
@@ -49,17 +51,17 @@ int main()
 	double huge = 0.0;
 	Check(!sysmate::ui::leading_number("1e999", huge), "positive overflow is text");
 	Check(!sysmate::ui::leading_number("-1e999", huge), "negative overflow is text");
-	Check(!sysmate::ui::leading_number("1e999-dummy.exe", huge),
-	      "overflow mixed text is text");
-	Check(!sysmate::ui::leading_number("-1e999-dummy.exe", huge),
-	      "negative overflow mixed text is text");
+	Check(!sysmate::ui::leading_number("1e999-dummy.exe", huge), "overflow mixed text is text");
+	Check(!sysmate::ui::leading_number("-1e999-dummy.exe", huge), "negative overflow mixed text is text");
 
+	// clang-format off
 	const std::vector<std::string> cells = {
 		"nan-dummy.exe", "NaN", "7-dummy.exe", "inf.exe", "-inf", "1e999", "-1e999",
 		"1e999-dummy.exe", "-1e999-dummy.exe", "0x1A", "",
 		"agency.exe", "Agency.exe", "10", "9", "+5", "-1", ",", "1 x 1", "0, 0, 1, 1",
 		"0.0.0.0:135", "[::]:135", "27.0 MB", "5.7 MB", "ThumbnailDeviceHelperWnd",
 		"0000000000060064", "0x08280088", "LISTENING", "TCPv6"};
+	// clang-format on
 
 	// Strict weak ordering over every pair and triple of the sample cells.
 	for (const auto& a : cells)
@@ -87,6 +89,6 @@ int main()
 	Check(std::is_sorted(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return Less(b, a); }),
 	      "descending sort is ordered");
 
-	std::printf("%s\n", g_failures == 0 ? "sort: all checks passed" : "sort: FAILED");
+	std::printf("sort: %d checks, %d failed\n", g_checks, g_failures);
 	return g_failures == 0 ? 0 : 1;
 }

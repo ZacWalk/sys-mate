@@ -31,7 +31,7 @@ endif()
 include(FetchContent)
 FetchContent_Declare(libdesktop
     GIT_REPOSITORY https://github.com/ZacWalk/libdesktop.git
-    GIT_TAG        04109ee82a500db38d439fa281bbc3f43124adfe
+    GIT_TAG        d172a12c6e3df0831a641133b96d073559a99db5
 )
 FetchContent_MakeAvailable(libdesktop)
 
@@ -42,13 +42,13 @@ libdesktop_add_app(sys-mate
     ICON        src/res/sys-mate.ico
     DESCRIPTION "SysMate system information utility"
     OUTPUT_NAME sys-mate-64
-    EMBED       src/res/sys-mate.ico
+    EMBED       src/res/sys-mate.png
 )
 
 target_include_directories(sys-mate PRIVATE src)
 target_compile_features(sys-mate PRIVATE cxx_std_20)
 target_compile_definitions(sys-mate PRIVATE WIN32 _WINDOWS UNICODE _UNICODE)
-target_compile_options(sys-mate PRIVATE /W3 /MP /permissive- /sdl /EHsc)
+target_compile_options(sys-mate PRIVATE /W4 /MP /permissive- /sdl /EHsc)
 target_link_libraries(sys-mate PRIVATE
     libdesktop::ui
     pdh
@@ -79,44 +79,49 @@ include(CTest)
 if(BUILD_TESTING)
     add_executable(sys_mate_tests tests/smoke.cpp)
     target_compile_features(sys_mate_tests PRIVATE cxx_std_20)
+    target_compile_options(sys_mate_tests PRIVATE /W4)
     add_test(NAME sys_mate_unit COMMAND sys_mate_tests)
-    set_tests_properties(sys_mate_unit PROPERTIES TIMEOUT 30 LABELS sys-mate)
+    set_tests_properties(sys_mate_unit PROPERTIES TIMEOUT 30 LABELS "sys-mate;headless")
 
     add_executable(sys_mate_sort_tests tests/sort.cpp)
     target_compile_features(sys_mate_sort_tests PRIVATE cxx_std_20)
+    target_compile_options(sys_mate_sort_tests PRIVATE /W4)
     target_include_directories(sys_mate_sort_tests PRIVATE src)
     add_test(NAME sys_mate_sort COMMAND sys_mate_sort_tests)
-    set_tests_properties(sys_mate_sort PROPERTIES TIMEOUT 30 LABELS sys-mate)
+    set_tests_properties(sys_mate_sort PROPERTIES TIMEOUT 30 LABELS "sys-mate;headless")
 
     add_executable(sys_mate_ui_model_tests tests/ui_model.cpp)
     target_compile_features(sys_mate_ui_model_tests PRIVATE cxx_std_20)
+    target_compile_options(sys_mate_ui_model_tests PRIVATE /W4)
     target_include_directories(sys_mate_ui_model_tests PRIVATE src)
     add_test(NAME sys_mate_ui_model COMMAND sys_mate_ui_model_tests)
-    set_tests_properties(sys_mate_ui_model PROPERTIES TIMEOUT 30 LABELS sys-mate)
+    set_tests_properties(sys_mate_ui_model PROPERTIES TIMEOUT 30 LABELS "sys-mate;headless")
 
     add_executable(sys_mate_monitoring_tests tests/monitoring.cpp src/native_monitoring.cpp)
     target_compile_features(sys_mate_monitoring_tests PRIVATE cxx_std_20)
+    target_compile_options(sys_mate_monitoring_tests PRIVATE /W4)
     target_include_directories(sys_mate_monitoring_tests PRIVATE src)
     target_link_libraries(sys_mate_monitoring_tests PRIVATE
         pdh iphlpapi psapi ws2_32 shell32 advapi32)
     add_test(NAME sys_mate_monitoring COMMAND sys_mate_monitoring_tests)
-    set_tests_properties(sys_mate_monitoring PROPERTIES TIMEOUT 30 LABELS sys-mate)
+    set_tests_properties(sys_mate_monitoring PROPERTIES TIMEOUT 30 LABELS "sys-mate;headless")
 
     add_executable(sys_mate_filter_input_tests tests/filter_input.cpp)
     target_compile_features(sys_mate_filter_input_tests PRIVATE cxx_std_20)
+    target_compile_options(sys_mate_filter_input_tests PRIVATE /W4)
     target_link_libraries(sys_mate_filter_input_tests PRIVATE libdesktop::ui)
     add_test(NAME sys_mate_filter_input COMMAND sys_mate_filter_input_tests)
-    set_tests_properties(sys_mate_filter_input PROPERTIES TIMEOUT 30 LABELS sys-mate)
+    set_tests_properties(sys_mate_filter_input PROPERTIES TIMEOUT 30 LABELS "sys-mate;headless")
 
     add_test(NAME sys_mate_offscreen COMMAND sys-mate --test-offscreen)
     set_tests_properties(sys_mate_offscreen PROPERTIES
-        TIMEOUT 30 LABELS sys-mate WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        TIMEOUT 30 LABELS "sys-mate;headless" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
         PASS_REGULAR_EXPRESSION "offscreen: lifecycle passed"
         FAIL_REGULAR_EXPRESSION "offscreen: lifecycle FAILED")
 
     add_test(NAME sys_mate_ui COMMAND sys-mate --test-ui)
     set_tests_properties(sys_mate_ui PROPERTIES
-        TIMEOUT 30 LABELS sys-mate WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        TIMEOUT 30 LABELS "sys-mate;headless" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
         PASS_REGULAR_EXPRESSION "ui-test: lifecycle passed"
         FAIL_REGULAR_EXPRESSION "ui-test: .*FAILED")
 endif()

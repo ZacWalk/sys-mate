@@ -8,9 +8,11 @@
 namespace
 {
 	int failures = 0;
+	int checks = 0;
 
 	void check(const bool condition, const char* description)
 	{
+		++checks;
 		if (!condition)
 		{
 			++failures;
@@ -31,9 +33,10 @@ int main()
 	check(process_layout.buttons.size() == 3, "process action count");
 	check(tab_at(process_layout, {100, 10}) == 0, "first tab hit");
 	check(tab_at(process_layout, {999, 10}) == 4, "last tab hit");
-	check(button_at(process_layout, process_layout.buttons[1].contains({0, 0})
-		                                 ? point{} : point{process_layout.buttons[1].left + 1,
-		                                                   process_layout.buttons[1].top + 1}) == 1,
+	check(button_at(process_layout,
+	                process_layout.buttons[1].contains({0, 0})
+	                    ? point{}
+	                    : point{process_layout.buttons[1].left + 1, process_layout.buttons[1].top + 1}) == 1,
 	      "button hit");
 
 	check(compare_cells("9", "10") < 0, "numeric sort");
@@ -74,6 +77,6 @@ int main()
 	drag.capture_changed();
 	check(!drag.active() && drag.move(120) == 0, "capture loss cancels header drag");
 
-	std::printf("ui_model: %s\n", failures == 0 ? "all checks passed" : "FAILED");
+	std::printf("ui_model: %d checks, %d failed\n", checks, failures);
 	return failures == 0 ? 0 : 1;
 }

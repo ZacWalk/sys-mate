@@ -7,9 +7,11 @@
 namespace
 {
 	int failures = 0;
+	int checks = 0;
 
 	void check(const bool condition, const char* description)
 	{
+		++checks;
 		if (!condition)
 		{
 			++failures;
@@ -45,7 +47,6 @@ int main()
 	input->key_down('V', {true, false, false});
 	check(!clipboard || edit->window_text() == "a\xC3\xA9", "clipboard paste preserves UTF-8");
 
-	std::printf("filter_input: %s\n", failures == 0 ? "all checks passed" : "FAILED");
+	std::printf("filter_input: %d checks, %d failed\n", checks, failures);
 	return failures == 0 ? 0 : 1;
 }
-

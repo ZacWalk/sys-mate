@@ -113,6 +113,6 @@ namespace sysmate::native
 	bool close_window(const window_info& window, std::string& error);
 	bool open_issue_url(std::string& error);
 
-	[[nodiscard]] std::vector<std::pair<std::string, std::string>>
-	collect_system_summary(const hardware_info& hardware);
+	[[nodiscard]] std::vector<std::pair<std::string, std::string>> collect_system_summary(
+		const hardware_info& hardware);
 }

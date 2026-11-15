@@ -42,9 +42,8 @@ class Chart
 
 	static constexpr uint32_t pack(const ChartColor color)
 	{
-		return static_cast<uint32_t>(color.r) |
-			(static_cast<uint32_t>(color.g) << 8) |
-			(static_cast<uint32_t>(color.b) << 16) | 0xff000000u;
+		return static_cast<uint32_t>(color.r) | (static_cast<uint32_t>(color.g) << 8) |
+		       (static_cast<uint32_t>(color.b) << 16) | 0xff000000u;
 	}
 
 	static ChartColor unpack(const uint32_t color)
@@ -52,7 +51,8 @@ class Chart
 		return {
 			static_cast<uint8_t>(color & 0xff),
 			static_cast<uint8_t>((color >> 8) & 0xff),
-			static_cast<uint8_t>((color >> 16) & 0xff)};
+			static_cast<uint8_t>((color >> 16) & 0xff),
+		};
 	}
 
 	void set_pixel(const int x, const int y, const ChartColor color)
@@ -72,7 +72,8 @@ class Chart
 		return {
 			static_cast<uint8_t>((source.r * alpha + destination.r * (255 - alpha)) / 255),
 			static_cast<uint8_t>((source.g * alpha + destination.g * (255 - alpha)) / 255),
-			static_cast<uint8_t>((source.b * alpha + destination.b * (255 - alpha)) / 255)};
+			static_cast<uint8_t>((source.b * alpha + destination.b * (255 - alpha)) / 255),
+		};
 	}
 
 	void set_pixel_aa(const int x, const int y, const ChartColor color, const float alpha)
@@ -83,14 +84,10 @@ class Chart
 			set_pixel(x, y, color);
 			return;
 		}
-		set_pixel(x, y, blend(get_pixel(x, y), color,
-		                     static_cast<int>(alpha * 255.0f)));
+		set_pixel(x, y, blend(get_pixel(x, y), color, static_cast<int>(alpha * 255.0f)));
 	}
 
-	void fill(const ChartColor color)
-	{
-		std::fill(_pixels.begin(), _pixels.end(), pack(color));
-	}
+	void fill(const ChartColor color) { std::fill(_pixels.begin(), _pixels.end(), pack(color)); }
 
 	void draw_grid()
 	{
@@ -98,16 +95,14 @@ class Chart
 		for (int i = 1; i < 4; ++i)
 		{
 			const auto y = margin + (_height - 2 * margin) * i / 4;
-			for (int x = margin; x < _width - margin; ++x)
-				set_pixel(x, y, _style.gridLine);
+			for (int x = margin; x < _width - margin; ++x) set_pixel(x, y, _style.gridLine);
 		}
 
 		const auto graph_width = _width - 2 * margin;
 		for (int i = 1; i < 6; ++i)
 		{
 			const auto x = margin + graph_width * i / 6;
-			for (int y = margin; y < _height - margin; ++y)
-				set_pixel(x, y, _style.gridLine);
+			for (int y = margin; y < _height - margin; ++y) set_pixel(x, y, _style.gridLine);
 		}
 
 		for (int x = margin; x < _width - margin; ++x)
@@ -202,9 +197,9 @@ class Chart
 	{
 		const auto margin = _grid_margin;
 		const auto count = static_cast<int>(_data.size());
+		// A lone sample sits on the middle pixel.
 		if (count <= 1) return static_cast<float>(_width / 2);
-		return margin + static_cast<float>(index) / (count - 1) *
-			(_width - 2 * margin - 2);
+		return margin + static_cast<float>(index) / (count - 1) * (_width - 2 * margin - 2);
 	}
 
 	void draw_filled_area()
@@ -222,14 +217,11 @@ class Chart
 			const auto ix1 = static_cast<int>(x1);
 			for (int x = ix0; x <= ix1; ++x)
 			{
-				const auto t = ix1 == ix0 ? 0.0f :
-					static_cast<float>(x - ix0) / (ix1 - ix0);
+				const auto t = ix1 == ix0 ? 0.0f : static_cast<float>(x - ix0) / (ix1 - ix0);
 				const auto y = static_cast<int>(y0 + t * (y1 - y0));
 				const auto base = static_cast<int>(base_y);
 				for (int pixel_y = y; pixel_y <= base; ++pixel_y)
-					set_pixel(x, pixel_y,
-					          blend(get_pixel(x, pixel_y), _style.fillColor,
-					                _style.fillAlpha));
+					set_pixel(x, pixel_y, blend(get_pixel(x, pixel_y), _style.fillColor, _style.fillAlpha));
 			}
 		}
 	}
@@ -240,9 +232,8 @@ class Chart
 		const auto count = static_cast<int>(_data.size());
 		for (const auto offset : offsets)
 			for (int i = 0; i + 1 < count; ++i)
-				draw_aa_line(data_to_x(i), data_to_y(_data[i]) + offset,
-				             data_to_x(i + 1), data_to_y(_data[i + 1]) + offset,
-				             _style.lineColor);
+				draw_aa_line(data_to_x(i), data_to_y(_data[i]) + offset, data_to_x(i + 1),
+				             data_to_y(_data[i + 1]) + offset, _style.lineColor);
 	}
 
 public:
@@ -255,8 +246,7 @@ public:
 	}
 
 	template <class Container>
-	void set_data(const Container& data, const float min_value = 0.0f,
-	              const float max_value = 100.0f)
+	void set_data(const Container& data, const float min_value = 0.0f, const float max_value = 100.0f)
 	{
 		_data.assign(data.begin(), data.end());
 		_min_value = min_value;
@@ -282,4 +272,3 @@ public:
 	[[nodiscard]] int height() const { return _height; }
 	[[nodiscard]] const std::vector<uint32_t>& pixels() const { return _pixels; }
 };
-
