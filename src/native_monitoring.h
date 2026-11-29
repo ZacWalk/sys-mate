@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -45,10 +46,12 @@ namespace sysmate::native
 		uint64_t disk_free_bytes = 0;
 	};
 
+	// Each system's counters, made by its backend (native_monitoring_backend.h).
+	struct performance_sampler;
+
 	class performance_monitor
 	{
-		struct implementation;
-		std::unique_ptr<implementation> _impl;
+		std::unique_ptr<performance_sampler> _sampler;
 
 	public:
 		performance_monitor();
@@ -105,8 +108,12 @@ namespace sysmate::native
 	[[nodiscard]] std::vector<process_info> snapshot_processes();
 	[[nodiscard]] std::vector<module_info> snapshot_modules(uint32_t pid);
 	[[nodiscard]] std::vector<network_connection> snapshot_network();
+	// Whether the system lists other programs' top-level windows at all: Windows does, Linux does not.
+	[[nodiscard]] bool lists_windows();
 	[[nodiscard]] std::vector<window_info> snapshot_windows();
 
+	// What the system calls the program show_process_in_explorer opens: Explorer on Windows.
+	[[nodiscard]] std::string_view file_browser_name();
 	bool show_process_in_explorer(const process_info& process, std::string& error);
 	bool terminate_process(const process_info& process, std::string& error);
 	bool show_window_process_in_explorer(const window_info& window, std::string& error);

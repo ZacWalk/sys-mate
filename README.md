@@ -2,71 +2,103 @@
 
 [![Build](https://github.com/ZacWalk/sys-mate/actions/workflows/build.yml/badge.svg)](https://github.com/ZacWalk/sys-mate/actions/workflows/build.yml)
 
-A lightweight Windows system information utility: live performance charts,
-processes, network connections, top-level windows and a system summary. It is
-built on [libdesktop](https://github.com/ZacWalk/libdesktop), with its
-monitoring in an explicit Win32 backend.
+A lightweight system information utility for Windows and Linux: live performance
+charts, processes, network connections, top-level windows and a system summary,
+on [libdesktop](https://github.com/ZacWalk/libdesktop), with its monitoring in a
+backend for each system: Win32 on Windows, `/proc`, `/sys` and the C library on
+Linux.
 
-![SysMate screenshot](screenshot.png)
+![SysMate's Performance tab: CPU, memory, disk, network, GPU and handle charts after a minute of sampling](screenshot.png)
 
 ## Features
 
-- **Performance** — real-time charts for CPU, memory, disk, network, GPU and
-  handle counts, with a 60-sample scrolling history updated every second.
-  Network and handle charts auto-scale against the peak seen, and throughput is
-  reported in real units rather than a percentage of an arbitrary ceiling.
-- **Processes** — name, PID and working-set memory via Toolhelp32, with the
-  module list for the selected process. Show in Explorer or kill from the
-  context menu.
-- **Network** — active TCP and UDP connections over IPv4 and IPv6 via the IP
-  Helper API, with protocol, addresses, state and owning process.
-- **Windows** — visible top-level windows with title, class, PID and handle, plus
-  a detail pane showing rect, size and styles.
+- **Performance** — CPU, memory, disk, network, GPU and handle charts with a
+  minute of history, sampled every second. Network and handles scale to the peak
+  seen, and throughput is in real units, not a percentage.
+- **Processes** — name, PID and working set (Toolhelp32), and the selected
+  process's modules; Show in Explorer and Kill Process.
+- **Network** — TCP and UDP connections over IPv4 and IPv6 (IP Helper), with
+  protocol, addresses, state and owning process.
+- **Windows** — visible top-level windows with title, class, PID and handle, and
+  the selected one's rectangle, size and styles; Show in Explorer and Close Window.
 - **About** — OS build, architecture, processor, GPU, RAM, system drive and
-  uptime, copyable to the clipboard in one action.
+  uptime, copied to the clipboard in one action.
 
-Every list sorts by clicking a column header, filters as you type on the text of
-any column, and is fully keyboard accessible. The UI is per-monitor DPI aware and
-rescales when dragged between monitors.
+Every list sorts by its column headers, filters as you type on the text of any
+column, offers Copy first in its context menu, and works from the keyboard:
+<kbd>F5</kbd> refreshes, <kbd>Ctrl</kbd>+<kbd>F</kbd> goes to the filter and
+<kbd>Ctrl</kbd>+<kbd>1</kbd>–<kbd>5</kbd> to a tab. The UI is per-monitor DPI
+aware.
 
-<kbd>F5</kbd> refreshes, <kbd>Ctrl</kbd>+<kbd>F</kbd> focuses the filter box, and
-<kbd>Ctrl</kbd>+<kbd>1</kbd>–<kbd>5</kbd> jump between tabs.
+On Linux the same tabs show what the kernel reports cheaply: CPU from
+`/proc/stat`, memory from `/proc/meminfo`, the busiest disk from
+`/proc/diskstats`, network from `/proc/net/dev`, and open file descriptions
+(`/proc/sys/fs/file-nr`) as handles; GPU load only where the driver reports it
+(amdgpu), and the GPU's driver and PCI id for its name. Processes come from
+`/proc`, a process's modules are the files mapped into it, and connections from
+`/proc/net` - modules, and a connection's process, only for this user's
+processes. Show in Explorer is Show in File Manager, which opens the folder with
+nothing selected; Kill Process sends SIGKILL. The system drive is `/`, and About
+reads `/etc/os-release` and `uname`. Wayland keeps each client's windows to
+itself, so the Windows tab says it cannot list them and offers no actions.
+
+`sys-mate-64 -mcp` serves the window, out of sight, to an agent or a test over
+MCP ([libdesktop's agent mode](https://github.com/ZacWalk/libdesktop/blob/main/docs/agent.md));
+`ui_state` names the tab, the filter and the rows shown.
 
 ## Building
 
-Requires Windows x64 and Visual Studio with the Desktop C++ workload. The
-vendored [dd](https://github.com/ZacWalk/dd) runtime locates Visual Studio
-and uses the CMake and Ninja that ship with it. libdesktop is fetched at its
-pinned revision, or taken from a sibling `..\libdesktop` checkout when present.
+### Windows
+
+Visual Studio with the Desktop C++ workload; the vendored
+[dd](https://github.com/ZacWalk/dd) finds it and the CMake and Ninja it ships.
+libdesktop builds at the revision pinned in `cmake\dd-dependencies.json`, or from
+a sibling `..\libdesktop` checkout.
 
 ```powershell
 .\dd.ps1 build                  # both configurations
-.\dd.ps1 test --label sys-mate  # build and run the headless suite
-.\dd.ps1 test --label headless  # the same no-visible-UI gate, with console check counts
-.\dd.ps1 launch                 # build Release, then start the app
+.\dd.ps1 test --label sys-mate  # the headless suite (--label headless: the same)
+.\dd.ps1 run                    # build Release, then wait for the app to exit
 ```
 
-Binaries land in `exe\` as `sys-mate-64.exe`, with a `d` suffix for Debug.
+Binaries land in `exe\` as `sys-mate-64.exe`, with a `d` suffix for Debug. The
+suite runs in both configurations, shows no window and prints each harness's
+counts: table sorting, the UI model's layout, filtering, selection and focus, a
+monitoring smoke check, UTF-8 typing and the clipboard in a real `ui::edit`, the
+app itself driven offscreen (`--test-offscreen`, `--test-ui`, which fail nonzero
+on a failed check or an unfinished script), and `sys_mate_agent`, libdesktop's
+smoke test of the agent session.
+`ctest --preset debug -L headless -V --no-tests=error` reruns it without
+building (`release` for Release). An unfiltered `.\dd.ps1 test` also opens the
+app's window.
 
-The labelled suite runs in both configurations and shows no window: table sort
-order, the UI model's layout, filtering, selection and focus, a native
-monitoring smoke check, UTF-8 typing and clipboard in a real `ui::edit`, and
-the app itself driven offscreen (`--test-offscreen`, `--test-ui`) with its
-production views. An unfiltered `.\dd.ps1 test` also opens the app's window.
+### Linux
 
-Both labels print each harness's actual counts, including successful runs.
-The app's offscreen modes also fail nonzero if a check fails or the script
-does not finish. After building,
-`ctest --preset debug -L headless -V --no-tests=error` reruns without rebuilding;
-use `release` for Release.
+x64 with GCC 13 or later, CMake 3.21 or later and Ninja, and the packages
+libdesktop's Linux backend builds against ([its platform
+documentation](https://github.com/ZacWalk/libdesktop/blob/main/docs/platform.md#using-it)).
+dd builds no GUI application on Linux, so CMake's presets do:
+
+```sh
+cmake --preset linux-debug                  # linux-release for Release, at -O3
+cmake --build --preset linux-debug
+ctest --preset linux-debug -L sys-mate      # the same suite, offscreen
+./build/linux-debug/sys-mate-64d            # sys-mate-64 in Release
+```
+
+The executable stays in the build tree. The offscreen and agent tests run on
+SDL's offscreen video driver, with settings folders of their own. Under WSL,
+build from the Linux file system: configure with `-B ~/.cache/sys-mate/linux-debug`,
+then use `cmake --build` and `ctest --test-dir` on that directory. X11 shows
+`src/res/app-icon.bmp` as the window's icon; Wayland takes it from a desktop
+launcher, which SysMate does not install.
 
 ### Icon
 
-`python tools\generate_icon.py` regenerates `src\res\sys-mate.ico` in nine
-desktop sizes and the PNG used by About, from the processor-and-activity vectors.
-Add `--check` to verify without writing, or `--output tmp\icon-128.png --size 128`
-to export another size. Python 3.9+'s standard library and the vendored
-`tools\iconlib.py` are sufficient; no sibling checkout or graphics package is needed.
+`python tools\generate_icon.py` regenerates `src\res\sys-mate.ico` (nine sizes),
+the PNG About shows and `src\res\app-icon.bmp`, Linux's window icon; `--check`
+verifies without writing, and `--output tmp\icon-128.png --size 128` exports
+another size. It needs only Python 3.9+ and the vendored `tools\iconlib.py`.
 
 ## Documentation
 

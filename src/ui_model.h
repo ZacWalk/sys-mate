@@ -73,12 +73,16 @@ namespace sysmate::ui
 		return static_cast<int>(result + (result >= 0.0 ? 0.5 : -0.5));
 	}
 
-	inline layout make_layout(const extent client, const double dpi, const tab_id tab)
+	// min_button_width and min_button_height grow the action buttons, the filter box and the bar holding them where the
+	// system's UI font sets a label larger than their usual size.
+	inline layout make_layout(const extent client, const double dpi, const tab_id tab, const int min_button_width = 0,
+	                          const int min_button_height = 0)
 	{
 		const auto tab_height = scale(30, dpi);
-		const auto bottom_height = tab == tab_id::performance ? 0 : scale(34, dpi);
-		const auto button_width = scale(130, dpi);
-		const auto button_height = scale(26, dpi);
+		const auto button_width = std::max(scale(130, dpi), min_button_width);
+		const auto button_height = std::max(scale(26, dpi), min_button_height);
+		const auto bottom_height = tab == tab_id::performance ? 0
+		                                                      : std::max(scale(34, dpi), button_height + scale(8, dpi));
 		const auto button_spacing = scale(6, dpi);
 		const auto filter_max_width = scale(220, dpi);
 		const auto splitter = scale(4, dpi);
