@@ -29,29 +29,6 @@ namespace sysmate::native
 		}
 	}
 
-	performance_monitor::performance_monitor() : _sampler(make_performance_sampler())
-	{
-	}
-
-	performance_monitor::~performance_monitor() = default;
-	performance_monitor::performance_monitor(performance_monitor&&) noexcept = default;
-	performance_monitor& performance_monitor::operator=(performance_monitor&&) noexcept = default;
-
-	bool performance_monitor::initialize()
-	{
-		return _sampler->initialize();
-	}
-
-	const hardware_info& performance_monitor::hardware() const
-	{
-		return _sampler->hardware;
-	}
-
-	performance_sample performance_monitor::sample()
-	{
-		return _sampler->sample();
-	}
-
 	void sort_processes(std::vector<process_info>& processes)
 	{
 		std::ranges::sort(processes, [](const process_info& left, const process_info& right)

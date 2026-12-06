@@ -1,7 +1,6 @@
 #include "ui_model.h"
 
 #include <cstdio>
-#include <memory>
 #include <string>
 #include <vector>
 
@@ -56,24 +55,34 @@ int main()
 	check(compare_cells("7-dummy.exe", "nan-dummy.exe") < 0, "non-finite names are text");
 	check(compare_cells("agency.exe", "AGENCY.EXE") == 0, "case-insensitive text sort");
 
-	table_model model;
-	auto first = std::make_shared<int>(1);
-	auto second = std::make_shared<int>(2);
+	basic_table_model<int> model;
 	model.set_rows({
-		{10, {"bravo.exe", "20"}, first},
-		{20, {"alpha.exe", "5"}, second},
+		{10, {"bravo.exe", "20"}, 1},
+		{20, {"alpha.exe", "5"}, 2},
 	});
 	model.select_id(10);
 	model.sort_by(0, true);
-	check(model.rows()[0].id == 20, "sort changes row order");
-	check(model.selected_id() == 10, "sort preserves selected identity");
+	check(model.rows()[0].id == 20 && model.rows()[0].data == 2, "sort changes row order and keeps value payload");
+	check(model.selected_id() == 10 && model.selected_row() && model.selected_row()->data == 1,
+	      "sort preserves selected identity and payload");
 	model.set_filter("alpha");
-	check(model.rows().size() == 1 && model.rows()[0].id == 20, "filter matches any row cell");
+	check(model.rows().size() == 1 && model.rows()[0].id == 20 && model.rows()[0].data == 2,
+	      "filter matches any row cell");
 	check(model.selected_id() == 0, "filter clears hidden selection");
 	model.set_filter({});
 	model.select_id(20);
 	model.move_selection(1);
-	check(model.selected_id() == 10, "keyboard navigation follows visible order");
+	check(model.selected_id() == 10 && model.selected_row() && model.selected_row()->data == 1,
+	      "keyboard navigation follows visible order");
+
+	table_model plain_model;
+	plain_model.set_rows({
+		{1, {"Title", "SysMate"}},
+		{2, {"Class", "Main"}},
+	});
+	plain_model.select_id(2);
+	check(plain_model.selected_row() && plain_model.selected_row()->cells[1] == "Main",
+	      "default table_model works without a row payload");
 
 	focus_model focus;
 	focus.advance(false, true);

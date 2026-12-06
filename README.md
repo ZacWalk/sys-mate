@@ -2,11 +2,12 @@
 
 [![Build](https://github.com/ZacWalk/sys-mate/actions/workflows/build.yml/badge.svg)](https://github.com/ZacWalk/sys-mate/actions/workflows/build.yml)
 
-A lightweight system information utility for Windows and Linux: live performance
-charts, processes, network connections, top-level windows and a system summary,
-on [libdesktop](https://github.com/ZacWalk/libdesktop), with its monitoring in a
-backend for each system: Win32 on Windows, `/proc`, `/sys` and the C library on
-Linux.
+A lightweight system information utility for Windows, Linux and macOS: live
+performance charts, processes, network connections, top-level windows and a
+system summary, on [libdesktop](https://github.com/ZacWalk/libdesktop), with
+its monitoring in a backend for each system: Win32 on Windows, `/proc`, `/sys`
+and the C library on Linux, and `sysctl`, Mach host statistics, IOKit,
+`libproc`, `getifaddrs` and CoreGraphics on macOS.
 
 ![SysMate's Performance tab: CPU, memory, disk, network, GPU and handle charts after a minute of sampling](screenshot.png)
 
@@ -42,23 +43,23 @@ nothing selected; Kill Process sends SIGKILL. The system drive is `/`, and About
 reads `/etc/os-release` and `uname`. Wayland keeps each client's windows to
 itself, so the Windows tab says it cannot list them and offers no actions.
 
-`sys-mate-64 -mcp` serves the window, out of sight, to an agent or a test over
-MCP ([libdesktop's agent mode](https://github.com/ZacWalk/libdesktop/blob/main/docs/agent.md));
-`ui_state` names the tab, the filter and the rows shown.
+`sys-mate-64 -mcp` serves SysMate over MCP ([docs/mcp.md](docs/mcp.md) and
+[libdesktop's docs/mcp.md](https://github.com/ZacWalk/libdesktop/blob/main/docs/mcp.md))
+with read-only tools for performance, processes/modules, network sockets,
+windows and system summary (usable in a session or standalone via `-tool:`).
 
 ## Building
 
 ### Windows
 
-Visual Studio with the Desktop C++ workload; the vendored
-[dd](https://github.com/ZacWalk/dd) finds it and the CMake and Ninja it ships.
+Visual Studio with the Desktop C++ workload; `dd.ps1` finds it and the CMake and Ninja it ships.
 libdesktop builds at the revision pinned in `cmake\dd-dependencies.json`, or from
 a sibling `..\libdesktop` checkout.
 
 ```powershell
-.\dd.ps1 build                  # both configurations
-.\dd.ps1 test --label sys-mate  # the headless suite (--label headless: the same)
-.\dd.ps1 run                    # build Release, then wait for the app to exit
+.\dd.ps1 build             # both configurations
+.\dd.ps1 test -L sys-mate  # the headless suite (-L headless: the same)
+.\dd.ps1 run               # build Release, then wait for the app to exit
 ```
 
 Binaries land in `exe\` as `sys-mate-64.exe`, with a `d` suffix for Debug. The
@@ -69,18 +70,17 @@ app itself driven offscreen (`--test-offscreen`, `--test-ui`, which fail nonzero
 on a failed check or an unfinished script), and `sys_mate_agent`, libdesktop's
 smoke test of the agent session.
 `ctest --preset debug -L headless -V --no-tests=error` reruns it without
-building (`release` for Release). An unfiltered `.\dd.ps1 test` also opens the
-app's window.
+building (`release` for Release).
 
-### Linux
+### Linux and macOS
 
-x64 with GCC 13 or later, CMake 3.21 or later and Ninja, and the packages
-libdesktop's Linux backend builds against ([its platform
-documentation](https://github.com/ZacWalk/libdesktop/blob/main/docs/platform.md#using-it)).
-dd builds no GUI application on Linux, so CMake's presets do:
+Linux (x64, GCC 13+, CMake 3.21+, Ninja and libdesktop's Linux dependencies —
+[its platform documentation](https://github.com/ZacWalk/libdesktop/blob/main/docs/platform.md#using-it))
+and macOS (Xcode Command Line Tools, CMake and Ninja) build with `./dd` or
+CMake's presets (`linux-debug`, `linux-release`, `macos-debug`, `macos-release`):
 
 ```sh
-cmake --preset linux-debug                  # linux-release for Release, at -O3
+cmake --preset linux-debug                  # or linux-release / macos-debug / macos-release
 cmake --build --preset linux-debug
 ctest --preset linux-debug -L sys-mate      # the same suite, offscreen
 ./build/linux-debug/sys-mate-64d            # sys-mate-64 in Release
@@ -96,13 +96,15 @@ launcher, which SysMate does not install.
 ### Icon
 
 `python tools\generate_icon.py` regenerates `src\res\sys-mate.ico` (nine sizes),
-the PNG About shows and `src\res\app-icon.bmp`, Linux's window icon; `--check`
-verifies without writing, and `--output tmp\icon-128.png --size 128` exports
-another size. It needs only Python 3.9+ and the vendored `tools\iconlib.py`.
+the PNG About shows, `src\res\app-icon.icns` (macOS), and
+`src\res\app-icon.bmp`, Linux's window icon; `--check` verifies without writing,
+and `--output tmp\icon-128.png --size 128` exports another size. It needs only
+Python 3.9+ and the vendored `tools\iconlib.py`.
 
 ## Documentation
 
-[AGENTS.md](AGENTS.md) — conventions for contributors and coding agents.
+- [docs/mcp.md](docs/mcp.md) — registering and driving SysMate as an MCP server.
+- [AGENTS.md](AGENTS.md) — conventions for contributors and coding agents.
 
 ## License
 

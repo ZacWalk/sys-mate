@@ -10,9 +10,9 @@
 #include <charconv>
 #include <cmath>
 #include <cstdint>
-#include <memory>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace sysmate::ui
@@ -201,26 +201,27 @@ namespace sysmate::ui
 		return false;
 	}
 
-	struct row
+	template <typename Payload = std::monostate> struct basic_row
 	{
 		uint64_t id = 0;
 		std::vector<std::string> cells;
-		std::shared_ptr<void> data;
+		Payload data{};
 	};
 
 	// A table's model is separate from the platform list view.  The latter can
 	// repaint or reorder rows, while this object keeps the domain identity alive
 	// through refreshes and filters.
-	class table_model
+	template <typename Payload = std::monostate> class basic_table_model
 	{
-		std::vector<row> _all_rows;
-		std::vector<row> _visible_rows;
+		using row_type = basic_row<Payload>;
+		std::vector<row_type> _all_rows;
+		std::vector<row_type> _visible_rows;
 		std::string _filter;
 		int _sort_column = -1;
 		bool _sort_ascending = true;
 		uint64_t _selected_id = 0;
 
-		[[nodiscard]] bool matches(const row& item) const
+		[[nodiscard]] bool matches(const row_type& item) const
 		{
 			if (_filter.empty()) return true;
 			for (const auto& cell : item.cells)
@@ -239,7 +240,7 @@ namespace sysmate::ui
 				const auto column = _sort_column;
 				const auto ascending = _sort_ascending;
 				std::stable_sort(_visible_rows.begin(), _visible_rows.end(),
-				                 [column, ascending](const row& left, const row& right)
+				                 [column, ascending](const row_type& left, const row_type& right)
 				{
 					const auto& lc = column < static_cast<int>(left.cells.size()) ? left.cells[column]
 					                                                              : std::string_view{};
@@ -251,12 +252,12 @@ namespace sysmate::ui
 			}
 
 			if (_selected_id != 0 && std::none_of(_visible_rows.begin(), _visible_rows.end(),
-			                                      [this](const row& item) { return item.id == _selected_id; }))
+			                                      [this](const row_type& item) { return item.id == _selected_id; }))
 				_selected_id = 0;
 		}
 
 	public:
-		void set_rows(std::vector<row> rows)
+		void set_rows(std::vector<row_type> rows)
 		{
 			_all_rows = std::move(rows);
 			rebuild_visible();
@@ -269,7 +270,7 @@ namespace sysmate::ui
 		}
 
 		[[nodiscard]] const std::string& filter() const { return _filter; }
-		[[nodiscard]] const std::vector<row>& rows() const { return _visible_rows; }
+		[[nodiscard]] const std::vector<row_type>& rows() const { return _visible_rows; }
 		[[nodiscard]] int sort_column() const { return _sort_column; }
 		[[nodiscard]] bool sort_ascending() const { return _sort_ascending; }
 		[[nodiscard]] uint64_t selected_id() const { return _selected_id; }
@@ -284,7 +285,7 @@ namespace sysmate::ui
 		void select_id(const uint64_t id)
 		{
 			if (id == 0 || std::any_of(_visible_rows.begin(), _visible_rows.end(),
-			                           [id](const row& item) { return item.id == id; }))
+			                           [id](const row_type& item) { return item.id == id; }))
 				_selected_id = id;
 			else _selected_id = 0;
 		}
@@ -308,13 +309,16 @@ namespace sysmate::ui
 			select_index(index);
 		}
 
-		[[nodiscard]] const row* selected_row() const
+		[[nodiscard]] const row_type* selected_row() const
 		{
 			for (const auto& item : _visible_rows)
 				if (item.id == _selected_id) return &item;
 			return nullptr;
 		}
 	};
+
+	using row = basic_row<>;
+	using table_model = basic_table_model<>;
 
 	// Header dragging is a small state machine because native capture can be
 	// lost when another window or system gesture takes the pointer.
@@ -365,7 +369,7 @@ namespace sysmate::ui
 			order.push_back(focus_target::table);
 			if (actions_visible) order.push_back(focus_target::actions);
 
-			auto it = std::find(order.begin(), order.end(), target);
+			auto it = std::ranges::find(order, target);
 			auto index = it == order.end() ? 0 : static_cast<int>(it - order.begin());
 			index += reverse ? -1 : 1;
 			if (index < 0) index = static_cast<int>(order.size()) - 1;

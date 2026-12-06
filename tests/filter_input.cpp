@@ -22,28 +22,26 @@ namespace
 
 int main()
 {
-	ui::test::fake_control_host host;
+	// The filter in a window of its own, which finds it as a frame finds its controls and gives it the keys.
 	auto edit = ui::text_input({});
-	auto input = std::make_shared<ui::input_manager>(&host);
-	edit->found(input, {}, true);
-	edit->layout(host.measure_context, {0, 0, 320, 30});
+	ui::test::fake_window window(*edit, {320, 30});
 	edit->focus();
-	input->keyboard_focus(true);
+	window.take_keyboard_focus();
 
-	input->text_input("a");
-	input->text_input("\xC3\xA9");
-	input->text_input("\xE7\x8C\xAB");
+	window.type("a");
+	window.type("\xC3\xA9");
+	window.type("\xE7\x8C\xAB");
 	check(edit->text() == "a\xC3\xA9\xE7\x8C\xAB", "UTF-8 char input is preserved");
 
-	input->key_down(platform::keys::LEFT, {false, true, false});
-	check(input->key_down(platform::keys::BACK, {}), "selection backspace is handled");
+	window.key(platform::key::left, {false, true, false});
+	check(window.key(platform::key::backspace, {}), "selection backspace is handled");
 	check(edit->text() == "a\xC3\xA9", "selection deletion keeps UTF-8 valid");
 
-	input->key_down('A', {true, false, false});
-	input->key_down('C', {true, false, false});
+	window.key(platform::key::a, {true, false, false});
+	window.key(platform::key::c, {true, false, false});
 	const auto clipboard = platform::clipboard_text();
 	edit->text({});
-	input->key_down('V', {true, false, false});
+	window.key(platform::key::v, {true, false, false});
 	check(!clipboard || edit->text() == "a\xC3\xA9", "clipboard paste preserves UTF-8");
 
 	std::printf("filter_input: %d checks, %d failed\n", checks, failures);

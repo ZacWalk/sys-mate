@@ -9,7 +9,9 @@
 #include "libdesktop/ui/compose.h"
 #include "libdesktop/ui/controls.h"
 #include "libdesktop/ui/elements.h"
+#include "libdesktop/ui/input_manager.h"
 #include "libdesktop/ui/shell.h"
+#include "libdesktop/ui/tab_view.h"
 #include "libdesktop/ui/test_support.h"
 #include "libdesktop/ui/views.h"
 
@@ -30,16 +32,20 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace
 {
 	using sysmate::format_bytes;
 	using sysmate::format_rate;
+	using sysmate::native::module_info;
 	using sysmate::native::network_connection;
 	using sysmate::native::process_info;
 	using sysmate::native::window_info;
 	using sysmate::ui::tab_id;
+	using row_payload = std::variant<std::monostate, process_info, module_info, network_connection, window_info>;
+	using table_row = sysmate::ui::basic_row<row_payload>;
 
 	constexpr int chart_count = 6;
 	constexpr std::string_view tab_names[] = {"Performance", "Processes", "Network", "Windows", "About"};
@@ -123,40 +129,6 @@ namespace
 		}
 	};
 
-	class dashboard_element final : public ui::element
-	{
-	public:
-		std::vector<ui::element_ptr> children;
-		std::function<void(render::measure_context&, core::recti)> layout_children;
-		core::color32 background = core::rgb(30, 30, 30);
-
-		dashboard_element()
-		{
-			padding(0);
-			margin(0);
-		}
-
-		core::sizei measure(render::measure_context&, const int width_limit) const override { return {width_limit, 0}; }
-
-		void layout(render::measure_context& mc, const core::recti bounds_in) override
-		{
-			bounds = bounds_in;
-			if (layout_children) layout_children(mc, bounds);
-		}
-
-		void render(render::draw_context& dc, const core::pointi offset) const override
-		{
-			dc.draw_rect(bounds.offset(offset), core::color(background, dc.colors.alpha));
-			for (const auto& child : children)
-				if (child && child->is_visible()) child->render(dc, offset);
-		}
-
-		void visit_children(const std::function<void(const ui::element_ptr&)>& visit) const override
-		{
-			for (const auto& child : children) visit(child);
-		}
-	};
-
 	class performance_element final : public ui::element
 	{
 		std::function<void(render::draw_context&, core::recti)> _paint;
@@ -234,18 +206,18 @@ namespace
 			return true;
 		}
 
-		bool key_down(const char32_t key)
+		bool key_down(const platform::key key)
 		{
 			const auto maximum = std::max(0, _content_height - bounds.height());
 			if (maximum == 0) return false;
 			const auto page = std::max(1, bounds.height() - scale(24));
 			int next = _scroll_position;
-			if (key == platform::keys::UP) next -= scale(26);
-			else if (key == platform::keys::DOWN) next += scale(26);
-			else if (key == platform::keys::PRIOR) next -= page;
-			else if (key == platform::keys::NEXT) next += page;
-			else if (key == platform::keys::HOME) next = 0;
-			else if (key == platform::keys::END) next = maximum;
+			if (key == platform::key::up) next -= scale(26);
+			else if (key == platform::key::down) next += scale(26);
+			else if (key == platform::key::page_up) next -= page;
+			else if (key == platform::key::page_down) next += page;
+			else if (key == platform::key::home) next = 0;
+			else if (key == platform::key::end) next = maximum;
 			else return false;
 			next = std::clamp(next, 0, maximum);
 			if (next == _scroll_position) return true;
@@ -313,44 +285,33 @@ namespace
 
 	class table_view final : public ui::list_view
 	{
-		struct row_tag
-		{
-			uint64_t id = 0;
-			std::shared_ptr<void> payload;
-		};
-
-		sysmate::ui::table_model _model;
+		sysmate::ui::basic_table_model<row_payload> _model;
 		std::string _empty_text = "Empty";
 		sysmate::ui::header_drag_state _drag;
-		std::function<void(std::shared_ptr<void>)> _on_selection;
-		std::function<std::vector<ui::command_ptr>(std::shared_ptr<void>)> _popup;
+		std::function<void(const row_payload&)> _on_selection;
+		std::function<std::vector<ui::command_ptr>(const row_payload&)> _popup;
 
 		void rebuild_items()
 		{
 			const auto selected = _model.selected_id();
+			const auto& rows = _model.rows();
 			_items.clear();
-			_items.reserve(_model.rows().size());
-			for (const auto& model_row : _model.rows())
+			_items.reserve(rows.size());
+			int selected_index = -1;
+			for (size_t i = 0; i < rows.size(); ++i)
 			{
+				const auto& model_row = rows[i];
 				auto item = std::make_shared<ui::list_item>();
 				item->text = model_row.cells.empty() ? std::string() : model_row.cells.front();
 				for (const auto& cell : model_row.cells) item->cells.emplace_back(cell);
-				item->data = std::make_shared<row_tag>(row_tag{model_row.id, model_row.data});
 				_items.push_back(std::move(item));
+				if (selected != 0 && model_row.id == selected) selected_index = static_cast<int>(i);
 			}
 
 			_selected_item.reset();
 			_selected_index = -1;
 			_anchor_index = -1;
-			for (int i = 0; i < static_cast<int>(_items.size()); ++i)
-			{
-				const auto tag = std::static_pointer_cast<row_tag>(_items[i]->data);
-				if (tag && tag->id == selected)
-				{
-					set_selected(i);
-					break;
-				}
-			}
+			if (selected_index >= 0) set_selected(selected_index);
 			layout_list();
 		}
 
@@ -359,14 +320,15 @@ namespace
 			if (_items.empty()) return;
 			const auto clamped = std::clamp(index, 0, static_cast<int>(_items.size()) - 1);
 			set_selected(clamped);
-			const auto tag = std::static_pointer_cast<row_tag>(_items[clamped]->data);
-			if (tag)
-			{
-				_model.select_id(tag->id);
-				if (_on_selection) _on_selection(tag->payload);
-			}
+			const auto& row = _model.rows()[static_cast<size_t>(clamped)];
+			_model.select_id(row.id);
 			ensure_visible(_items[clamped]);
 			invalidate();
+			if (_on_selection)
+			{
+				const auto payload = row.data;
+				_on_selection(payload);
+			}
 		}
 
 		int edge_column(const int x) const
@@ -384,7 +346,7 @@ namespace
 			set_columns(std::move(columns));
 		}
 
-		void set_rows(std::vector<sysmate::ui::row> rows)
+		void set_rows(std::vector<table_row> rows)
 		{
 			_model.set_rows(std::move(rows));
 			rebuild_items();
@@ -401,16 +363,16 @@ namespace
 		}
 
 		void set_empty_text(std::string text) { _empty_text = std::move(text); }
-		[[nodiscard]] std::shared_ptr<void> selected_data() const
+		[[nodiscard]] row_payload selected_data() const
 		{
 			const auto* row = _model.selected_row();
-			return row ? row->data : nullptr;
+			return row ? row->data : row_payload{};
 		}
 		[[nodiscard]] uint64_t selected_id() const { return _model.selected_id(); }
 		[[nodiscard]] const std::string& filter() const { return _model.filter(); }
 		// The rows shown, in their order, and the one selected; null for none.
-		[[nodiscard]] const std::vector<sysmate::ui::row>& rows() const { return _model.rows(); }
-		[[nodiscard]] const sysmate::ui::row* selected_row() const { return _model.selected_row(); }
+		[[nodiscard]] const std::vector<table_row>& rows() const { return _model.rows(); }
+		[[nodiscard]] const table_row* selected_row() const { return _model.selected_row(); }
 
 		bool select_first_for_test()
 		{
@@ -420,19 +382,16 @@ namespace
 		}
 
 		[[nodiscard]] int row_count_for_test() const { return static_cast<int>(_items.size()); }
-		[[nodiscard]] std::shared_ptr<void> payload_for_test(const int index) const
+		[[nodiscard]] row_payload payload_for_test(const int index) const
 		{
-			if (index < 0 || index >= static_cast<int>(_items.size())) return nullptr;
-			const auto tag = std::static_pointer_cast<row_tag>(_items[index]->data);
-			return tag ? tag->payload : nullptr;
+			const auto& rows = _model.rows();
+			if (index < 0 || index >= static_cast<int>(rows.size())) return {};
+			return rows[static_cast<size_t>(index)].data;
 		}
 		[[nodiscard]] bool header_drag_active_for_test() const { return _drag.active(); }
 
-		void set_on_selection(std::function<void(std::shared_ptr<void>)> callback)
-		{
-			_on_selection = std::move(callback);
-		}
-		void set_popup(std::function<std::vector<ui::command_ptr>(std::shared_ptr<void>)> callback)
+		void set_on_selection(std::function<void(const row_payload&)> callback) { _on_selection = std::move(callback); }
+		void set_popup(std::function<std::vector<ui::command_ptr>(const row_payload&)> callback)
 		{
 			_popup = std::move(callback);
 		}
@@ -463,73 +422,73 @@ namespace
 			             core::color(_theme.tool_background, dc.colors.alpha));
 		}
 
-		bool on_key(const char32_t key, const platform::key_state keys) override
+		bool on_event(const ui::control_event& event) override
 		{
-			if (key == platform::keys::HOME || key == platform::keys::END || key == platform::keys::PRIOR ||
-			    key == platform::keys::NEXT)
+			return ui::dispatch_or(event, [this](const ui::control_event& e) { return ui::list_view::on_event(e); },
+			                       [this](const ui::key_event& e) -> bool
 			{
-				if (_items.empty()) return true;
-				const auto row_height = std::max(1, _font_extent.cy + _theme.padding_y * 2);
-				const auto page = std::max(1, _view_extent.cy / row_height);
-				if (key == platform::keys::HOME) select_position(0);
-				else if (key == platform::keys::END) select_position(static_cast<int>(_items.size()) - 1);
-				else
+				if (e.key == platform::key::home || e.key == platform::key::end || e.key == platform::key::page_up ||
+				    e.key == platform::key::page_down)
 				{
-					const auto delta = key == platform::keys::PRIOR ? -page : page;
-					const auto current = selected_index();
-					select_position(current < 0 ? (delta < 0 ? 0 : page) : current + delta);
+					if (_items.empty()) return true;
+					const auto row_height = std::max(1, _font_extent.cy + _theme.padding_y * 2);
+					const auto page = std::max(1, _view_extent.cy / row_height);
+					if (e.key == platform::key::home) select_position(0);
+					else if (e.key == platform::key::end) select_position(static_cast<int>(_items.size()) - 1);
+					else
+					{
+						const auto delta = e.key == platform::key::page_up ? -page : page;
+						const auto current = selected_index();
+						select_position(current < 0 ? (delta < 0 ? 0 : page) : current + delta);
+					}
+					return true;
 				}
-				return true;
-			}
-			return ui::list_view::on_key(key, keys);
-		}
-
-		void on_pointer_down(const platform::pointer_event& e) override
-		{
-			if (e.loc.y < _header_height)
+				return ui::list_view::on_event(e);
+			},
+			                       [this](const ui::pointer_down_event& e)
 			{
-				if (const auto column = edge_column(e.loc.x); column >= 0)
+				if (e.loc.y < _header_height)
 				{
-					take_focus(false);
-					_drag.begin(column, e.loc.x);
-					if (host()) host()->capture_pointer(true);
+					if (const auto column = edge_column(e.loc.x); column >= 0)
+					{
+						take_focus(false);
+						_drag.begin(column, e.loc.x);
+						if (host()) host()->capture_pointer(true);
+						return;
+					}
+				}
+				ui::list_view::on_event(e);
+			},
+			                       [this](const ui::pointer_move_event& e)
+			{
+				if (_drag.active())
+				{
+					if (!e.captured)
+					{
+						_drag.capture_changed();
+						return;
+					}
+					const auto delta = _drag.move(e.loc.x);
+					if (delta != 0)
+					{
+						_columns[_drag.column].weight = std::max(sysmate::ui::scale(30, _theme.dpi_scale),
+						                                         _columns[_drag.column].weight + delta);
+						layout_list();
+					}
 					return;
 				}
-			}
-			ui::list_view::on_pointer_down(e);
-		}
-
-		void on_pointer_move(const platform::pointer_event& e) override
-		{
-			if (_drag.active())
+				ui::list_view::on_event(e);
+			}, [this](const ui::pointer_up_event& e)
 			{
-				if (!e.captured)
+				if (_drag.active())
 				{
 					_drag.capture_changed();
+					if (host()) host()->capture_pointer(false);
+					invalidate();
 					return;
 				}
-				const auto delta = _drag.move(e.loc.x);
-				if (delta != 0)
-				{
-					_columns[_drag.column].weight = std::max(sysmate::ui::scale(30, _theme.dpi_scale),
-					                                         _columns[_drag.column].weight + delta);
-					layout_list();
-				}
-				return;
-			}
-			ui::list_view::on_pointer_move(e);
-		}
-
-		void on_pointer_up(const platform::pointer_event& e) override
-		{
-			if (_drag.active())
-			{
-				_drag.capture_changed();
-				if (host()) host()->capture_pointer(false);
-				invalidate();
-				return;
-			}
-			ui::list_view::on_pointer_up(e);
+				ui::list_view::on_event(e);
+			});
 		}
 
 		platform::cursor cursor_at(const core::pointi loc) const override
@@ -548,22 +507,86 @@ namespace
 
 		void on_item_selected(const ui::list_item_ptr& item, const bool) override
 		{
-			const auto tag = item ? std::static_pointer_cast<row_tag>(item->data) : nullptr;
-			_model.select_id(tag ? tag->id : 0);
-			if (_on_selection) _on_selection(tag ? tag->payload : nullptr);
+			row_payload payload;
+			const auto it = std::find(_items.begin(), _items.end(), item);
+			if (it != _items.end())
+			{
+				const auto& row = _model.rows()[static_cast<size_t>(it - _items.begin())];
+				_model.select_id(row.id);
+				payload = row.data;
+			}
+			else _model.select_id(0);
+			if (_on_selection) _on_selection(payload);
+		}
+	};
+
+	// The window's content, which owns each of its parts: the tab strip, the filter box, every tab's page and the
+	// buttons under the lists. The application reaches a part through its dashboard() when it uses it. Empty until
+	// start fills it at the window's scale.
+	class dashboard_element final : public ui::element
+	{
+	public:
+		ui::tab_strip_ptr tabs;
+		ui::edit_ptr filter_edit;
+		std::unique_ptr<performance_element> performance;
+		std::unique_ptr<table_view> process_view;
+		std::unique_ptr<table_view> module_view;
+		std::unique_ptr<table_view> network_view;
+		std::unique_ptr<table_view> window_view;
+		std::unique_ptr<table_view> property_view;
+		std::unique_ptr<about_element> about;
+		std::array<ui::button_ptr, 3> action_buttons;
+		std::function<void(render::measure_context&, core::recti)> layout_children;
+		std::function<void()> on_destroy;
+		core::color32 background = core::rgb(30, 30, 30);
+
+		dashboard_element()
+		{
+			padding(0);
+			margin(0);
+		}
+
+		~dashboard_element() override
+		{
+			if (on_destroy) on_destroy();
+		}
+
+		core::sizei measure(render::measure_context&, const int width_limit) const override { return {width_limit, 0}; }
+
+		void layout(render::measure_context& mc, const core::recti bounds_in) override
+		{
+			bounds = bounds_in;
+			if (layout_children) layout_children(mc, bounds);
+		}
+
+		void render(render::draw_context& dc, const core::pointi offset) const override
+		{
+			dc.draw_rect(bounds.offset(offset), core::color(background, dc.colors.alpha));
+			visit_children([&](const ui::element& part)
+			{
+				if (part.is_visible()) part.render(dc, offset);
+			});
+		}
+
+		// In the order Tab takes the keyboard through them.
+		void visit_children(core::function_ref<void(ui::element&)> visit) const override
+		{
+			ui::element* const parts[] =
+				{tabs.get(),        filter_edit.get(),       performance.get(),       process_view.get(),
+			     module_view.get(), network_view.get(),      window_view.get(),       property_view.get(),
+			     about.get(),       action_buttons[0].get(), action_buttons[1].get(), action_buttons[2].get()};
+			for (auto* const part : parts)
+				if (part) visit(*part);
 		}
 	};
 
 	class sysmate_app final : public ui::shell
 	{
 		sysmate_theme _theme;
-		std::shared_ptr<dashboard_element> _root;
+		bool _root_destroyed = false;
 		ui::command_ptr _focus_filter_command;
 		ui::command_ptr _exit_command;
 		ui::command_ptr _issue_command;
-		ui::tab_strip_ptr _tabs;
-		std::array<ui::button_ptr, 3> _action_buttons;
-		ui::edit_ptr _filter_edit;
 
 		sysmate::native::performance_monitor _monitor;
 		sysmate::native::hardware_info _hardware;
@@ -576,13 +599,6 @@ namespace
 
 		tab_id _tab = tab_id::performance;
 		std::array<std::string, sysmate::ui::tab_count> _filters;
-		std::shared_ptr<performance_element> _performance;
-		std::shared_ptr<table_view> _process_view;
-		std::shared_ptr<table_view> _module_view;
-		std::shared_ptr<table_view> _network_view;
-		std::shared_ptr<table_view> _window_view;
-		std::shared_ptr<table_view> _property_view;
-		std::shared_ptr<about_element> _about;
 
 		bool _offscreen_test = false;
 		bool _ui_test = false;
@@ -592,12 +608,14 @@ namespace
 		bool _offscreen_ok = true;
 		int _test_checks = 0;
 		int _test_failures = 0;
-		std::vector<std::shared_ptr<process_info>> _ui_process_fixture;
-		std::vector<std::shared_ptr<network_connection>> _ui_network_fixture;
-		std::vector<std::shared_ptr<window_info>> _ui_window_fixture;
+		std::vector<process_info> _ui_process_fixture;
+		std::vector<network_connection> _ui_network_fixture;
+		std::vector<window_info> _ui_window_fixture;
 		double _last_sample = 0.0;
 		bool _sampled_once = false;
 		double _dpi_scale = 1.0;
+		// Declared last so guarded UI/command callbacks disarm before any app state tears down.
+		platform::ui_scope _scope;
 
 		[[nodiscard]] bool has_filter() const
 		{
@@ -616,59 +634,61 @@ namespace
 			auto result = std::make_shared<ui::command>();
 			result->id = id;
 			result->text = text;
-			result->invoke = std::move(invoke);
+			result->invoke = _scope.guard(std::move(invoke));
 			result->accelerators.assign(accelerators.begin(), accelerators.end());
 			return result;
 		}
 
-		std::weak_ptr<sysmate_app> weak_self() { return std::static_pointer_cast<sysmate_app>(shared_from_this()); }
+		// The content, which owns the views: null before init has made it and once final_exit has let it go.
+		[[nodiscard]] dashboard_element* dashboard() const { return static_cast<dashboard_element*>(content()); }
 
 		void initialize_ui_fixture()
 		{
 			if (!_ui_test) return;
-			auto first = std::make_shared<process_info>();
-			first->pid = 41001;
-			first->created = 1001;
-			first->name = "zeta-\xC3\xA9.exe";
-			first->path = "C:\\fixture\\zeta.exe";
-			first->working_set = 20 * 1024 * 1024;
-			auto second = std::make_shared<process_info>();
-			second->pid = 41002;
-			second->created = 1002;
-			second->name = "alpha-\xE7\x8C\xAB.exe";
-			second->path = "C:\\fixture\\alpha.exe";
-			second->working_set = 5 * 1024 * 1024;
+			process_info first;
+			first.pid = 41001;
+			first.created = 1001;
+			first.name = "zeta-\xC3\xA9.exe";
+			first.path = "C:\\fixture\\zeta.exe";
+			first.working_set = 20 * 1024 * 1024;
+			process_info second;
+			second.pid = 41002;
+			second.created = 1002;
+			second.name = "alpha-\xE7\x8C\xAB.exe";
+			second.path = "C:\\fixture\\alpha.exe";
+			second.working_set = 5 * 1024 * 1024;
 			_ui_process_fixture = {first, second};
 
-			auto connection = std::make_shared<network_connection>();
-			connection->protocol = "TCP";
-			connection->local_address = "127.0.0.1:41001";
-			connection->remote_address = "127.0.0.1:443";
-			connection->state = "ESTABLISHED";
-			connection->pid = first->pid;
-			connection->process_name = first->name;
-			_ui_network_fixture = {connection};
+			network_connection connection;
+			connection.protocol = "TCP";
+			connection.local_address = "127.0.0.1:41001";
+			connection.remote_address = "127.0.0.1:443";
+			connection.state = "ESTABLISHED";
+			connection.pid = first.pid;
+			connection.process_name = first.name;
+			_ui_network_fixture = {std::move(connection)};
 
-			auto window = std::make_shared<window_info>();
-			window->window_id = 0x1234;
-			window->title = "Fixture Window";
-			window->class_name = "SysMateFixture";
-			window->pid = first->pid;
-			window->tid = 41003;
-			window->bounds = {10, 20, 410, 320};
-			window->style = 0x10;
-			window->extended_style = 0x20;
-			_ui_window_fixture = {window};
+			window_info window;
+			window.window_id = 0x1234;
+			window.title = "Fixture Window";
+			window.class_name = "SysMateFixture";
+			window.pid = first.pid;
+			window.tid = 41003;
+			window.bounds = {10, 20, 410, 320};
+			window.style = 0x10;
+			window.extended_style = 0x20;
+			_ui_window_fixture = {std::move(window)};
 		}
 
 		void refresh_processes()
 		{
-			std::vector<sysmate::ui::row> rows;
-			const auto add = [&rows](const std::shared_ptr<process_info>& process)
+			std::vector<table_row> rows;
+			const auto add = [&rows](process_info process)
 			{
-				rows.push_back({process_identity(*process),
-				                {process->name, std::format("{}", process->pid), format_bytes(process->working_set)},
-				                process});
+				const auto id = process_identity(process);
+				std::vector<std::string> cells = {process.name, std::format("{}", process.pid),
+				                                  format_bytes(process.working_set)};
+				rows.push_back({id, std::move(cells), std::move(process)});
 			};
 			if (_ui_test)
 			{
@@ -676,38 +696,42 @@ namespace
 			}
 			else
 			{
-				for (const auto& process : sysmate::native::snapshot_processes())
-					add(std::make_shared<process_info>(process));
+				for (auto& process : sysmate::native::snapshot_processes()) add(std::move(process));
 			}
-			_process_view->set_empty_text(_filters[1].empty() ? "Empty" : "No matching items");
-			_process_view->set_filter(_filters[1]);
-			_process_view->set_rows(std::move(rows));
-			process_selected(_process_view->selected_data());
+			auto& view = *dashboard()->process_view;
+			view.set_empty_text(_filters[1].empty() ? "Empty" : "No matching items");
+			view.set_filter(_filters[1]);
+			view.set_rows(std::move(rows));
+			process_selected(view.selected_data());
 		}
 
 		void refresh_modules(const uint32_t pid)
 		{
-			std::vector<sysmate::ui::row> rows;
-			for (const auto& module : sysmate::native::snapshot_modules(pid))
+			std::vector<table_row> rows;
+			for (auto& module : sysmate::native::snapshot_modules(pid))
 			{
-				auto payload = std::make_shared<sysmate::native::module_info>(module);
-				rows.push_back({module_identity(module.path, module.size),
-				                {module.name, module.path, format_bytes(module.size)},
-				                payload});
+				const auto id = module_identity(module.path, module.size);
+				std::vector<std::string> cells = {module.name, module.path, format_bytes(module.size)};
+				rows.push_back({id, std::move(cells), std::move(module)});
 			}
-			_module_view->set_empty_text(modules_unavailable_text);
-			_module_view->set_rows(std::move(rows));
+			auto& view = *dashboard()->module_view;
+			view.set_empty_text(modules_unavailable_text);
+			view.set_rows(std::move(rows));
 		}
 
 		void refresh_network()
 		{
-			std::vector<sysmate::ui::row> rows;
-			const auto add = [&rows](const std::shared_ptr<network_connection>& connection)
+			std::vector<table_row> rows;
+			const auto add = [&rows](network_connection connection)
 			{
-				rows.push_back({network_identity(*connection),
-				                {connection->protocol, connection->local_address, connection->remote_address,
-				                 connection->state, std::format("{}", connection->pid), connection->process_name},
-				                connection});
+				const auto id = network_identity(connection);
+				std::vector<std::string> cells = {connection.protocol,
+				                                  connection.local_address,
+				                                  connection.remote_address,
+				                                  connection.state,
+				                                  std::format("{}", connection.pid),
+				                                  connection.process_name};
+				rows.push_back({id, std::move(cells), std::move(connection)});
 			};
 			if (_ui_test)
 			{
@@ -715,23 +739,24 @@ namespace
 			}
 			else
 			{
-				for (const auto& connection : sysmate::native::snapshot_network())
-					add(std::make_shared<network_connection>(connection));
+				for (auto& connection : sysmate::native::snapshot_network()) add(std::move(connection));
 			}
-			_network_view->set_empty_text(_filters[2].empty() ? "Empty" : "No matching items");
-			_network_view->set_filter(_filters[2]);
-			_network_view->set_rows(std::move(rows));
+			auto& view = *dashboard()->network_view;
+			view.set_empty_text(_filters[2].empty() ? "Empty" : "No matching items");
+			view.set_filter(_filters[2]);
+			view.set_rows(std::move(rows));
 		}
 
 		void refresh_windows()
 		{
-			std::vector<sysmate::ui::row> rows;
-			const auto add = [&rows](const std::shared_ptr<window_info>& window)
+			std::vector<table_row> rows;
+			const auto add = [&rows](window_info window)
 			{
-				rows.push_back({window_identity(*window),
-				                {window->title.empty() ? window->class_name : window->title, window->class_name,
-				                 std::format("{}", window->pid), std::format("0x{:X}", window->window_id)},
-				                window});
+				const auto id = window_identity(window);
+				std::vector<std::string> cells = {window.title.empty() ? window.class_name : window.title,
+				                                  window.class_name, std::format("{}", window.pid),
+				                                  std::format("0x{:X}", window.window_id)};
+				rows.push_back({id, std::move(cells), std::move(window)});
 			};
 			if (_ui_test)
 			{
@@ -739,25 +764,24 @@ namespace
 			}
 			else
 			{
-				for (const auto& window : sysmate::native::snapshot_windows())
-					add(std::make_shared<window_info>(window));
+				for (auto& window : sysmate::native::snapshot_windows()) add(std::move(window));
 			}
-			_window_view->set_empty_text(!sysmate::native::lists_windows()
-			                                 ? "This system does not list other programs' windows"
-			                             : _filters[3].empty() ? "Empty"
-			                                                   : "No matching items");
-			_window_view->set_filter(_filters[3]);
-			_window_view->set_rows(std::move(rows));
-			window_selected(_window_view->selected_data());
+			auto& view = *dashboard()->window_view;
+			view.set_empty_text(!sysmate::native::lists_windows() ? "This system does not list other programs' windows"
+			                    : _filters[3].empty()             ? "Empty"
+			                                                      : "No matching items");
+			view.set_filter(_filters[3]);
+			view.set_rows(std::move(rows));
+			window_selected(view.selected_data());
 		}
 
-		void refresh_about() { _about->set_rows(sysmate::native::collect_system_summary(_hardware)); }
+		void refresh_about() { dashboard()->about->set_rows(sysmate::native::collect_system_summary(_hardware)); }
 
 		void refresh_current()
 		{
 			switch (_tab)
 			{
-			case tab_id::performance: frame()->invalidate(); break;
+			case tab_id::performance: frame().invalidate(); break;
 			case tab_id::processes: refresh_processes(); break;
 			case tab_id::network: refresh_network(); break;
 			case tab_id::windows: refresh_windows(); break;
@@ -765,22 +789,23 @@ namespace
 			}
 		}
 
-		void process_selected(const std::shared_ptr<void>& payload)
+		void process_selected(const row_payload& payload)
 		{
-			const auto process = std::static_pointer_cast<process_info>(payload);
-			if (process) refresh_modules(process->pid);
+			if (const auto* process = std::get_if<process_info>(&payload)) refresh_modules(process->pid);
 			else
 			{
-				_module_view->set_empty_text(select_process_text);
-				_module_view->set_rows({});
+				auto& view = *dashboard()->module_view;
+				view.set_empty_text(select_process_text);
+				view.set_rows({});
 			}
 		}
 
-		void window_selected(const std::shared_ptr<void>& payload)
+		void window_selected(const row_payload& payload)
 		{
-			std::vector<sysmate::ui::row> rows;
-			const auto window = std::static_pointer_cast<window_info>(payload);
-			_property_view->set_empty_text(sysmate::native::lists_windows() ? select_window_text : "");
+			std::vector<table_row> rows;
+			const auto* window = std::get_if<window_info>(&payload);
+			auto& view = *dashboard()->property_view;
+			view.set_empty_text(sysmate::native::lists_windows() ? select_window_text : "");
 			if (window)
 			{
 				const auto add = [&rows](std::string name, std::string value)
@@ -799,7 +824,7 @@ namespace
 				add("Style", format_hex(window->style));
 				add("ExStyle", format_hex(window->extended_style));
 			}
-			_property_view->set_rows(std::move(rows));
+			view.set_rows(std::move(rows));
 		}
 
 		void show_error(const std::string_view text)
@@ -808,58 +833,54 @@ namespace
 			                      {platform::message_box_buttons::ok, platform::message_box_icon::warning});
 		}
 
-		void show_process(const std::shared_ptr<process_info>& process)
+		void show_process(const process_info& process)
 		{
-			if (!process) return;
-			if (process->path.empty())
+			if (process.path.empty())
 			{
 				show_error("The process path is unavailable.");
 				return;
 			}
 			std::string error;
-			if (!sysmate::native::show_process_in_explorer(*process, error)) show_error(error);
+			if (!sysmate::native::show_process_in_explorer(process, error)) show_error(error);
 		}
 
-		void kill_process(const std::shared_ptr<process_info>& process)
+		void kill_process(const process_info& process)
 		{
-			if (!process) return;
 			const auto answer = platform::message_box(
 				nullptr,
-				std::format("Terminate {} (PID {})?\n\nUnsaved work in this process will be lost.", process->name,
-			                process->pid),
+				std::format("Terminate {} (PID {})?\n\nUnsaved work in this process will be lost.", process.name,
+			                process.pid),
 				"SysMate", {platform::message_box_buttons::ok_cancel, platform::message_box_icon::warning});
 			if (answer != platform::message_box_result::ok) return;
 			std::string error;
-			if (!sysmate::native::terminate_process(*process, error)) show_error(error);
+			if (!sysmate::native::terminate_process(process, error)) show_error(error);
 			refresh_processes();
 		}
 
-		void show_module(const std::shared_ptr<sysmate::native::module_info>& module)
+		void show_module(const module_info& module)
 		{
-			if (!module || module->path.empty()) return;
+			if (module.path.empty()) return;
 			process_info process;
-			process.path = module->path;
+			process.path = module.path;
 			std::string error;
 			if (!sysmate::native::show_process_in_explorer(process, error)) show_error(error);
 		}
 
-		void show_window_process(const std::shared_ptr<window_info>& window)
+		void show_window_process(const window_info& window)
 		{
-			if (!window) return;
 			std::string error;
-			if (!sysmate::native::show_window_process_in_explorer(*window, error)) show_error(error);
+			if (!sysmate::native::show_window_process_in_explorer(window, error)) show_error(error);
 		}
 
-		void close_window(const std::shared_ptr<window_info>& window)
+		void close_window(const window_info& window)
 		{
-			if (!window) return;
-			const auto title = window->title.empty() ? window->class_name : window->title;
+			const auto title = window.title.empty() ? window.class_name : window.title;
 			const auto answer = platform::message_box(nullptr, std::format("Close \"{}\"?", title), "SysMate",
 			                                          {platform::message_box_buttons::ok_cancel,
 			                                           platform::message_box_icon::warning});
 			if (answer != platform::message_box_result::ok) return;
 			std::string error;
-			if (!sysmate::native::close_window(*window, error)) show_error(error);
+			if (!sysmate::native::close_window(window, error)) show_error(error);
 		}
 
 		void copy_about()
@@ -876,68 +897,58 @@ namespace
 			if (!sysmate::native::open_issue_url(error)) show_error(error);
 		}
 
-		std::vector<ui::command_ptr> popup_for_process(const std::shared_ptr<void>& payload)
+		std::vector<ui::command_ptr> popup_for_process(const row_payload& payload)
 		{
-			const auto process = std::static_pointer_cast<process_info>(payload);
+			const auto* process = std::get_if<process_info>(&payload);
 			if (!process) return {};
-			const auto weak = weak_self();
-			auto show = command({}, std::format("Show in {}", sysmate::native::file_browser_name()), [weak, process]
-			{
-				if (const auto self = weak.lock()) self->show_process(process);
-			});
+			auto show = command({}, std::format("Show in {}", sysmate::native::file_browser_name()),
+			                    [this, value = *process] { show_process(value); });
 			show->enable = !process->path.empty();
-			return {std::move(show), command({}, "Kill Process", [weak, process]
-			{
-				if (const auto self = weak.lock()) self->kill_process(process);
-			})};
+			return {std::move(show), command({}, "Kill Process", [this, value = *process] { kill_process(value); })};
 		}
 
-		std::vector<ui::command_ptr> popup_for_module(const std::shared_ptr<void>& payload)
+		std::vector<ui::command_ptr> popup_for_module(const row_payload& payload)
 		{
-			const auto module = std::static_pointer_cast<sysmate::native::module_info>(payload);
+			const auto* module = std::get_if<module_info>(&payload);
 			if (!module) return {};
-			const auto weak = weak_self();
-			return {command({}, std::format("Show in {}", sysmate::native::file_browser_name()), [weak, module]
-			{
-				if (const auto self = weak.lock()) self->show_module(module);
-			})};
+			return {command({}, std::format("Show in {}", sysmate::native::file_browser_name()),
+			                [this, value = *module] { show_module(value); })};
 		}
 
-		std::vector<ui::command_ptr> popup_for_window(const std::shared_ptr<void>& payload)
+		std::vector<ui::command_ptr> popup_for_window(const row_payload& payload)
 		{
-			const auto window = std::static_pointer_cast<window_info>(payload);
+			const auto* window = std::get_if<window_info>(&payload);
 			if (!window) return {};
-			const auto weak = weak_self();
 			return {command({}, std::format("Show in {}", sysmate::native::file_browser_name()),
-			                [weak, window]
-			{
-				if (const auto self = weak.lock()) self->show_window_process(window);
-			}),
-			        command({}, "Close Window", [weak, window]
-			{
-				if (const auto self = weak.lock()) self->close_window(window);
-			})};
+			                [this, value = *window] { show_window_process(value); }),
+			        command({}, "Close Window", [this, value = *window] { close_window(value); })};
 		}
 
 		void action(const int index)
 		{
+			const auto& d = *dashboard();
 			switch (_tab)
 			{
 			case tab_id::processes:
 				if (index == 0) refresh_processes();
-				else if (index == 1)
-					show_process(std::static_pointer_cast<process_info>(_process_view->selected_data()));
-				else if (index == 2)
-					kill_process(std::static_pointer_cast<process_info>(_process_view->selected_data()));
+				else if (const auto selected = d.process_view->selected_data();
+				         const auto* process = std::get_if<process_info>(&selected))
+				{
+					if (index == 1) show_process(*process);
+					else if (index == 2) kill_process(*process);
+				}
 				break;
 			case tab_id::network:
 				if (index == 0) refresh_network();
 				break;
 			case tab_id::windows:
 				if (index == 0) refresh_windows();
-				else if (index == 1)
-					show_window_process(std::static_pointer_cast<window_info>(_window_view->selected_data()));
-				else if (index == 2) close_window(std::static_pointer_cast<window_info>(_window_view->selected_data()));
+				else if (const auto selected = d.window_view->selected_data();
+				         const auto* window = std::get_if<window_info>(&selected))
+				{
+					if (index == 1) show_window_process(*window);
+					else if (index == 2) close_window(*window);
+				}
 				break;
 			case tab_id::about:
 				if (index == 0) refresh_about();
@@ -950,20 +961,21 @@ namespace
 
 		void update_visibility()
 		{
+			auto& d = *dashboard();
 			const auto process = _tab == tab_id::processes;
 			const auto network = _tab == tab_id::network;
 			const auto windows = _tab == tab_id::windows;
 			const auto about = _tab == tab_id::about;
-			_performance->is_visible(_tab == tab_id::performance);
-			_process_view->is_visible(process);
-			_module_view->is_visible(process);
-			_network_view->is_visible(network);
-			_window_view->is_visible(windows);
-			_property_view->is_visible(windows);
-			_about->is_visible(about);
-			_filter_edit->is_visible(has_filter());
+			d.performance->is_visible(_tab == tab_id::performance);
+			d.process_view->is_visible(process);
+			d.module_view->is_visible(process);
+			d.network_view->is_visible(network);
+			d.window_view->is_visible(windows);
+			d.property_view->is_visible(windows);
+			d.about->is_visible(about);
+			d.filter_edit->is_visible(has_filter());
 			if (_focus_filter_command) _focus_filter_command->enable = has_filter();
-			_tabs->select(static_cast<int>(_tab));
+			d.tabs->select(static_cast<int>(_tab));
 
 			// The same words as the rows' context menus, and Refresh first wherever it is offered.
 			const auto show_in = std::format("Show in {}", sysmate::native::file_browser_name());
@@ -978,22 +990,23 @@ namespace
 			auto current_labels = labels[static_cast<size_t>(_tab)];
 			// Where the system lists no other programs' windows, the Windows tab has nothing to act on.
 			if (_tab == tab_id::windows && !sysmate::native::lists_windows()) current_labels = {};
-			for (size_t i = 0; i < _action_buttons.size(); ++i)
+			for (size_t i = 0; i < d.action_buttons.size(); ++i)
 			{
-				_action_buttons[i]->text(current_labels[i]);
-				_action_buttons[i]->is_visible(!current_labels[i].empty());
+				d.action_buttons[i]->text(current_labels[i]);
+				d.action_buttons[i]->is_visible(!current_labels[i].empty());
 			}
 		}
 
 		void focus_current_page()
 		{
+			const auto& d = *dashboard();
 			switch (_tab)
 			{
-			case tab_id::processes: _process_view->focus(); break;
-			case tab_id::network: _network_view->focus(); break;
-			case tab_id::windows: _window_view->focus(); break;
+			case tab_id::processes: d.process_view->focus(); break;
+			case tab_id::network: d.network_view->focus(); break;
+			case tab_id::windows: d.window_view->focus(); break;
 			case tab_id::performance:
-			case tab_id::about: frame()->focus(); break;
+			case tab_id::about: frame().focus(); break;
 			}
 		}
 
@@ -1002,21 +1015,23 @@ namespace
 			if (index < 0 || index >= sysmate::ui::tab_count) return;
 			const auto next = static_cast<tab_id>(index);
 			if (next == _tab) return;
-			if (_filter_edit && has_filter()) _filters[static_cast<size_t>(_tab)] = _filter_edit->text();
+			auto& filter_edit = *dashboard()->filter_edit;
+			if (has_filter()) _filters[static_cast<size_t>(_tab)] = filter_edit.text();
 			_tab = next;
-			if (_filter_edit) _filter_edit->text(_filters[static_cast<size_t>(_tab)]);
+			filter_edit.text(_filters[static_cast<size_t>(_tab)]);
 			update_visibility();
-			frame()->layout();
+			frame().layout();
 			refresh_current();
 			focus_current_page();
 		}
 
 		void layout_root(render::measure_context& mc, const core::recti bounds)
 		{
+			auto& d = *dashboard();
 			// The buttons grow where the system's UI font sets a label larger than their usual size.
 			int label_width = 0;
 			int label_height = 0;
-			for (const auto& button : _action_buttons)
+			for (const auto& button : d.action_buttons)
 			{
 				if (!button->is_visible()) continue;
 				const auto natural = button->measure(mc, bounds.width());
@@ -1026,20 +1041,20 @@ namespace
 			const auto l = sysmate::ui::make_layout({bounds.width(), bounds.height()}, _theme.dpi_scale, _tab,
 			                                        label_width, label_height);
 			const auto origin = bounds.top_left();
-			_tabs->layout(mc, offset_rect(l.tabs, origin));
+			d.tabs->layout(mc, offset_rect(l.tabs, origin));
 
-			_performance->layout(mc, offset_rect(l.page, origin));
-			_process_view->layout(mc, offset_rect(l.primary_pane, origin));
-			_module_view->layout(mc, offset_rect(l.secondary_pane, origin));
-			_network_view->layout(mc, offset_rect(l.page, origin));
-			_window_view->layout(mc, offset_rect(l.primary_pane, origin));
-			_property_view->layout(mc, offset_rect(l.secondary_pane, origin));
-			_about->layout(mc, offset_rect(l.page, origin));
-			_filter_edit->layout(mc, offset_rect(l.filter, origin));
-			for (size_t i = 0; i < _action_buttons.size() && i < l.buttons.size(); ++i)
-				_action_buttons[i]->layout(mc, offset_rect(l.buttons[i], origin));
-			for (size_t i = l.buttons.size(); i < _action_buttons.size(); ++i)
-				_action_buttons[i]->layout(mc, {0, 0, 0, 0});
+			d.performance->layout(mc, offset_rect(l.page, origin));
+			d.process_view->layout(mc, offset_rect(l.primary_pane, origin));
+			d.module_view->layout(mc, offset_rect(l.secondary_pane, origin));
+			d.network_view->layout(mc, offset_rect(l.page, origin));
+			d.window_view->layout(mc, offset_rect(l.primary_pane, origin));
+			d.property_view->layout(mc, offset_rect(l.secondary_pane, origin));
+			d.about->layout(mc, offset_rect(l.page, origin));
+			d.filter_edit->layout(mc, offset_rect(l.filter, origin));
+			for (size_t i = 0; i < d.action_buttons.size() && i < l.buttons.size(); ++i)
+				d.action_buttons[i]->layout(mc, offset_rect(l.buttons[i], origin));
+			for (size_t i = l.buttons.size(); i < d.action_buttons.size(); ++i)
+				d.action_buttons[i]->layout(mc, {0, 0, 0, 0});
 		}
 
 		// What a chart's heading says it reads now.
@@ -1166,7 +1181,7 @@ namespace
 				_history[i].push_back(values[i]);
 				while (_history[i].size() > 60) _history[i].pop_front();
 			}
-			frame()->invalidate();
+			frame().invalidate();
 		}
 
 		void offscreen_check(const bool condition, const std::string_view message)
@@ -1182,37 +1197,38 @@ namespace
 
 		void run_offscreen_step()
 		{
+			const auto& d = *dashboard();
 			switch (_offscreen_step++)
 			{
 			case 0:
 				switch_tab(static_cast<int>(tab_id::processes));
-				offscreen_check(_process_view->select_first_for_test(), "process selection is reachable");
-				_offscreen_selected = _process_view->selected_id();
+				offscreen_check(d.process_view->select_first_for_test(), "process selection is reachable");
+				_offscreen_selected = d.process_view->selected_id();
 				break;
 			case 1:
 				refresh_processes();
-				offscreen_check(_offscreen_selected != 0 && _process_view->selected_id() == _offscreen_selected,
+				offscreen_check(_offscreen_selected != 0 && d.process_view->selected_id() == _offscreen_selected,
 				                "selection identity survives refresh");
 				break;
 			case 2:
 				switch_tab(static_cast<int>(tab_id::network));
-				offscreen_check(_network_view != nullptr, "network view survives tab switch");
+				offscreen_check(d.network_view != nullptr, "network view survives tab switch");
 				break;
 			case 3:
 				switch_tab(static_cast<int>(tab_id::windows));
-				offscreen_check(_window_view != nullptr, "window view survives tab switch");
+				offscreen_check(d.window_view != nullptr, "window view survives tab switch");
 				break;
 			case 4:
 				switch_tab(static_cast<int>(tab_id::about));
-				offscreen_check(_about != nullptr, "about view survives tab switch");
+				offscreen_check(d.about != nullptr, "about view survives tab switch");
 				break;
 			case 5:
 				switch_tab(static_cast<int>(tab_id::performance));
-				offscreen_check(_performance != nullptr, "chart view survives tab switch");
+				offscreen_check(d.performance != nullptr, "chart view survives tab switch");
 				break;
 			default:
 				platform::write_stdout(std::format("offscreen: lifecycle {}\n", _offscreen_ok ? "passed" : "FAILED"));
-				window()->close();
+				window().close();
 				_offscreen_step = -1;
 				break;
 			}
@@ -1231,66 +1247,72 @@ namespace
 
 		void run_ui_test()
 		{
+			auto& d = *dashboard();
+			auto& processes = *d.process_view;
+			auto& filter = *d.filter_edit;
 			switch_tab(static_cast<int>(tab_id::processes));
-			ui_test_check(_process_view->bounds.width() > 0 && _process_view->bounds.height() > 0,
+			ui_test_check(processes.bounds.width() > 0 && processes.bounds.height() > 0,
 			              "real process client geometry");
-			ui_test_check(_process_view->row_count_for_test() == 2, "deterministic fixture rows");
+			ui_test_check(processes.row_count_for_test() == 2, "deterministic fixture rows");
 
 			ui::test::fake_draw_context draw;
-			_process_view->paint(draw, false);
+			processes.paint(draw, false);
 			ui_test_check(!draw.texts.empty() && !draw.fills.empty(), "actual list view records drawing");
 
-			_process_view->on_pointer_down({.loc = {10, 2}, .keys = {}});
-			const auto sorted = std::static_pointer_cast<process_info>(_process_view->payload_for_test(0));
+			processes.send_event(ui::pointer_down_event{{.loc = {10, 2}, .keys = {}}});
+			const auto sorted_payload = processes.payload_for_test(0);
+			const auto* sorted = std::get_if<process_info>(&sorted_payload);
 			ui_test_check(sorted && sorted->pid == 41002, "actual header click sorts fixture rows");
 
-			ui_test_check(_process_view->select_first_for_test(), "actual list selection callback");
-			const auto selected_payload = _process_view->selected_data();
-			const auto selected_id = _process_view->selected_id();
+			ui_test_check(processes.select_first_for_test(), "actual list selection callback");
+			const auto selected_payload = processes.selected_data();
+			const auto selected_id = processes.selected_id();
 			refresh_processes();
-			ui_test_check(selected_id != 0 && _process_view->selected_id() == selected_id &&
-			                  _process_view->selected_data() == selected_payload,
+			ui_test_check(selected_id != 0 && processes.selected_id() == selected_id &&
+			                  processes.selected_data() == selected_payload,
 			              "refresh preserves payload identity");
 
-			const auto columns = _process_view->column_rects(_process_view->bounds.width());
+			const auto columns = processes.column_rects(processes.bounds.width());
 			if (!columns.empty())
 			{
-				_process_view->on_pointer_down({.loc = {columns.front().right, 2}, .keys = {}});
-				ui_test_check(_process_view->header_drag_active_for_test(), "header drag captures");
-				_process_view->on_pointer_move({.loc = {columns.front().right + 10, 2}, .keys = {}, .captured = false});
-				ui_test_check(!_process_view->header_drag_active_for_test(), "capture loss cancels header drag");
+				processes.send_event(ui::pointer_down_event{{.loc = {columns.front().right, 2}, .keys = {}}});
+				ui_test_check(processes.header_drag_active_for_test(), "header drag captures");
+				processes.send_event(
+					ui::pointer_move_event{{.loc = {columns.front().right + 10, 2}, .keys = {}, .captured = false}});
+				ui_test_check(!processes.header_drag_active_for_test(), "capture loss cancels header drag");
 			}
 
 			// An offscreen window never takes the keyboard, so the focus is the control its input manager holds.
-			const auto input = _filter_edit->input();
-			_filter_edit->text({});
-			_filter_edit->focus();
-			_filter_edit->on_text("\xC3\xA9");
-			_filter_edit->on_text("\xE7\x8C\xAB");
-			ui_test_check(_filter_edit->text() == "\xC3\xA9\xE7\x8C\xAB", "real filter accepts UTF-8 input");
-			ui_test_check(input && input->focused() == _filter_edit, "filter takes focus");
+			const auto input = filter.input();
+			filter.text({});
+			filter.focus();
+			filter.send_event(ui::text_event{"\xC3\xA9"});
+			filter.send_event(ui::text_event{"\xE7\x8C\xAB"});
+			ui_test_check(filter.text() == "\xC3\xA9\xE7\x8C\xAB", "real filter accepts UTF-8 input");
+			ui_test_check(input && input->focused() == &filter, "filter takes focus");
 
-			_filter_edit->on_key('A', {true, false, false});
-			_filter_edit->on_text("x");
-			ui_test_check(_filter_edit->text() == "x", "filter Ctrl+A selects UTF-8 text");
+			filter.send_event(ui::key_event{platform::key::a, {true, false, false}});
+			filter.send_event(ui::text_event{"x"});
+			ui_test_check(filter.text() == "x", "filter Ctrl+A selects UTF-8 text");
 
-			_filter_edit->text("\xC3\xA9\xE7\x8C\xAB");
-			_filter_edit->on_key('A', {true, false, false});
-			_filter_edit->on_key('C', {true, false, false});
+			filter.text("\xC3\xA9\xE7\x8C\xAB");
+			filter.send_event(ui::key_event{platform::key::a, {true, false, false}});
+			filter.send_event(ui::key_event{platform::key::c, {true, false, false}});
 			const auto clipboard = platform::clipboard_text();
-			_filter_edit->text({});
-			_filter_edit->on_key('V', {true, false, false});
-			ui_test_check(!clipboard || _filter_edit->text() == "\xC3\xA9\xE7\x8C\xAB",
+			filter.text({});
+			filter.send_event(ui::key_event{platform::key::v, {true, false, false}});
+			ui_test_check(!clipboard || filter.text() == "\xC3\xA9\xE7\x8C\xAB",
 			              "real filter Ctrl+A clipboard round trip");
 
 			// Tab goes as the frame sends it: to the application, which leaves it, then to the controls.
 			const auto tab = [this, &input]
 			{
-				return !key_down(platform::keys::TAB, {}) && input && input->key_down(platform::keys::TAB, {});
+				return !key_down(platform::key::tab, {}) && input && input->key_down(platform::key::tab, {});
 			};
-			ui_test_check(tab() && input->focused() == _process_view, "filter Tab routes focus to table");
-			ui_test_check(tab() && input->focused() == _module_view, "table Tab routes focus to modules");
-			ui_test_check(tab() && input->focused() == _action_buttons[0], "modules Tab routes focus to actions");
+			ui_test_check(tab() && input->focused() == &processes, "filter Tab routes focus to table");
+			ui_test_check(tab() && input->focused() == d.module_view.get(), "table Tab routes focus to modules");
+			ui_test_check(tab() && input->focused() == d.action_buttons[0].get(),
+			              "modules Tab routes focus to actions");
 
 			// The tabs are a strip worked as a person works it: a press on a tab shows its page, and the arrows on the
 			// strip move along the tabs, round from the last to the first.
@@ -1299,49 +1321,55 @@ namespace
 				ui::send_pointer(frame(), platform::pointer_action::down, platform::pointer_button::left, at);
 				ui::send_pointer(frame(), platform::pointer_action::up, platform::pointer_button::left, at);
 			};
-			press(_tabs->tab_bounds(static_cast<int>(tab_id::network)).center());
-			ui_test_check(_tab == tab_id::network && _network_view->is_visible(), "a press on a tab shows its page");
-			_tabs->focus();
-			ui::send_key(frame(), platform::keys::RIGHT);
-			ui_test_check(_tab == tab_id::windows && _tabs->selected() == static_cast<int>(tab_id::windows),
+			auto& tabs = *d.tabs;
+			press(tabs.tab_bounds(static_cast<int>(tab_id::network)).center());
+			ui_test_check(_tab == tab_id::network && d.network_view->is_visible(), "a press on a tab shows its page");
+			tabs.focus();
+			ui::send_key(frame(), platform::key::right);
+			ui_test_check(_tab == tab_id::windows && tabs.selected() == static_cast<int>(tab_id::windows),
 			              "Right on the tabs shows the next page");
-			_tabs->focus();
-			ui::send_key(frame(), platform::keys::END);
-			_tabs->focus();
-			ui::send_key(frame(), platform::keys::RIGHT);
+			tabs.focus();
+			ui::send_key(frame(), platform::key::end);
+			tabs.focus();
+			ui::send_key(frame(), platform::key::right);
 			ui_test_check(_tab == tab_id::performance, "and goes round from the last to the first");
 			switch_tab(static_cast<int>(tab_id::processes));
 
 			ui::test::fake_measure_context zero_metrics;
-			_root->layout(zero_metrics, {0, 0, 0, 0});
+			d.layout(zero_metrics, {0, 0, 0, 0});
 			ui_test_check(true, "zero-extent layout is handled");
-			frame()->layout();
+			frame().layout();
 
 			platform::write_stdout(std::format("ui-test: lifecycle {}\n", _offscreen_ok ? "passed" : "FAILED"));
-			window()->close();
+			window().close();
 			_ui_test_done = true;
 		}
 
-		void rebuild_filter_edit()
+		ui::edit_ptr make_filter_edit(const std::string_view text)
 		{
-			const auto old = _filter_edit;
-			const auto text = old ? old->text() : std::string{};
-			const auto was_focused = old && old->has_focus();
 			ui::edit_styles styles;
 			styles.font = render::make_font(_theme.edit_font);
 			styles.rounded_corners = false;
 			styles.cue = "Filter";
-			_filter_edit = ui::text_input(text, [this](const std::string& value)
+			auto edit = ui::text_input(text,
+			                           _scope.guard(
+										   [this](const std::string& value)
 			{
 				_filters[static_cast<size_t>(_tab)] = value;
 				refresh_current();
-			}, styles);
-			_filter_edit->set_background(_theme.tool_background);
-			_filter_edit->traits.forwards_unhandled_keys = true;
-			if (_root && old)
-				for (auto& child : _root->children)
-					if (child == old) child = _filter_edit;
-			if (was_focused) _filter_edit->focus();
+			}),
+			                           styles);
+			edit->set_background(_theme.tool_background);
+			edit->traits.forwards_unhandled_keys = true;
+			return edit;
+		}
+
+		void rebuild_filter_edit()
+		{
+			auto& filter_edit = dashboard()->filter_edit;
+			const auto was_focused = filter_edit->has_focus();
+			filter_edit = make_filter_edit(filter_edit->text());
+			if (was_focused) filter_edit->focus();
 		}
 
 		// The tabs share the strip, the one chosen lit in the handle's colour with a line of blue along its top, and
@@ -1363,76 +1391,43 @@ namespace
 
 		void build_ui()
 		{
+			auto& d = *dashboard();
 			const std::vector<std::string> titles(std::begin(tab_names), std::end(tab_names));
 			ui::tab_events events;
-			events.selected = [this](const int index)
-			{
-				switch_tab(index);
-			};
-			_tabs = ui::make_tab_strip(titles, static_cast<int>(_tab), std::move(events), tab_styles());
-			for (size_t i = 0; i < _action_buttons.size(); ++i)
-				_action_buttons[i] = ui::push_button("", [this, i] { action(static_cast<int>(i)); });
-
-			rebuild_filter_edit();
+			events.selected = _scope.guard([this](const int index) { switch_tab(index); });
+			d.tabs = ui::make_tab_strip(titles, static_cast<int>(_tab), std::move(events), tab_styles());
+			d.filter_edit = make_filter_edit({});
 
 			// clang-format off
-			_process_view = std::make_shared<table_view>(_theme, std::vector<ui::list_column>{
+			d.process_view = std::make_unique<table_view>(_theme, std::vector<ui::list_column>{
 				{"Name", 200}, {"PID", 70, true}, {"Memory", 100, true}});
-			_module_view = std::make_shared<table_view>(_theme, std::vector<ui::list_column>{
+			d.module_view = std::make_unique<table_view>(_theme, std::vector<ui::list_column>{
 				{"Module", 180}, {"Path", 300}, {"Size", 80, true}});
-			_network_view = std::make_shared<table_view>(_theme, std::vector<ui::list_column>{
+			d.network_view = std::make_unique<table_view>(_theme, std::vector<ui::list_column>{
 				{"Proto", 60}, {"Local Address", 190}, {"Remote Address", 190},
 				{"State", 110}, {"PID", 70, true}, {"Process", 160}});
-			_window_view = std::make_shared<table_view>(_theme, std::vector<ui::list_column>{
+			d.window_view = std::make_unique<table_view>(_theme, std::vector<ui::list_column>{
 				{"Title", 250}, {"Class", 150}, {"PID", 70, true}, {"Handle", 100}});
-			_property_view = std::make_shared<table_view>(_theme, std::vector<ui::list_column>{
+			d.property_view = std::make_unique<table_view>(_theme, std::vector<ui::list_column>{
 				{"Property", 120}, {"Value", 300}});
 			// clang-format on
-			_module_view->set_empty_text(select_process_text);
+			d.module_view->set_empty_text(select_process_text);
 
-			const auto weak = weak_self();
-			_process_view->set_on_selection([weak](const std::shared_ptr<void>& data)
-			{
-				if (const auto self = weak.lock()) self->process_selected(data);
-			});
-			_process_view->set_popup([weak](const std::shared_ptr<void>& data)
-			{
-				if (const auto self = weak.lock()) return self->popup_for_process(data);
-				return std::vector<ui::command_ptr>{};
-			});
-			_module_view->set_popup([weak](const std::shared_ptr<void>& data)
-			{
-				if (const auto self = weak.lock()) return self->popup_for_module(data);
-				return std::vector<ui::command_ptr>{};
-			});
-			_window_view->set_on_selection([weak](const std::shared_ptr<void>& data)
-			{
-				if (const auto self = weak.lock()) self->window_selected(data);
-			});
-			_window_view->set_popup([weak](const std::shared_ptr<void>& data)
-			{
-				if (const auto self = weak.lock()) return self->popup_for_window(data);
-				return std::vector<ui::command_ptr>{};
-			});
+			// All installed UI callbacks go through _scope so they disarm before sysmate_app tears down.
+			d.process_view->set_on_selection(_scope.guard([this](const row_payload& data) { process_selected(data); }));
+			d.process_view->set_popup(
+				_scope.guard([this](const row_payload& data) { return popup_for_process(data); }));
+			d.module_view->set_popup(_scope.guard([this](const row_payload& data) { return popup_for_module(data); }));
+			d.window_view->set_on_selection(_scope.guard([this](const row_payload& data) { window_selected(data); }));
+			d.window_view->set_popup(_scope.guard([this](const row_payload& data) { return popup_for_window(data); }));
 
-			_performance = std::make_shared<performance_element>([this](render::draw_context& dc, core::recti bounds)
-			{ paint_performance(dc, bounds); });
-			_about = std::make_shared<about_element>(_theme, [this] { frame()->invalidate(); });
-
-			_root->children.push_back(_tabs);
-			_root->children.push_back(_filter_edit);
-			_root->children.push_back(_performance);
-			_root->children.push_back(_process_view);
-			_root->children.push_back(_module_view);
-			_root->children.push_back(_network_view);
-			_root->children.push_back(_window_view);
-			_root->children.push_back(_property_view);
-			_root->children.push_back(_about);
-			for (const auto& button : _action_buttons) _root->children.push_back(button);
-			_root->layout_children = [this](render::measure_context& mc, const core::recti bounds)
-			{
-				layout_root(mc, bounds);
-			};
+			d.performance = std::make_unique<performance_element>(
+				_scope.guard([this](render::draw_context& dc, core::recti bounds) { paint_performance(dc, bounds); }));
+			d.about = std::make_unique<about_element>(_theme, _scope.guard([this] { frame().invalidate(); }));
+			for (size_t i = 0; i < d.action_buttons.size(); ++i)
+				d.action_buttons[i] = ui::push_button("", _scope.guard([this, i] { action(static_cast<int>(i)); }));
+			d.layout_children = _scope.guard([this](render::measure_context& mc, const core::recti bounds)
+			{ layout_root(mc, bounds); });
 			update_visibility();
 		}
 
@@ -1455,12 +1450,355 @@ namespace
 
 		bool parse_command_line(const std::string_view command_line) override
 		{
-			_offscreen_test = command_line.find("--test-offscreen") != std::string_view::npos ||
-			                  command_line.find("/test-offscreen") != std::string_view::npos;
-			_ui_test = command_line.find("--test-ui") != std::string_view::npos ||
-			           command_line.find("/test-ui") != std::string_view::npos;
+			_offscreen_test = command_line.contains("--test-offscreen") || command_line.contains("/test-offscreen");
+			_ui_test = command_line.contains("--test-ui") || command_line.contains("/test-ui");
 			initial_options().offscreen = _offscreen_test || _ui_test;
-			return serve_agent(command_line);
+			const bool console = serve_agent(command_line);
+			if (agent()) add_agent_tools(*agent());
+			return console;
+		}
+
+		core::mcp::server_info agent_info() override
+		{
+			return {.name = "SysMate",
+			        .version = "2.0.0",
+			        .instructions =
+			            "SysMate is a live system monitor for Windows, Linux and macOS. Use system_performance for "
+			            "CPU/memory/disk/network/GPU/handles readings, system_processes to list/sort/filter running "
+			            "processes and inspect a process's loaded modules, system_network to inspect active TCP/UDP "
+			            "sockets and listening ports, system_windows to list top-level desktop windows and their "
+			            "properties, and system_info for hardware and OS summary. All five tools are read-only and "
+			            "also work standalone with -tool:<name>."};
+		}
+
+		std::vector<std::pair<std::string, std::string>> agent_help() override
+		{
+			return {
+				{"overview",
+			     "System inspection in SysMate over MCP:\n"
+			     "- system_performance returns CPU %, memory used/available/total, disk free/total, network "
+			     "throughput, GPU % and handle count (plus recent chart history when the window is running).\n"
+			     "- system_processes lists running processes filtered by name/path/PID and sorted by memory, name "
+			     "or pid; pass pid to also list that process's loaded modules/DLLs.\n"
+			     "- system_network lists active TCP/UDP connections and listening sockets, optionally filtered by "
+			     "port, address, state (e.g. LISTEN), process name or PID.\n"
+			     "- system_windows lists visible top-level windows with title, class, PID, TID, handle, rect and "
+			     "styles (Windows).\n"
+			     "- system_info returns OS, CPU, GPU, memory, disk and uptime summary.\n"
+			     "- command_run view_performance / view_processes / view_network / view_windows / view_about switches "
+			     "tabs before screenshot."},
+			};
+		}
+
+		void add_telemetry_agent_tools(ui::agent_host& host)
+		{
+			{
+				core::mcp::tool t;
+				t.name = "system_performance";
+				t.title = "Sample system performance metrics";
+				t.description =
+					"Returns current CPU %, memory load and bytes, system drive usage, network throughput, GPU % "
+					"and handle count, plus hardware details and recent 1-second chart history when the window is "
+					"running.";
+				t.input_schema = R"json({"type":"object","additionalProperties":false})json";
+				t.annotations.read_only = true;
+				t.handler = [this, &host](const core::mcp::call_ptr& call)
+				{
+					sysmate::native::performance_sample s = _sample;
+					sysmate::native::hardware_info hw = _hardware;
+					if (hw.logical_cores == 0)
+					{
+						_monitor.initialize();
+						hw = _monitor.hardware();
+						s = _monitor.sample();
+					}
+					else if (!host.has_window() || s.memory_total_bytes == 0)
+					{
+						s = _monitor.sample();
+					}
+
+					const uint64_t mem_used = s.memory_total_bytes >= s.memory_available_bytes
+					                              ? s.memory_total_bytes - s.memory_available_bytes
+					                              : 0;
+					const uint64_t disk_used = s.disk_total_bytes >= s.disk_free_bytes
+					                               ? s.disk_total_bytes - s.disk_free_bytes
+					                               : 0;
+
+					core::json::writer json;
+					json.object()
+						.number("cpu_percent", std::round(s.cpu_percent * 10.0) / 10.0)
+						.text("cpu_name", hw.cpu_name)
+						.integer("logical_cores", hw.logical_cores)
+						.integer("cpu_mhz", hw.cpu_mhz)
+						.integer("memory_load_percent", s.memory_load)
+						.integer("memory_used_bytes", static_cast<int64_t>(mem_used))
+						.integer("memory_available_bytes", static_cast<int64_t>(s.memory_available_bytes))
+						.integer("memory_total_bytes", static_cast<int64_t>(s.memory_total_bytes))
+						.number("disk_percent", std::round(s.disk_percent * 10.0) / 10.0)
+						.integer("disk_used_bytes", static_cast<int64_t>(disk_used))
+						.integer("disk_free_bytes", static_cast<int64_t>(s.disk_free_bytes))
+						.integer("disk_total_bytes", static_cast<int64_t>(s.disk_total_bytes))
+						.number("network_bytes_per_second", s.network_bytes_per_second)
+						.boolean("gpu_available", s.gpu_available)
+						.number("gpu_percent", std::round(s.gpu_percent * 10.0) / 10.0)
+						.text("gpu_name", hw.gpu_name)
+						.integer("handle_count", static_cast<int64_t>(s.handle_count))
+						.end_object();
+
+					auto text = std::format(
+						"CPU {:.1f}% ({} cores), Memory {}% ({} / {}), Disk {:.1f}% (free {}), Network {}, GPU {}, "
+						"Handles {}",
+						s.cpu_percent, hw.logical_cores, s.memory_load, format_bytes(mem_used),
+						format_bytes(s.memory_total_bytes), s.disk_percent, format_bytes(s.disk_free_bytes),
+						format_rate(s.network_bytes_per_second),
+						s.gpu_available ? std::format("{:.1f}%", s.gpu_percent) : std::string("n/a"), s.handle_count);
+					call->finish(core::mcp::structured_result(std::move(text), json.str()));
+				};
+				host.add(std::move(t), ui::agent_tier::read, false);
+			}
+
+			{
+				core::mcp::tool t;
+				t.name = "system_info";
+				t.title = "Read hardware and OS summary";
+				t.description =
+					"Returns the system summary from SysMate's About tab: OS build, architecture, CPU, GPU, memory, "
+					"system drive and uptime.";
+				t.input_schema = R"json({"type":"object","additionalProperties":false})json";
+				t.annotations.read_only = true;
+				t.annotations.idempotent = true;
+				t.handler = [this](const core::mcp::call_ptr& call)
+				{
+					sysmate::native::hardware_info hw = _hardware;
+					if (hw.logical_cores == 0)
+					{
+						_monitor.initialize();
+						hw = _monitor.hardware();
+					}
+					const auto rows = sysmate::native::collect_system_summary(hw);
+					core::json::writer json;
+					json.object().key("summary").object();
+					std::string text = "System summary:";
+					for (const auto& [label, value] : rows)
+					{
+						json.text(label, value);
+						text += std::format("\n  {}: {}", label, value);
+					}
+					json.end_object().end_object();
+					call->finish(core::mcp::structured_result(std::move(text), json.str()));
+				};
+				host.add(std::move(t), ui::agent_tier::read, false);
+			}
+		}
+
+		void add_inventory_agent_tools(ui::agent_host& host)
+		{
+			{
+				core::mcp::tool t;
+				t.name = "system_processes";
+				t.title = "List running processes and modules";
+				t.description =
+					"Lists running processes with name, PID, path and working-set memory, optionally filtered by "
+					"substring (filter) and sorted by memory (default), name or pid. Pass pid to inspect a specific "
+					"process and its loaded modules/DLLs.";
+				t.input_schema =
+					R"json({"type":"object","properties":{"filter":{"type":"string","description":"Case-insensitive filter on process name, path or PID"},"pid":{"type":"integer","minimum":0,"description":"Specific PID to inspect with its loaded modules"},"sort":{"type":"string","enum":["memory","name","pid"],"description":"Sort order (default memory descending)"},"limit":{"type":"integer","minimum":1,"maximum":1000,"description":"Maximum processes to return (default 50)"}},"additionalProperties":false})json";
+				t.annotations.read_only = true;
+				t.handler = [](const core::mcp::call_ptr& call)
+				{
+					const auto filter = call->text("filter");
+					const auto sort_by = call->text("sort", "memory");
+					const size_t limit = static_cast<size_t>(call->number("limit").value_or(50));
+					const bool has_pid = call->has("pid");
+					const uint32_t target_pid = has_pid ? static_cast<uint32_t>(*call->number("pid")) : 0;
+
+					auto procs = sysmate::native::snapshot_processes();
+					std::erase_if(procs, [&](const process_info& p)
+					{
+						if (has_pid && p.pid != target_pid) return true;
+						if (filter.empty()) return false;
+						const auto pid_str = std::to_string(p.pid);
+						return core::ifind(p.name, filter) == std::string_view::npos &&
+						       core::ifind(p.path, filter) == std::string_view::npos &&
+						       pid_str.find(filter) == std::string::npos;
+					});
+
+					if (sort_by == "name")
+					{
+						std::ranges::sort(procs, [](const process_info& a, const process_info& b)
+						{ return core::icmp(a.name, b.name) < 0; });
+					}
+					else if (sort_by == "pid")
+					{
+						std::ranges::sort(procs,
+						                  [](const process_info& a, const process_info& b) { return a.pid < b.pid; });
+					}
+					else
+					{
+						std::ranges::sort(procs, [](const process_info& a, const process_info& b)
+						{ return a.working_set > b.working_set; });
+					}
+
+					core::json::writer json;
+					json.object().integer("total", static_cast<int64_t>(procs.size())).key("processes").array();
+					std::string text = std::format("{} matching processes (showing {}):", procs.size(),
+					                               std::min(procs.size(), limit));
+					for (size_t i = 0; i < procs.size() && i < limit; ++i)
+					{
+						const auto& p = procs[i];
+						json.object()
+							.text("name", p.name)
+							.integer("pid", p.pid)
+							.integer("working_set_bytes", static_cast<int64_t>(p.working_set))
+							.text("memory", format_bytes(p.working_set))
+							.text("path", p.path)
+							.end_object();
+						text += std::format("\n  {} (PID {}): {}", p.name, p.pid, format_bytes(p.working_set));
+					}
+					json.end_array();
+
+					if (has_pid)
+					{
+						const auto mods = sysmate::native::snapshot_modules(target_pid);
+						json.key("modules").array();
+						for (const auto& m : mods)
+						{
+							json.object()
+								.text("name", m.name)
+								.text("path", m.path)
+								.integer("size_bytes", static_cast<int64_t>(m.size))
+								.end_object();
+						}
+						json.end_array();
+						text += std::format("\nModules ({}): {}", mods.size(),
+						                    mods.empty() ? modules_unavailable_text : "listed in structuredContent");
+					}
+					json.end_object();
+					call->finish(core::mcp::structured_result(std::move(text), json.str()));
+				};
+				host.add(std::move(t), ui::agent_tier::read, false);
+			}
+
+			{
+				core::mcp::tool t;
+				t.name = "system_network";
+				t.title = "List active network connections and ports";
+				t.description =
+					"Lists active TCP and UDP sockets (IPv4 and IPv6) with protocol, local/remote address, state, "
+					"PID and owning process name. Filter by port, state (e.g. LISTEN), address, protocol or process.";
+				t.input_schema =
+					R"json({"type":"object","properties":{"filter":{"type":"string","description":"Case-insensitive filter on protocol, address, port, state, PID or process name"},"limit":{"type":"integer","minimum":1,"maximum":2000,"description":"Maximum connections to return (default 100)"}},"additionalProperties":false})json";
+				t.annotations.read_only = true;
+				t.handler = [](const core::mcp::call_ptr& call)
+				{
+					const auto filter = call->text("filter");
+					const size_t limit = static_cast<size_t>(call->number("limit").value_or(100));
+					auto conns = sysmate::native::snapshot_network();
+					if (!filter.empty())
+					{
+						std::erase_if(conns, [&filter](const network_connection& c)
+						{
+							const auto pid_str = std::to_string(c.pid);
+							return core::ifind(c.protocol, filter) == std::string_view::npos &&
+							       core::ifind(c.local_address, filter) == std::string_view::npos &&
+							       core::ifind(c.remote_address, filter) == std::string_view::npos &&
+							       core::ifind(c.state, filter) == std::string_view::npos &&
+							       core::ifind(c.process_name, filter) == std::string_view::npos &&
+							       pid_str.find(filter) == std::string::npos;
+						});
+					}
+
+					core::json::writer json;
+					json.object().integer("total", static_cast<int64_t>(conns.size())).key("connections").array();
+					std::string text = std::format("{} connections (showing {}):", conns.size(),
+					                               std::min(conns.size(), limit));
+					for (size_t i = 0; i < conns.size() && i < limit; ++i)
+					{
+						const auto& c = conns[i];
+						json.object()
+							.text("protocol", c.protocol)
+							.text("local", c.local_address)
+							.text("remote", c.remote_address)
+							.text("state", c.state)
+							.integer("pid", c.pid)
+							.text("process", c.process_name)
+							.end_object();
+						text += std::format("\n  {} {} -> {} [{}] {} ({})", c.protocol, c.local_address,
+						                    c.remote_address, c.state, c.process_name, c.pid);
+					}
+					json.end_array().end_object();
+					call->finish(core::mcp::structured_result(std::move(text), json.str()));
+				};
+				host.add(std::move(t), ui::agent_tier::read, false);
+			}
+
+			{
+				core::mcp::tool t;
+				t.name = "system_windows";
+				t.title = "List visible top-level windows";
+				t.description =
+					"Lists visible top-level desktop windows with title, class name, PID, TID, handle, bounding "
+					"rectangle and styles (available where the OS exposes other apps' windows).";
+				t.input_schema =
+					R"json({"type":"object","properties":{"filter":{"type":"string","description":"Case-insensitive filter on title, class name or PID"},"limit":{"type":"integer","minimum":1,"maximum":1000,"description":"Maximum windows to return (default 100)"}},"additionalProperties":false})json";
+				t.annotations.read_only = true;
+				t.handler = [](const core::mcp::call_ptr& call)
+				{
+					const auto filter = call->text("filter");
+					const size_t limit = static_cast<size_t>(call->number("limit").value_or(100));
+					const bool supported = sysmate::native::lists_windows();
+					auto wins = supported ? sysmate::native::snapshot_windows() : std::vector<window_info>{};
+					if (!filter.empty())
+					{
+						std::erase_if(wins, [&filter](const window_info& w)
+						{
+							const auto pid_str = std::to_string(w.pid);
+							return core::ifind(w.title, filter) == std::string_view::npos &&
+							       core::ifind(w.class_name, filter) == std::string_view::npos &&
+							       pid_str.find(filter) == std::string::npos;
+						});
+					}
+
+					core::json::writer json;
+					json.object()
+						.boolean("supported", supported)
+						.integer("total", static_cast<int64_t>(wins.size()))
+						.key("windows")
+						.array();
+					std::string text = supported
+					                       ? std::format("{} windows (showing {}):", wins.size(),
+					                                     std::min(wins.size(), limit))
+					                       : std::string("Top-level window listing is unavailable on this platform.");
+					for (size_t i = 0; i < wins.size() && i < limit; ++i)
+					{
+						const auto& w = wins[i];
+						json.object()
+							.text("title", w.title)
+							.text("class", w.class_name)
+							.integer("pid", w.pid)
+							.integer("tid", w.tid)
+							.text("handle", std::format("0x{:X}", w.window_id))
+							.integer("left", w.bounds.left)
+							.integer("top", w.bounds.top)
+							.integer("width", w.bounds.right - w.bounds.left)
+							.integer("height", w.bounds.bottom - w.bounds.top)
+							.text("style", format_hex(w.style))
+							.text("ex_style", format_hex(w.extended_style))
+							.end_object();
+						text += std::format("\n  \"{}\" [{}] PID {} ({}x{})", w.title, w.class_name, w.pid,
+						                    w.bounds.right - w.bounds.left, w.bounds.bottom - w.bounds.top);
+					}
+					json.end_array().end_object();
+					call->finish(core::mcp::structured_result(std::move(text), json.str()));
+				};
+				host.add(std::move(t), ui::agent_tier::read, false);
+			}
+		}
+
+		void add_agent_tools(ui::agent_host& host)
+		{
+			add_telemetry_agent_tools(host);
+			add_inventory_agent_tools(host);
 		}
 
 		std::vector<ui::agent_command> agent_commands() override
@@ -1489,7 +1827,8 @@ namespace
 		std::string agent_view(core::json::writer& json, const size_t listed) override
 		{
 			// Nothing is shown before start has made the views.
-			if (!_about) return {};
+			const auto* d = dashboard();
+			if (!d || !d->about) return {};
 			const auto tab = tab_names[static_cast<size_t>(_tab)];
 			json.text("tab", tab);
 			auto text = std::format("The {} tab", tab);
@@ -1502,6 +1841,16 @@ namespace
 
 			if (_tab == tab_id::performance)
 			{
+				json.key("performance")
+					.object()
+					.number("cpu_percent", std::round(_sample.cpu_percent * 10.0) / 10.0)
+					.integer("memory_load_percent", _sample.memory_load)
+					.number("disk_percent", std::round(_sample.disk_percent * 10.0) / 10.0)
+					.number("network_bytes_per_second", _sample.network_bytes_per_second)
+					.boolean("gpu_available", _sample.gpu_available)
+					.number("gpu_percent", std::round(_sample.gpu_percent * 10.0) / 10.0)
+					.integer("handle_count", static_cast<int64_t>(_sample.handle_count))
+					.end_object();
 				for (int i = 0; i < chart_count; ++i)
 					text += std::format("{} {} {}", i == 0 ? ":" : ",", chart_names[i], chart_value(i));
 				return text;
@@ -1510,7 +1859,7 @@ namespace
 			if (_tab == tab_id::about)
 			{
 				json.key("summary").array();
-				for (const auto& [label, value] : _about->rows())
+				for (const auto& [label, value] : d->about->rows())
 				{
 					json.text(std::format("{}: {}", label, value));
 					text += std::format("\n  {}: {}", label, value);
@@ -1519,15 +1868,15 @@ namespace
 				return text;
 			}
 
-			const auto table = _tab == tab_id::processes ? _process_view
-			                   : _tab == tab_id::network ? _network_view
-			                                             : _window_view;
-			const auto& rows = table->rows();
-			json.text("filter", table->filter());
+			const auto& table = _tab == tab_id::processes ? *d->process_view
+			                    : _tab == tab_id::network ? *d->network_view
+			                                              : *d->window_view;
+			const auto& rows = table.rows();
+			json.text("filter", table.filter());
 			json.integer("rows", static_cast<int64_t>(rows.size()));
 			text += std::format(": {} rows", rows.size());
-			if (!table->filter().empty()) text += std::format(" matching \"{}\"", table->filter());
-			if (const auto* selected = table->selected_row())
+			if (!table.filter().empty()) text += std::format(" matching \"{}\"", table.filter());
+			if (const auto* selected = table.selected_row())
 			{
 				json.text("selected", join(selected->cells));
 				text += "\nSelected: " + join(selected->cells);
@@ -1543,17 +1892,19 @@ namespace
 		}
 
 		// The filter box and the lists, by what they hold: ui_controls names them so.
-		bool agent_describe(const ui::element_ptr& e, ui::agent_element& description) override
+		bool agent_describe(const ui::element& e, ui::agent_element& description) override
 		{
-			const std::pair<ui::element_ptr, const char*> named[] = {{_filter_edit, "Filter"},
-			                                                         {_process_view, "Processes"},
-			                                                         {_module_view, "Modules"},
-			                                                         {_network_view, "Connections"},
-			                                                         {_window_view, "Windows"},
-			                                                         {_property_view, "Properties"}};
+			const auto* d = dashboard();
+			if (!d) return false;
+			const std::pair<const ui::element*, const char*> named[] = {{d->filter_edit.get(), "Filter"},
+			                                                            {d->process_view.get(), "Processes"},
+			                                                            {d->module_view.get(), "Modules"},
+			                                                            {d->network_view.get(), "Connections"},
+			                                                            {d->window_view.get(), "Windows"},
+			                                                            {d->property_view.get(), "Properties"}};
 			for (const auto& [element, label] : named)
 			{
-				if (!element || e != element) continue;
+				if (!element || &e != element) continue;
 				description.label = label;
 				return true;
 			}
@@ -1562,15 +1913,10 @@ namespace
 
 		std::vector<ui::command_ptr> make_menus() override
 		{
-			const auto weak = weak_self();
-			auto refresh = command("file_refresh", "&Refresh", [weak]
-			{
-				if (const auto self = weak.lock()) self->refresh_current();
-			}, {{platform::keys::F5, 0}, {'R', platform::keyboard_accelerator_t::control}});
-			auto quit = command("file_exit", "E&xit", [weak]
-			{
-				if (const auto self = weak.lock()) self->window()->close();
-			});
+			auto refresh = command("file_refresh", "&Refresh", [this] {
+				refresh_current();
+			}, {{platform::key::f5, 0}, {platform::key::r, platform::keyboard_accelerator_t::primary}});
+			auto quit = command("file_exit", "E&xit", [this] { window().close(); });
 			_exit_command = quit;
 			auto file = std::make_shared<ui::command>();
 			file->text = "&File";
@@ -1582,33 +1928,28 @@ namespace
 			std::vector<ui::command_ptr> tabs;
 			for (int i = 0; i < sysmate::ui::tab_count; ++i)
 			{
-				auto item = command(tab_command_ids[i], tab_names[i], [weak, i]
-				{
-					if (const auto self = weak.lock()) self->switch_tab(i);
-				}, {{static_cast<char32_t>('1' + i), platform::keyboard_accelerator_t::control}});
+				const auto tab_key = static_cast<platform::key>(std::to_underlying(platform::key::d1) + i);
+				auto item = command(tab_command_ids[i], tab_names[i], [this, i] { switch_tab(i); },
+				                    {{tab_key, platform::keyboard_accelerator_t::primary}});
 				tabs.push_back(std::move(item));
 			}
-			auto next = command("view_next_tab", "Next Tab", [weak]
-			{
-				if (const auto self = weak.lock()) self->switch_tab((static_cast<int>(self->_tab) + 1) % 5);
-			}, {{platform::keys::TAB, platform::keyboard_accelerator_t::control}});
-			next->accelerators.push_back({platform::keys::NEXT, platform::keyboard_accelerator_t::control});
+			auto next = command("view_next_tab", "Next Tab", [this] { switch_tab((static_cast<int>(_tab) + 1) % 5); },
+			                    {{platform::key::tab, platform::keyboard_accelerator_t::control}});
+			next->accelerators.push_back({platform::key::page_down, platform::keyboard_accelerator_t::control});
 			auto previous = command("view_previous_tab", "Previous Tab",
-			                        [weak]
+			                        [this] { switch_tab((static_cast<int>(_tab) + 4) % 5); },
+			                        {{platform::key::tab, platform::keyboard_accelerator_t::control |
+			                                                  platform::keyboard_accelerator_t::shift}});
+			previous->accelerators.push_back({platform::key::page_up, platform::keyboard_accelerator_t::control});
+			auto focus_filter = command("view_focus_filter", "Focus Filter", [this]
 			{
-				if (const auto self = weak.lock()) self->switch_tab((static_cast<int>(self->_tab) + 4) % 5);
-			},
-			                        {{platform::keys::TAB, platform::keyboard_accelerator_t::control |
-			                                                   platform::keyboard_accelerator_t::shift}});
-			previous->accelerators.push_back({platform::keys::PRIOR, platform::keyboard_accelerator_t::control});
-			auto focus_filter = command("view_focus_filter", "Focus Filter", [weak]
-			{
-				if (const auto self = weak.lock(); self && self->has_filter() && self->_filter_edit)
+				const auto* d = dashboard();
+				if (has_filter() && d && d->filter_edit)
 				{
-					self->_filter_edit->focus();
-					self->_filter_edit->select_all();
+					d->filter_edit->focus();
+					d->filter_edit->select_all();
 				}
-			}, {{'F', platform::keyboard_accelerator_t::control}});
+			}, {{platform::key::f, platform::keyboard_accelerator_t::primary}});
 			_focus_filter_command = focus_filter;
 			focus_filter->enable = has_filter();
 			tabs.push_back(nullptr);
@@ -1622,10 +1963,7 @@ namespace
 				return tabs;
 			};
 
-			auto issue = command("help_report_an_issue", "Report an Issue", [weak]
-			{
-				if (const auto self = weak.lock()) self->report_issue();
-			});
+			auto issue = command("help_report_an_issue", "Report an Issue", [this] { report_issue(); });
 			_issue_command = issue;
 			auto help = std::make_shared<ui::command>();
 			help->text = "&Help";
@@ -1639,13 +1977,14 @@ namespace
 		ui::element_ptr make_content() override
 		{
 			// Filled by start, once the window's scale is known.
-			_root = std::make_shared<dashboard_element>();
-			return _root;
+			auto root = std::make_unique<dashboard_element>();
+			root->on_destroy = _scope.guard([this] { _root_destroyed = true; });
+			return root;
 		}
 
 		bool start(std::string_view) override
 		{
-			_dpi_scale = frame()->scale_factor();
+			_dpi_scale = frame().scale_factor();
 			_theme.set_dpi(_dpi_scale);
 			for (auto& history : _history) history.assign(60, 0.0f);
 			_monitor.initialize();
@@ -1655,8 +1994,8 @@ namespace
 			const auto summary = sysmate::native::collect_system_summary(_hardware);
 			const auto computer = std::find_if(summary.begin(), summary.end(),
 			                                   [](const auto& item) { return item.first == "Computer Name"; });
-			window()->title(computer == summary.end() ? "SysMate" : "SysMate - " + computer->second);
-			frame()->layout();
+			window().title(computer == summary.end() ? "SysMate" : "SysMate - " + computer->second);
+			frame().layout();
 			initialize_ui_fixture();
 			refresh_current();
 			platform::set_frame_delay(std::chrono::milliseconds(50));
@@ -1665,30 +2004,37 @@ namespace
 
 		ui::focus_mode focus_mode() const override
 		{
-			return _filter_edit && _filter_edit->has_focus() ? ui::focus_mode::text_edit : ui::focus_mode::view;
+			const auto* d = dashboard();
+			return d && d->filter_edit && d->filter_edit->has_focus() ? ui::focus_mode::text_edit
+			                                                          : ui::focus_mode::view;
 		}
 
-		bool key(const char32_t key, const platform::key_state keys) override
+		bool key(const platform::key key, const platform::key_state keys) override
 		{
-			if (_tab == tab_id::about && _about && !keys.control && _about->key_down(key)) return true;
-			return false;
+			const auto* d = dashboard();
+			return _tab == tab_id::about && d && d->about && !keys.control && d->about->key_down(key);
 		}
 
-		void dpi_changed() override
+		bool on_event(const ui::frame_event& event) override
 		{
-			// Before start there is nothing to rescale; start makes the views at the window's scale.
-			if (!_filter_edit) return;
-			const auto scale = frame()->scale_factor();
-			if (std::abs(scale - _dpi_scale) < 0.001) return;
-			_dpi_scale = scale;
-			_theme.set_dpi(scale);
-			_tabs->styles(tab_styles());
-			// Edit owns its font face, so it must be recreated; list views refresh
-			// their cached face through control::scale_changed before this callback.
-			rebuild_filter_edit();
-			update_visibility();
-			frame()->options_changed();
-			frame()->invalidate();
+			return ui::dispatch_or(event, [this](const ui::frame_event& e) { return shell::on_event(e); },
+			                       [this](const ui::dpi_changed_event&)
+			{
+				// Before start there is nothing to rescale; start makes the views at the window's scale.
+				auto* const d = dashboard();
+				if (!d || !d->filter_edit) return;
+				const auto scale = frame().scale_factor();
+				if (std::abs(scale - _dpi_scale) < 0.001) return;
+				_dpi_scale = scale;
+				_theme.set_dpi(scale);
+				d->tabs->styles(tab_styles());
+				// Edit owns its font face, so it must be recreated; list views refresh
+				// their cached face through control::scale_changed before this callback.
+				rebuild_filter_edit();
+				update_visibility();
+				frame().options_changed();
+				frame().invalidate();
+			});
 		}
 
 		void frame_tick() override
@@ -1707,13 +2053,12 @@ namespace
 		void final_exit() override
 		{
 			platform::set_frame_delay(std::chrono::milliseconds(0));
-			const std::weak_ptr<dashboard_element> root = _root;
-			_root.reset();
 			shell::final_exit();
 			if (_ui_test)
 			{
-				ui_test_check(root.expired(), "root released after close");
-				platform::write_stdout(std::format("ui-test: weak expired {}\n", root.expired() ? "passed" : "FAILED"));
+				ui_test_check(_root_destroyed, "root released after close");
+				platform::write_stdout(
+					std::format("ui-test: root released {}\n", _root_destroyed ? "passed" : "FAILED"));
 			}
 			if (_offscreen_test || _ui_test)
 				platform::write_stdout(std::format("sys-mate: {} checks, {} failed\n", _test_checks, _test_failures));
@@ -1731,7 +2076,8 @@ namespace
 int main(int argc, char** argv)
 {
 	core::set_app_name("sys-mate");
-	auto app = std::make_shared<sysmate_app>();
+	// Everything the application makes goes before it does, so what it hands its views and commands refers to it.
+	sysmate_app app;
 	const auto result = platform::run(app, argc, argv);
-	return result != 0 ? result : app->test_exit_code();
+	return result != 0 ? result : app.test_exit_code();
 }

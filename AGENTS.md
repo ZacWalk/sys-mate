@@ -8,11 +8,13 @@ libdesktop's `core`, `platform`, `render` and `ui` libraries.
 
 - `src/main.cpp` is the whole UI: a `ui::shell` application — its menus and
   the element tree under the shell's menu bar: tabs, filter box, lists, charts
-  and the About view — and its agent mode
-  ([libdesktop's docs/agent.md](https://github.com/ZacWalk/libdesktop/blob/main/docs/agent.md)),
-  where Exit is refused, Report an Issue needs `launch`, `ui_state` names the
-  tab, the filter and the rows shown, and `ui_controls` names the filter and the
-  lists by what they hold.
+  and the About view — and its MCP server
+  ([docs/mcp.md](docs/mcp.md) and
+  [libdesktop's docs/mcp.md](https://github.com/ZacWalk/libdesktop/blob/main/docs/mcp.md)),
+  adding `system_performance`, `system_processes`, `system_network`,
+  `system_windows` and `system_info`, where Exit is refused, Report an Issue
+  needs `launch`, `ui_state` names the tab, the filter and the rows shown, and
+  `ui_controls` names the filter and the lists by what they hold.
 - `src/native_monitoring.h` is the system as the UI sees it: UTF-8 records and
   integer identities. `src/native_monitoring.cpp` is the only Windows code:
   PDH, Toolhelp, IP Helper, window enumeration, and process and window actions;
@@ -33,15 +35,12 @@ libdesktop's `core`, `platform`, `render` and `ui` libraries.
 
 ## Build and test
 
-- Verify with `.\dd.ps1 test --label sys-mate` and read the test output, not
-  just the exit code. Do not run an unfiltered `.\dd.ps1 test` unless a human
-  explicitly asks for a visible UI check.
-- dd builds no GUI application on Linux. There verify with CMake's
-  `linux-debug` and `linux-release` presets and `ctest --preset <preset> -L
-  sys-mate`, whose offscreen runs use SDL's offscreen driver and show nothing.
-- `dd.ps1` and `.dd/` are vendored [dd](https://github.com/ZacWalk/dd), with
-  hashes in [docs/dd-upstream.json](docs/dd-upstream.json); do not edit them.
-  Project settings are in `dd.psd1`; libdesktop is pinned in
+- Verify with `.\dd.ps1 test -L sys-mate` (or `.\dd.ps1 test`) and read the test
+  output, not just the exit code.
+- On Linux and macOS verify with `./dd build` and `./dd test -L sys-mate`,
+  whose offscreen runs use SDL's offscreen driver and show nothing.
+- `dd.ps1` (Windows) and `./dd` (Linux/macOS) are thin local wrappers over
+  `CMakePresets.json`; libdesktop is pinned in
   `cmake/dd-dependencies.json`, which names the sibling `..\libdesktop` checkout
   built in its place when present.
 - `.clang-format` is the layout: tabs, Allman braces, 120 columns. Hand-aligned
@@ -66,6 +65,14 @@ libdesktop's `core`, `platform`, `render` and `ui` libraries.
   keyboard navigation, column headers and popup menus, and `ui::edit` the
   filter box; SysMate's rows and chart stay in the app because they describe
   monitoring data, not a generic desktop capability.
+- UI elements and controls are uniquely owned (`std::unique_ptr`) by the
+  content tree ([libdesktop's docs/ui.md](https://github.com/ZacWalk/libdesktop/blob/main/docs/ui.md#the-element-tree)):
+  `dashboard_element` in `main.cpp` holds the tabs, the filter box, the views
+  and the buttons as typed members, which start makes at the window's scale,
+  and the application reaches them through `dashboard()` as it uses them.
+  Nothing keeps a pointer to a part; installed UI and command callbacks go
+  through `sysmate_app`'s `platform::ui_scope`, which disarms before the
+  application's state is torn down.
 - Every refresh preserves row identity while the same process or window is
   still present. A sorted row index is never a domain identity.
 - Filtering matches every displayed cell. Sorting uses
