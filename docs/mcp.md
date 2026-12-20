@@ -7,13 +7,14 @@ listening TCP/UDP ports, enumerate top-level desktop windows and read the
 hardware/OS summary. All five system tools are read-only and also work from the
 command line with `-tool:<name>`. The shared protocol, switches, generic window
 tools and Python client belong to
-[libdesktop's docs/mcp.md](https://github.com/ZacWalk/libdesktop/blob/main/docs/mcp.md).
+[libdesktop's docs/mcp.md](../../libdesktop/docs/mcp.md).
 
 ## Configuration
 
-Register `sys-mate-64.exe` (or `./build/linux-release/sys-mate-64` on
-Linux/macOS) as a stdio MCP server. Read-only monitoring requires **no** extra
-`-mcp-allow` tiers; add `capture` only if you want screenshots of the charts.
+Register the release build as a stdio MCP server: `exe\sys-mate-64.exe` on Windows,
+`build/linux-release/sys-mate-64` on Linux, `build/macos-release/sys-mate-64.app/Contents/MacOS/sys-mate-64` on macOS.
+Read-only monitoring requires **no** extra `-mcp-allow` tiers; add `capture` only if you want screenshots of the
+charts.
 
 **VS Code (`.vscode/mcp.json`):**
 
@@ -47,25 +48,31 @@ Linux/macOS) as a stdio MCP server. Read-only monitoring requires **no** extra
 
 | Tier | Allows in SysMate |
 |------|-------------------|
-| (none) | `status`, `help`, `ui_state`, `ui_controls`, `command_list`, `command_run` (Refresh, switching tabs, Focus Filter), `system_performance`, `system_processes`, `system_network`, `system_windows`, `system_info`, `diagnostics`, `log_read` |
-| `write` | `ui_act`, `ui_input` (needed to press Kill Process, Close Window or Copy to Clipboard buttons) |
+| (none) | `status`, `diagnostics`, `help`, `list_windows`, `snapshot`, `wait_until_idle`, `log_read`, `job_wait`, `job_cancel`, `system_performance`, `system_processes`, `system_network`, `system_windows`, `system_info` |
+| `write` | `act`, `press`, `set_text`, `run_command` (Refresh, switching tabs, Focus Filter, Copy, Copy to Clipboard, Kill Process; on Windows alone `view_windows`, Close Window, and `process_go_to_window` and `window_go_to_process`, which link a process and its windows), `keys`, `type_text`, `resize_window`, `window_command` |
 | `capture` | `screenshot` |
-| `launch` | `help_report_an_issue` (opening the issue URL in the browser) |
+| `launch` | `help_report_an_issue` (opening the issue URL in the browser) and `row_show` (Show in Explorer, Finder or File Manager: a process's or module's file, or a window's process); both run through `run_command` or a press, so need `write` too |
 | Refused | `file_exit` (left to a user watching `-mcp-ui:visible`; close stdin to end the session) |
 
 ## Application tools
 
 | Tool | Tier | Window needed | Purpose |
 |------|------|---------------|---------|
-| `system_performance` | `read` | No | Current CPU %, memory bytes/load, disk free/total, network bytes/s, GPU %, handle count and hardware info |
-| `system_processes` | `read` | No | Running processes with optional `filter`, `sort` (`memory`, `name`, `pid`), `limit`, and optional `pid` to list loaded modules/DLLs |
-| `system_network` | `read` | No | Active TCP/UDP sockets with protocol, local/remote address, state, PID and process name, filtered by `filter` |
-| `system_windows` | `read` | No | Visible top-level windows with title, class, PID, TID, handle, rect and styles (Windows) |
-| `system_info` | `read` | No | OS build, architecture, CPU, GPU, RAM, system drive and uptime |
+| `system_performance` | (none) | No | Current CPU %, memory bytes/load, disk activity %, system drive used/free/total, network bytes/s, GPU %, handle count and hardware info |
+| `system_processes` | (none) | No | Running processes with optional `filter`, `sort` (`memory`, `name`, `pid`), `limit`, and optional `pid` to list loaded modules/DLLs |
+| `system_network` | (none) | No | Active TCP/UDP sockets with protocol, local/remote address, state, PID and process name, filtered by `filter`, at most `limit` |
+| `system_windows` | (none) | No | Visible top-level windows with title, class, PID, TID, handle, rect and styles (Windows alone; elsewhere `supported` is `false` and the list is empty) |
+| `system_info` | (none) | No | The About tab's summary as labels and values: computer, OS, architecture, CPU, GPU, RAM, system drive and, on Windows and Linux, user and uptime |
 
-`ui_state` reports the active `tab`, structured `performance` readings on the
-Performance tab, `summary` on About, and `filter`, `rows`, `selected` and
-`items` on Processes, Network and Windows.
+`act`, `press` and `set_text` also return SysMate's `view` state: the active `tab`, structured `performance` readings on
+the Performance tab, `summary` on About, and `filter`, `rows`, `selected` and `items` on Processes, Network and Windows.
+Processes and Windows are trees: their `rows` and `items` count and list only the rows in view, leaving out those
+under a closed row, and the text indents each row two spaces a level. `system_windows` lists the top-level windows
+alone, where the Windows tab also shows their child windows. The Windows tab's finder follows the system's pointer,
+so an agent's press on it does nothing; `system_windows` lists the top-level windows in the tab.
+On Windows, `system_processes` reports and sorts by the whole working set (`working_set_bytes`), where the Processes
+tab shows the private working set. When you pass `pid`, use a positive 32-bit unsigned integer. The result includes
+`modules_available`; `false` means the modules could not be read, rather than a successful empty list.
 
 ## Example workflows
 
@@ -85,9 +92,10 @@ Performance tab, `summary` on About, and `filter`, `rows`, `selected` and
 ## Testing
 
 ```powershell
-.\dd.ps1 test -L headless               # runs unit, offscreen, ui, sys_mate_agent and sys_mate_mcp
+.\dd.ps1 test -L headless               # the C suites (sys-mate-model, sys-mate-monitoring, sys-mate-ui), dd-h,
+                                        # sys_mate_alloc_sites, sys_mate_agent and sys_mate_mcp
 ```
 
-`sys_mate_agent` runs libdesktop's smoke test and `sys_mate_mcp`
-([tests/test_mcp_session.py](../tests/test_mcp_session.py)) exercises all five
-system tools in an MCP session and verifies standalone `-tool:` execution.
+`sys_mate_agent` runs libdesktop's smoke test of the agent session, and `sys_mate_mcp`
+([tests/test_mcp_session.py](../tests/test_mcp_session.py)) exercises all five system tools in an MCP session and
+verifies standalone `-tool:` execution.

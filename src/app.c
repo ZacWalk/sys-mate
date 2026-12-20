@@ -1,0 +1,1866 @@
+/* SysMate by Zac Walker
+ *
+ * SysMate's start and end, its tables - commands, menus, theme - and what they run: the lists made again from the
+ * system's cursors, or from fixed records with -fixtures; the performance sample and each chart's history; the row
+ * actions, their questions, and the clipboard. The state every file reaches through sm_app_state() is defined here. */
+
+#include "app.h"
+
+#include "libdesktop/sys/log.h"
+#include "libdesktop/sys/resources.h"
+#include "libdesktop/sys/time.h"
+
+#include <inttypes.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static sm_app app;
+
+sm_app* sm_app_state(void)
+{
+	return &app;
+}
+
+static dd_string cstr(const char* s)
+{
+	return dd_string_cstr(s);
+}
+
+static dd_string none(void)
+{
+	return dd_string_make(NULL, 0);
+}
+
+/* The bytes snprintf wrote into text, as a string in the arena; empty where it wrote none. */
+static dd_string printed(dd_arena* arena, const char* text, int n, size_t cap)
+{
+	if (n <= 0)
+	{
+		return none();
+	}
+	return dd_arena_string(arena, dd_string_make((const uint8_t*)text, (size_t)n < cap ? (size_t)n : cap - 1));
+}
+
+/* ---- The fixtures -------------------------------------------------------------------------------------------------- */
+
+/* What -fixtures lists instead of the system's: fixed records, so a test sees the same rows on every machine. */
+static const sm_process fixture_processes[] = {
+	{.pid = 41001,
+     .counters = SM_PROCESS_HAS_MEMORY,
+     .created = 1001,
+     .name = DD_STR("zeta-\xC3\xA9.exe"),
+     .path = DD_STR("C:\\fixture\\zeta.exe"),
+     .working_set = (uint64_t)20 * 1024 * 1024,
+     .memory_bytes = (uint64_t)2 * 1024 * 1024},
+	{.pid = 41002,
+     .counters = SM_PROCESS_HAS_MEMORY,
+     .created = 1002,
+     .name = DD_STR("alpha-\xE7\x8C\xAB.exe"),
+     .path = DD_STR("C:\\fixture\\alpha.exe"),
+     .working_set = (uint64_t)5 * 1024 * 1024,
+     .memory_bytes = (uint64_t)4 * 1024 * 1024},
+	{.pid = 41004,
+     .parent_pid = 41001,
+     .counters = SM_PROCESS_HAS_MEMORY,
+     .created = 1004,
+     .name = DD_STR("beta-\xC3\xA9.exe"),
+     .path = DD_STR("C:\\fixture\\beta.exe"),
+     .working_set = (uint64_t)3 * 1024 * 1024,
+     .memory_bytes = (uint64_t)1 * 1024 * 1024},
+};
+
+static const sm_connection fixture_connections[] = {
+	{.protocol = DD_STR("TCP"),
+     .local_address = DD_STR("127.0.0.1:41001"),
+     .remote_address = DD_STR("127.0.0.1:443"),
+     .state = DD_STR("ESTABLISHED"),
+     .pid = 41001,
+     .process_name = DD_STR("zeta-\xC3\xA9.exe")},
+};
+
+static const sm_window fixture_windows[] = {
+	{.window_id = 0x1234,
+     .title = DD_STR("Fixture Window"),
+     .class_name = DD_STR("SysMateFixture"),
+     .pid = 41001,
+     .tid = 41003,
+     .bounds = {10, 20, 410, 320},
+     .style = 0x10,
+     .extended_style = 0x20},
+	{.window_id = 0x1235,
+     .parent_id = 0x1234,
+     .title = DD_STR("Fixture Child"),
+     .class_name = DD_STR("SysMateFixtureChild"),
+     .pid = 41001,
+     .tid = 41003,
+     .bounds = {20, 40, 220, 140},
+     .style = 0x40000000},
+};
+
+/* ---- The rows ------------------------------------------------------------------------------------------------------ */
+
+static uint64_t key_of(const char* text, int n, size_t cap)
+{
+	const size_t len = n <= 0 ? 0 : (size_t)n < cap ? (size_t)n : cap - 1;
+	return sm_identity(dd_string_make((const uint8_t*)text, len));
+}
+
+static bool add_process(sm_table* t, const sm_process* p)
+{
+	char key[64];
+	sm_row* row = sm_table_add(t, SM_KIND_PROCESS);
+	if (row == NULL)
+	{
+		return false;
+	}
+	const int key_len = snprintf(key, sizeof key, "%" PRIu32 ":%" PRIu64, p->pid, p->created);
+	row->id = key_of(key, key_len, sizeof key);
+	row->data.process = *p;
+	row->data.process.name = dd_arena_string(&t->arena, p->name);
+	row->data.process.path = dd_arena_string(&t->arena, p->path);
+	if (p->gpu_time_count != 0)
+	{
+		sm_gpu_time* times = dd_arena_array(&t->arena, p->gpu_time_count, sizeof(sm_gpu_time), _Alignof(sm_gpu_time));
+		if (times == NULL)
+		{
+			return false;
+		}
+		memcpy(times, p->gpu_times, p->gpu_time_count * sizeof *times);
+		row->data.process.gpu_times = times;
+	}
+	if (p->socket_count != 0)
+	{
+		sm_socket_bytes* sockets = dd_arena_array(&t->arena, p->socket_count, sizeof(sm_socket_bytes),
+		                                          _Alignof(sm_socket_bytes));
+		if (sockets == NULL)
+		{
+			return false;
+		}
+		memcpy(sockets, p->sockets, p->socket_count * sizeof *sockets);
+		row->data.process.sockets = sockets;
+	}
+	row->cell_count = SM_PROCESS_CPU;
+	row->cells[SM_PROCESS_NAME] = row->data.process.name;
+	row->cells[SM_PROCESS_MEMORY] = (p->counters & SM_PROCESS_HAS_MEMORY) != 0
+	                                    ? sm_format_bytes(&t->arena, p->memory_bytes)
+	                                    : cstr("n/a");
+	return (p->name.len == 0 || row->data.process.name.len != 0) &&
+	       (p->path.len == 0 || row->data.process.path.len != 0) && row->cells[SM_PROCESS_MEMORY].len != 0;
+}
+
+static bool add_module(sm_table* t, const sm_module* m)
+{
+	char key[2048];
+	sm_row* row = sm_table_add(t, SM_KIND_MODULE);
+	if (row == NULL)
+	{
+		return false;
+	}
+	const int key_len = snprintf(key, sizeof key, "%.*s:%" PRIu64, (int)m->path.len, (const char*)m->path.p, m->size);
+	row->id = key_of(key, key_len, sizeof key);
+	row->data.module = *m;
+	row->data.module.name = dd_arena_string(&t->arena, m->name);
+	row->data.module.path = dd_arena_string(&t->arena, m->path);
+	row->cell_count = 3;
+	row->cells[0] = row->data.module.name;
+	row->cells[1] = row->data.module.path;
+	row->cells[2] = sm_format_bytes(&t->arena, m->size);
+	return row->cells[0].len == m->name.len && row->cells[1].len == m->path.len && row->cells[2].len != 0;
+}
+
+static void add_connection(sm_table* t, const sm_connection* c)
+{
+	char key[1024];
+	sm_row* row = sm_table_add(t, SM_KIND_CONNECTION);
+	sm_connection* d;
+	if (row == NULL)
+	{
+		return;
+	}
+	const int key_len = snprintf(key, sizeof key, "%.*s|%.*s|%.*s|%.*s|%" PRIu32 "|%.*s", (int)c->protocol.len,
+	                             (const char*)c->protocol.p, (int)c->local_address.len, (const char*)c->local_address.p,
+	                             (int)c->remote_address.len, (const char*)c->remote_address.p, (int)c->state.len,
+	                             (const char*)c->state.p, c->pid, (int)c->process_name.len,
+	                             (const char*)c->process_name.p);
+	row->id = key_of(key, key_len, sizeof key);
+	d = &row->data.connection;
+	d->protocol = dd_arena_string(&t->arena, c->protocol);
+	d->local_address = dd_arena_string(&t->arena, c->local_address);
+	d->remote_address = dd_arena_string(&t->arena, c->remote_address);
+	d->state = dd_arena_string(&t->arena, c->state);
+	d->pid = c->pid;
+	d->process_name = dd_arena_string(&t->arena, c->process_name);
+	row->cell_count = 6;
+	row->cells[0] = d->protocol;
+	row->cells[1] = d->local_address;
+	row->cells[2] = d->remote_address;
+	row->cells[3] = d->state;
+	row->cells[4] = sm_format_uint(&t->arena, c->pid);
+	row->cells[5] = d->process_name;
+}
+
+static void add_window(sm_table* t, const sm_window* w)
+{
+	sm_row* row = sm_table_add(t, SM_KIND_WINDOW);
+	if (row == NULL)
+	{
+		return;
+	}
+	row->id = w->window_id != 0 ? w->window_id : 1;
+	row->data.window = *w;
+	row->data.window.title = dd_arena_string(&t->arena, w->title);
+	row->data.window.class_name = dd_arena_string(&t->arena, w->class_name);
+	row->cell_count = 4;
+	row->cells[0] = row->data.window.title.len == 0 ? row->data.window.class_name : row->data.window.title;
+	row->cells[1] = row->data.window.class_name;
+	row->cells[2] = sm_format_uint(&t->arena, w->pid);
+	row->cells[3] = sm_format_handle(&t->arena, w->window_id);
+}
+
+static void add_property(sm_table* t, dd_string name, dd_string value)
+{
+	sm_row* row = sm_table_add(t, SM_KIND_PROPERTY);
+	if (row == NULL)
+	{
+		return;
+	}
+	row->id = sm_identity(name);
+	row->cell_count = 2;
+	row->cells[0] = dd_arena_string(&t->arena, name);
+	row->cells[1] = dd_arena_string(&t->arena, value);
+}
+
+/* ---- Reading a cursor ---------------------------------------------------------------------------------------------- */
+
+enum
+{
+	BATCH = 256,
+	BATCH_TEXT = 64 * 1024
+};
+
+static size_t record_size(sm_listing listing)
+{
+	switch (listing)
+	{
+	case SM_LIST_PROCESSES: return sizeof(sm_process);
+	case SM_LIST_MODULES: return sizeof(sm_module);
+	case SM_LIST_CONNECTIONS: return sizeof(sm_connection);
+	case SM_LIST_WINDOWS: return sizeof(sm_window);
+	}
+	return 0;
+}
+
+static dd_status next_batch(sm_cursor* it, sm_listing listing, void* out, dd_slice_u8 text, size_t* count,
+                            dd_error* err)
+{
+	switch (listing)
+	{
+	case SM_LIST_PROCESSES: return sm_processes_next(it, (sm_process*)out, BATCH, text, count, err);
+	case SM_LIST_MODULES: return sm_modules_next(it, (sm_module*)out, BATCH, text, count, err);
+	case SM_LIST_CONNECTIONS: return sm_connections_next(it, (sm_connection*)out, BATCH, text, count, err);
+	case SM_LIST_WINDOWS: return sm_windows_next(it, (sm_window*)out, BATCH, text, count, err);
+	}
+	return DD_INVALID_ARGUMENT;
+}
+
+static bool add_record(sm_table* t, sm_listing listing, const void* record)
+{
+	switch (listing)
+	{
+	case SM_LIST_PROCESSES: return add_process(t, (const sm_process*)record);
+	case SM_LIST_MODULES: return add_module(t, (const sm_module*)record);
+	case SM_LIST_CONNECTIONS: add_connection(t, (const sm_connection*)record); break;
+	case SM_LIST_WINDOWS: add_window(t, (const sm_window*)record); break;
+	}
+	return true;
+}
+
+/* Every record of an open cursor, a batch at a time, into the table: each batch's records and text in the scratch
+   arena, each row's own copied into the table's. */
+static dd_status read_cursor(sm_app* a, sm_cursor* it, sm_listing listing, sm_table* t, dd_error* err)
+{
+	const dd_arena_mark mark = dd_arena_save(&a->scratch);
+	const size_t size = record_size(listing);
+	uint8_t* records = (uint8_t*)dd_arena_alloc(&a->scratch, size * BATCH, 8);
+	const dd_slice_u8 text = dd_arena_bytes(&a->scratch, BATCH_TEXT);
+	dd_status status = DD_OK;
+	if (records == NULL || text.p == NULL)
+	{
+		dd_arena_restore(&a->scratch, mark);
+		return dd_fail(err, DD_NO_MEMORY, cstr("No memory for the listing."));
+	}
+	for (;;)
+	{
+		size_t count = 0;
+		size_t i;
+		status = next_batch(it, listing, records, text, &count, err);
+		if (status != DD_OK || count == 0)
+		{
+			break;
+		}
+		for (i = 0; i < count; ++i)
+		{
+			if (!add_record(t, listing, records + i * size))
+			{
+				dd_arena_restore(&a->scratch, mark);
+				return dd_fail(err, DD_NO_MEMORY, cstr("No memory for the listing."));
+			}
+		}
+	}
+	dd_arena_restore(&a->scratch, mark);
+	return status;
+}
+
+static dd_status open_cursor(sm_app* a, sm_cursor* it, sm_listing listing, uint32_t pid, bool usage, dd_error* err)
+{
+	switch (listing)
+	{
+	case SM_LIST_PROCESSES: return sm_processes_open(it, usage, a->alloc, err);
+	case SM_LIST_MODULES: return sm_modules_open(it, pid, a->alloc, err);
+	case SM_LIST_CONNECTIONS: return sm_connections_open(it, a->alloc, err);
+	case SM_LIST_WINDOWS: return sm_windows_open(it, a->alloc, err);
+	}
+	return DD_INVALID_ARGUMENT;
+}
+
+/* A listing of the system's into the table: whether it could be read. */
+static bool list_into(sm_app* a, sm_listing listing, uint32_t pid, sm_table* t)
+{
+	sm_cursor it;
+	dd_error err;
+	dd_status status;
+	memset(&it, 0, sizeof it);
+	memset(&err, 0, sizeof err);
+	status = open_cursor(a, &it, listing, pid, t == &a->processes, &err);
+	if (status == DD_OK)
+	{
+		status = read_cursor(a, &it, listing, t, &err);
+	}
+	sm_cursor_close(&it);
+	return status == DD_OK;
+}
+
+bool sm_read_listing(sm_app* a, sm_listing listing, uint32_t pid, sm_table* t)
+{
+	size_t i;
+	bool read = true;
+	sm_table_begin(t, a->alloc);
+	if (!a->fixtures)
+	{
+		if (listing != SM_LIST_WINDOWS || sm_lists_windows())
+		{
+			read = list_into(a, listing, pid, t);
+		}
+	}
+	else
+	{
+		switch (listing)
+		{
+		case SM_LIST_PROCESSES:
+			for (i = 0; i < sizeof fixture_processes / sizeof fixture_processes[0]; ++i)
+			{
+				if (!add_process(t, &fixture_processes[i]))
+				{
+					read = false;
+					break;
+				}
+			}
+			break;
+		case SM_LIST_MODULES: break;
+		case SM_LIST_CONNECTIONS:
+			for (i = 0; i < sizeof fixture_connections / sizeof fixture_connections[0]; ++i)
+			{
+				add_connection(t, &fixture_connections[i]);
+			}
+			break;
+		case SM_LIST_WINDOWS:
+			for (i = 0; i < sizeof fixture_windows / sizeof fixture_windows[0]; ++i)
+			{
+				add_window(t, &fixture_windows[i]);
+			}
+			break;
+		}
+	}
+	sm_table_finish(t, none());
+	return read;
+}
+/* ---- The lists ----------------------------------------------------------------------------------------------------- */
+
+dd_string sm_filter_of(const sm_app* a, sm_tab tab)
+{
+	return sm_filter_text(&a->filters[tab]);
+}
+
+sm_table* sm_tab_table(sm_app* a, sm_tab tab)
+{
+	switch (tab)
+	{
+	case SM_TAB_PERFORMANCE: return NULL;
+	case SM_TAB_PROCESSES: return &a->processes;
+	case SM_TAB_NETWORK: return &a->network;
+	case SM_TAB_WINDOWS: return &a->windows;
+	case SM_TAB_ABOUT: return NULL;
+	}
+	return NULL;
+}
+
+sm_expansion* sm_tree_of(sm_app* a, const sm_table* t)
+{
+	if (t == &a->processes)
+	{
+		return &a->process_tree;
+	}
+	return t == &a->windows ? &a->window_tree : NULL;
+}
+
+/* What a filter matches shows: every row above a match is opened. Best effort - a row the allocator refuses to
+   remember stays as it was. */
+static void open_above_matches(sm_app* a, const sm_table* t)
+{
+	sm_expansion* set = sm_tree_of(a, t);
+	size_t i;
+	if (set == NULL || !t->tree)
+	{
+		return;
+	}
+	for (i = 0; i < sm_table_shown_count(t); ++i)
+	{
+		const sm_row* row = sm_table_shown_row(t, i);
+		if (row != NULL && row->parent != SM_NO_PARENT && row->parent < t->rows.count)
+		{
+			const sm_row* parent = (const sm_row*)t->rows.items + row->parent;
+			(void)sm_expansion_set(set, a->alloc, parent->id, true);
+		}
+	}
+}
+
+void sm_set_filter(sm_app* a, sm_tab tab, dd_string text)
+{
+	sm_table* t = sm_tab_table(a, tab);
+	sm_filter_set(&a->filters[tab], text);
+	if (t == NULL)
+	{
+		return;
+	}
+	sm_table_finish(t, sm_filter_of(a, tab));
+	if (sm_filter_of(a, tab).len != 0)
+	{
+		open_above_matches(a, t);
+	}
+	switch (tab)
+	{
+	case SM_TAB_PERFORMANCE: break;
+	case SM_TAB_PROCESSES: sm_refresh_modules(a); break;
+	case SM_TAB_NETWORK: break;
+	case SM_TAB_WINDOWS: sm_refresh_properties(a); break;
+	case SM_TAB_ABOUT: break;
+	}
+	sm_views_rebind(a, tab);
+	sm_update_commands(a);
+}
+
+/* Move the table's current arena and row storage out so the new listing can be built and bound before the old
+   records are freed (ui_bind triggers relayout across the view, so a control must never hold a freed arena). */
+static sm_table take_old_table(sm_app* a, sm_table* t)
+{
+	const sm_table old = *t;
+	memset(&t->arena, 0, sizeof t->arena);
+	dd_arena_init_growable(&t->arena, a->alloc, 0);
+	sm_list_init(&t->rows, sizeof(sm_row), _Alignof(sm_row));
+	sm_list_init(&t->shown, sizeof(uint32_t), _Alignof(uint32_t));
+	return old;
+}
+
+static dd_string usage_percent(dd_arena* arena, double percent)
+{
+	char text[32];
+	if (percent < 0.0)
+	{
+		return cstr("n/a");
+	}
+	const int length = snprintf(text, sizeof text, "%.1f%%", percent);
+	return printed(arena, text, length, sizeof text);
+}
+
+static int compare_row_keys(const void* left, const void* right)
+{
+	const sm_row* const* a = left;
+	const sm_row* const* b = right;
+	return (*a)->id == (*b)->id ? 0 : (*a)->id < (*b)->id ? -1 : 1;
+}
+
+static void update_process_rates(sm_app* a, const sm_table* old, uint64_t elapsed_ns, uint32_t cores)
+{
+	sm_table* t = &a->processes;
+	const dd_arena_mark mark = dd_arena_save(&a->scratch);
+	const sm_row** prior = NULL;
+	if (elapsed_ns != 0 && old->rows.count != 0)
+	{
+		const sm_row* rows = (const sm_row*)old->rows.items;
+		prior = dd_arena_array(&a->scratch, old->rows.count, sizeof *prior, _Alignof(const sm_row*));
+		if (prior != NULL)
+		{
+			for (size_t i = 0; i < old->rows.count; ++i)
+			{
+				prior[i] = &rows[i];
+			}
+			qsort(prior, old->rows.count, sizeof *prior, compare_row_keys);
+		}
+	}
+	for (size_t i = 0; i < t->rows.count; ++i)
+	{
+		sm_row* row = (sm_row*)t->rows.items + i;
+		const sm_row* key = row;
+		const sm_row* previous = NULL;
+		if (prior != NULL)
+		{
+			const sm_row* const* found = bsearch(&key, prior, old->rows.count, sizeof *prior, compare_row_keys);
+			previous = found != NULL ? *found : NULL;
+		}
+		else if (elapsed_ns != 0)
+		{
+			previous = sm_table_find(old, row->id);
+		}
+		row->usage = sm_process_rates(&row->data.process, previous != NULL ? &previous->data.process : NULL, elapsed_ns,
+		                              cores);
+		row->cell_count = SM_CELLS;
+		row->cells[SM_PROCESS_CPU] = usage_percent(&t->arena, row->usage.cpu_percent);
+		row->cells[SM_PROCESS_DISK] = row->usage.bytes_per_second < 0.0
+		                                  ? cstr("n/a")
+		                                  : sm_format_rate(&t->arena, row->usage.bytes_per_second);
+		row->cells[SM_PROCESS_GPU] = usage_percent(&t->arena, row->usage.gpu_percent);
+		row->cells[SM_PROCESS_NETWORK] = row->usage.network_bytes_per_second < 0.0
+		                                     ? cstr("n/a")
+		                                     : sm_format_rate(&t->arena, row->usage.network_bytes_per_second);
+	}
+	dd_arena_restore(&a->scratch, mark);
+}
+
+static bool add_process_fixtures(sm_app* a, const sm_table* old, uint32_t cores)
+{
+	for (size_t i = 0; i < sizeof fixture_processes / sizeof fixture_processes[0]; ++i)
+	{
+		sm_process p = fixture_processes[i];
+		const sm_row* previous = i < old->rows.count ? (const sm_row*)old->rows.items + i : NULL;
+		const bool busy = i == (size_t)(a->samples % 2);
+		p.counters |= SM_PROCESS_HAS_CPU | SM_PROCESS_HAS_IO | SM_PROCESS_HAS_GPU | SM_PROCESS_HAS_NETWORK;
+		p.cpu_ns = (previous != NULL ? previous->data.process.cpu_ns : 0) +
+		           (busy ? UINT64_C(253000000) : UINT64_C(50000000)) * cores;
+		p.io_bytes = (previous != NULL ? previous->data.process.io_bytes : 0) +
+		             (busy ? UINT64_C(2097152) : UINT64_C(819200));
+		p.gpu_percent = busy ? 80.0 : 25.0;
+		p.network_bytes = (previous != NULL ? previous->data.process.network_bytes : 0) +
+		                  (busy ? UINT64_C(262144) : UINT64_C(4096));
+		if (!add_process(&a->processes, &p))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+static void refresh_processes(sm_app* a, bool refresh_modules)
+{
+	sm_table* t = &a->processes;
+	sm_table old = take_old_table(a, t);
+	const uint64_t previous = a->process_sample_ns;
+	const uint64_t now = a->fixtures ? previous + UINT64_C(1000000000) : sys_monotonic_ns();
+	const uint32_t cores = a->hardware->logical_cores != 0 ? a->hardware->logical_cores : (uint32_t)a->fixtures;
+	const bool listed = a->fixtures ? add_process_fixtures(a, &old, cores) : list_into(a, SM_LIST_PROCESSES, 0, t);
+	if (listed)
+	{
+		update_process_rates(a, &old, previous != 0 && now > previous ? now - previous : 0, cores);
+	}
+	else
+	{
+		if (!a->processes_failed)
+		{
+			sys_log_write(pf_log(), SYS_LOG_MESSAGE, cstr("processes"), cstr("The process list could not be read."));
+		}
+		t->rows.count = 0;
+	}
+	a->processes_failed = !listed;
+	a->process_sample_ns = listed ? now : 0;
+	sm_table_finish(t, sm_filter_of(a, SM_TAB_PROCESSES));
+	if (listed)
+	{
+		sm_expansion_keep(&a->process_tree, t, &a->scratch);
+	}
+	sm_views_rebind_processes(a);
+	dd_error network_error = {0};
+	if (listed && !a->fixtures)
+	{
+		(void)sm_process_network_status(&network_error);
+	}
+	sm_views_process_network_status(a, &network_error);
+	const bool selection_changed = t->selected != old.selected;
+	sm_table_free(&old);
+	if (refresh_modules || selection_changed)
+	{
+		sm_refresh_modules(a);
+		sm_update_commands(a);
+	}
+}
+
+void sm_refresh_processes(sm_app* a)
+{
+	refresh_processes(a, true);
+}
+
+/* The selected process's modules; none where no process is selected, and none from the fixtures. */
+void sm_refresh_modules(sm_app* a)
+{
+	sm_table* t = &a->modules;
+	sm_table old = take_old_table(a, t);
+	const sm_row* process = sm_table_selected_row(&a->processes);
+	a->modules_unavailable = false;
+	if (process != NULL && !a->fixtures)
+	{
+		a->modules_unavailable = !list_into(a, SM_LIST_MODULES, process->data.process.pid, t);
+		if (a->modules_unavailable)
+		{
+			t->rows.count = 0;
+		}
+	}
+	sm_table_finish(t, none());
+	sm_views_rebind_modules(a);
+	sm_table_free(&old);
+}
+
+void sm_refresh_network(sm_app* a)
+{
+	sm_table* t = &a->network;
+	sm_table old = take_old_table(a, t);
+	size_t i;
+	bool listed = true;
+	if (a->fixtures)
+	{
+		for (i = 0; i < sizeof fixture_connections / sizeof fixture_connections[0]; ++i)
+		{
+			add_connection(t, &fixture_connections[i]);
+		}
+	}
+	else
+	{
+		listed = list_into(a, SM_LIST_CONNECTIONS, 0, t);
+	}
+	if (!listed)
+	{
+		t->rows.count = 0;
+	}
+	a->network_failed = !listed;
+	sm_table_finish(t, sm_filter_of(a, SM_TAB_NETWORK));
+	sm_views_rebind(a, SM_TAB_NETWORK);
+	sm_table_free(&old);
+	sm_update_commands(a);
+}
+
+void sm_refresh_windows(sm_app* a)
+{
+	sm_table* t = &a->windows;
+	sm_table old = take_old_table(a, t);
+	bool read = a->fixtures;
+	size_t i;
+	a->windows_failed = false;
+	if (a->fixtures)
+	{
+		for (i = 0; i < sizeof fixture_windows / sizeof fixture_windows[0]; ++i)
+		{
+			add_window(t, &fixture_windows[i]);
+		}
+	}
+	else if (sm_lists_windows())
+	{
+		read = list_into(a, SM_LIST_WINDOWS, 0, t);
+		a->windows_failed = !read;
+		if (!read)
+		{
+			t->rows.count = 0;
+		}
+	}
+	sm_table_finish(t, sm_filter_of(a, SM_TAB_WINDOWS));
+	if (read)
+	{
+		sm_expansion_keep(&a->window_tree, t, &a->scratch);
+	}
+	sm_views_rebind_windows(a);
+	sm_table_free(&old);
+	sm_refresh_properties(a);
+	sm_update_commands(a);
+}
+
+/* The selected window's facts, the Windows tab's second list. */
+void sm_refresh_properties(sm_app* a)
+{
+	sm_table* t = &a->properties;
+	sm_table old = take_old_table(a, t);
+	const sm_row* selected = sm_table_selected_row(&a->windows);
+	if (selected != NULL)
+	{
+		const sm_window* w = &selected->data.window;
+		char text[96];
+		int length;
+		add_property(t, cstr("Title"), w->title);
+		add_property(t, cstr("Class"), w->class_name);
+		add_property(t, cstr("PID"), sm_format_uint(&t->arena, w->pid));
+		add_property(t, cstr("Thread ID"), sm_format_uint(&t->arena, w->tid));
+		add_property(t, cstr("Handle"), sm_format_handle(&t->arena, w->window_id));
+		add_property(t, cstr("Parent"), w->parent_id != 0 ? sm_format_handle(&t->arena, w->parent_id) : cstr("None"));
+		add_property(t, cstr("Owner"), w->owner_id != 0 ? sm_format_handle(&t->arena, w->owner_id) : cstr("None"));
+		length = snprintf(text, sizeof text, "%" PRId32 ", %" PRId32 ", %" PRId32 ", %" PRId32, w->bounds.left,
+		                  w->bounds.top, w->bounds.right, w->bounds.bottom);
+		add_property(t, cstr("Rect"), printed(&t->arena, text, length, sizeof text));
+		length = snprintf(text, sizeof text, "%" PRId32 " x %" PRId32, w->bounds.right - w->bounds.left,
+		                  w->bounds.bottom - w->bounds.top);
+		add_property(t, cstr("Size"), printed(&t->arena, text, length, sizeof text));
+		add_property(t, cstr("Style"), sm_format_hex(&t->arena, w->style));
+		add_property(t, cstr("ExStyle"), sm_format_hex(&t->arena, w->extended_style));
+	}
+	sm_table_finish(t, none());
+	sm_views_rebind_properties(a);
+	sm_table_free(&old);
+}
+
+void sm_refresh_summary(sm_app* a)
+{
+	sm_table* t = &a->summary_table;
+	sm_table old = take_old_table(a, t);
+	memset(&a->summary, 0, sizeof a->summary);
+	if (sm_system_summary(a->hardware, &t->arena, &a->summary) != DD_OK)
+	{
+		sys_log_write(pf_log(), SYS_LOG_MESSAGE, cstr("summary"), cstr("The system summary could not be read."));
+	}
+	for (size_t i = 0; i < a->summary.len; ++i)
+	{
+		add_property(t, a->summary.p[i].label, a->summary.p[i].value);
+	}
+	sm_table_finish(t, none());
+	sm_views_rebind_summary(a);
+	sm_table_free(&old);
+}
+
+void sm_refresh_current(sm_app* a)
+{
+	switch (a->tab)
+	{
+	case SM_TAB_PERFORMANCE: break;
+	case SM_TAB_PROCESSES: sm_refresh_processes(a); break;
+	case SM_TAB_NETWORK: sm_refresh_network(a); break;
+	case SM_TAB_WINDOWS: sm_refresh_windows(a); break;
+	case SM_TAB_ABOUT: sm_refresh_summary(a); break;
+	}
+}
+
+void sm_select_process(sm_app* a, uint64_t id)
+{
+	if (id == a->processes.selected)
+	{
+		return;
+	}
+	if (!sm_table_select(&a->processes, id))
+	{
+		a->processes.selected = 0;
+	}
+	sm_refresh_modules(a);
+	sm_update_commands(a);
+}
+
+void sm_select_window(sm_app* a, uint64_t id)
+{
+	if (id == a->windows.selected)
+	{
+		return;
+	}
+	if (!sm_table_select(&a->windows, id))
+	{
+		a->windows.selected = 0;
+	}
+	sm_refresh_properties(a);
+	sm_update_commands(a);
+}
+
+bool sm_shows_windows(const sm_app* a)
+{
+	return sm_lists_windows() || a->fixtures;
+}
+
+/* Shows tab, its list taken afresh; listed says the caller has just taken it, and the moment it was sampled is kept, so
+   the next refresh measures its rates from there. */
+static void show_tab(sm_app* a, sm_tab tab, bool listed)
+{
+	if (a->tab == SM_TAB_PROCESSES)
+	{
+		sm_process_sampling_stop();
+	}
+	if (!listed || tab != SM_TAB_PROCESSES)
+	{
+		a->process_sample_ns = 0;
+	}
+	a->tab = tab;
+	sm_views_show_tab(a);
+	if (!listed)
+	{
+		sm_refresh_current(a);
+	}
+	sm_update_commands(a);
+}
+
+void sm_switch_tab(sm_app* a, sm_tab tab)
+{
+	if (tab == a->tab || (tab == SM_TAB_WINDOWS && !sm_shows_windows(a)))
+	{
+		return;
+	}
+	show_tab(a, tab, false);
+}
+
+/* ---- The performance sample ---------------------------------------------------------------------------------------- */
+
+/* Whether the user is in the middle of a click or a drag in table: rebinding its rows would cancel it. */
+static bool table_busy(const ui_table_state* table)
+{
+	return table->resizing != 0 || table->items.scroll.dragging != 0 || table->items.pressed_on != 0 ||
+	       table->items.pressed != 0 || table->items.drag != UI_DRAG_NONE;
+}
+
+static double clamp_percent(double value)
+{
+	return value < 0.0 ? 0.0 : value > 100.0 ? 100.0 : value;
+}
+
+void sm_take_sample(sm_app* a)
+{
+	sm_sample s;
+	double values[SM_CHARTS];
+	uint32_t slot;
+	uint32_t c;
+	memset(&s, 0, sizeof s);
+	if (a->monitor)
+	{
+		sm_monitor_sample(&s);
+	}
+	a->sample = s;
+	if (s.network_bytes_per_second > a->network_peak)
+	{
+		a->network_peak = s.network_bytes_per_second * 1.2;
+	}
+	if ((double)s.handle_count > a->handle_peak)
+	{
+		a->handle_peak = (double)s.handle_count * 1.2;
+	}
+	values[SM_CHART_CPU] = clamp_percent(s.cpu_percent);
+	values[SM_CHART_MEMORY] = clamp_percent((double)s.memory_load);
+	values[SM_CHART_DISK] = clamp_percent(s.disk_percent);
+	values[SM_CHART_NETWORK] = clamp_percent(s.network_bytes_per_second / a->network_peak * 100.0);
+	values[SM_CHART_GPU] = s.gpu_available ? clamp_percent(s.gpu_percent) : 0.0;
+	values[SM_CHART_HANDLES] = clamp_percent((double)s.handle_count / a->handle_peak * 100.0);
+	slot = a->history_count < SM_HISTORY ? a->history_count : a->history_first;
+	a->samples += 1;
+	for (c = 0; c < SM_CHARTS; ++c)
+	{
+		a->history[c][slot].key = a->samples;
+		a->history[c][slot].value = values[c];
+	}
+	if (a->history_count < SM_HISTORY)
+	{
+		a->history_count += 1;
+	}
+	else
+	{
+		a->history_first = (a->history_first + 1) % SM_HISTORY;
+	}
+	if (a->tab == SM_TAB_PERFORMANCE)
+	{
+		sm_views_sampled(a);
+	}
+	else if (a->tab == SM_TAB_PROCESSES)
+	{
+		/* Rebinding the rows would cancel an in-progress click or drag. */
+		if (!table_busy(&a->main_view.processes))
+		{
+			refresh_processes(a, false);
+		}
+	}
+}
+
+double sm_chart_last(const sm_app* a, sm_chart chart)
+{
+	uint32_t last;
+	if (a->history_count == 0)
+	{
+		return 0.0;
+	}
+	last = a->history_count < SM_HISTORY ? a->history_count - 1 : (a->history_first + SM_HISTORY - 1) % SM_HISTORY;
+	return a->history[chart][last].value;
+}
+
+dd_string sm_chart_value(const sm_app* a, sm_chart chart, bool whole_percent, dd_arena* arena)
+{
+	char text[32];
+	switch (chart)
+	{
+	case SM_CHART_NETWORK: return sm_format_rate(arena, a->sample.network_bytes_per_second);
+	case SM_CHART_HANDLES: return sm_format_uint(arena, a->sample.handle_count);
+	case SM_CHART_GPU:
+		if (!a->sample.gpu_available)
+		{
+			return sm_text(arena, "n/a");
+		}
+		break;
+	case SM_CHART_CPU:
+	case SM_CHART_MEMORY:
+	case SM_CHART_DISK: break;
+	}
+	const double percent = sm_chart_last(a, chart);
+	const int length = whole_percent ? snprintf(text, sizeof text, "%.0f%%", round(percent))
+	                                 : snprintf(text, sizeof text, "%.1f%%", percent);
+	return printed(arena, text, length, sizeof text);
+}
+
+dd_string sm_chart_detail(const sm_app* a, sm_chart chart, dd_arena* arena)
+{
+	char text[SM_TEXT_BYTES];
+	const sm_hardware* hw = a->hardware;
+	const sm_sample* s = &a->sample;
+	int n = 0;
+	switch (chart)
+	{
+	case SM_CHART_CPU:
+	{
+		const double ghz = hw != NULL ? (double)hw->cpu_mhz / 1000.0 : 0.0;
+		const uint32_t cores = hw != NULL ? hw->logical_cores : 0;
+		if (hw != NULL && hw->cpu_name.len != 0)
+		{
+			n = snprintf(text, sizeof text, "%.*s  (%" PRIu32 " cores @ %.2f GHz)", (int)hw->cpu_name.len,
+			             (const char*)hw->cpu_name.p, cores, ghz);
+		}
+		else
+		{
+			n = snprintf(text, sizeof text, "%" PRIu32 " logical cores @ %.2f GHz", cores, ghz);
+		}
+		break;
+	}
+	case SM_CHART_MEMORY:
+	{
+		const uint64_t used = s->memory_total_bytes > s->memory_available_bytes
+		                          ? s->memory_total_bytes - s->memory_available_bytes
+		                          : 0;
+		const dd_string u = sm_format_bytes(arena, used);
+		const dd_string t = sm_format_bytes(arena, s->memory_total_bytes);
+		const dd_string f = sm_format_bytes(arena, s->memory_available_bytes);
+		n = snprintf(text, sizeof text, "Used %.*s / %.*s  (Available %.*s)", (int)u.len, (const char*)u.p, (int)t.len,
+		             (const char*)t.p, (int)f.len, (const char*)f.p);
+		break;
+	}
+	case SM_CHART_DISK:
+	{
+		const uint8_t drive = hw != NULL ? hw->system_drive : (uint8_t)'/';
+		const uint64_t used = s->disk_total_bytes > s->disk_free_bytes ? s->disk_total_bytes - s->disk_free_bytes : 0;
+		const dd_string u = sm_format_bytes(arena, used);
+		const dd_string t = sm_format_bytes(arena, s->disk_total_bytes);
+		const dd_string f = sm_format_bytes(arena, s->disk_free_bytes);
+		char where[4];
+		if (drive == (uint8_t)'/' || drive == 0)
+		{
+			where[0] = '/';
+			where[1] = 0;
+		}
+		else
+		{
+			where[0] = (char)drive;
+			where[1] = ':';
+			where[2] = 0;
+		}
+		n = snprintf(text, sizeof text, "%s  Used %.*s / %.*s  (Free %.*s)", where, (int)u.len, (const char*)u.p,
+		             (int)t.len, (const char*)t.p, (int)f.len, (const char*)f.p);
+		break;
+	}
+	case SM_CHART_NETWORK:
+	{
+		const dd_string peak = sm_format_rate(arena, a->network_peak);
+		n = snprintf(text, sizeof text, "Scale %.*s (peak seen)", (int)peak.len, (const char*)peak.p);
+		break;
+	}
+	case SM_CHART_GPU:
+		if (!s->gpu_available)
+		{
+			return sm_text(arena, "GPU counters unavailable");
+		}
+		if (hw != NULL && hw->gpu_name.len != 0)
+		{
+			return dd_arena_string(arena, hw->gpu_name);
+		}
+		return sm_text(arena, "Busiest engine");
+	case SM_CHART_HANDLES: return sm_text(arena, "Total system handles");
+	}
+	return printed(arena, text, n, sizeof text);
+}
+
+/* ---- Text for the clipboard and the title -------------------------------------------------------------------------- */
+
+dd_string sm_row_text(const sm_row* row, dd_arena* arena)
+{
+	size_t len = 0;
+	size_t i;
+	uint8_t* p;
+	for (i = 0; i < row->cell_count; ++i)
+	{
+		len += row->cells[i].len + (i != 0 ? 1 : 0);
+	}
+	p = (uint8_t*)dd_arena_alloc(arena, len + 1, 1);
+	if (p == NULL)
+	{
+		return none();
+	}
+	len = 0;
+	for (i = 0; i < row->cell_count; ++i)
+	{
+		if (i != 0)
+		{
+			p[len++] = '\t';
+		}
+		if (row->cells[i].len != 0)
+		{
+			memcpy(p + len, row->cells[i].p, row->cells[i].len);
+		}
+		len += row->cells[i].len;
+	}
+	p[len] = 0;
+	return dd_string_make(p, len);
+}
+
+dd_string sm_about_text(const sm_app* a, dd_arena* arena)
+{
+	static const char head[] = "SysMate - System Information\r\n================================\r\n";
+	size_t len = sizeof head - 1;
+	size_t i;
+	uint8_t* p;
+	for (i = 0; i < a->summary.len; ++i)
+	{
+		len += a->summary.p[i].label.len + 2 + a->summary.p[i].value.len + 2;
+	}
+	p = (uint8_t*)dd_arena_alloc(arena, len + 1, 1);
+	if (p == NULL)
+	{
+		return none();
+	}
+	memcpy(p, head, sizeof head - 1);
+	len = sizeof head - 1;
+	for (i = 0; i < a->summary.len; ++i)
+	{
+		const dd_string label = a->summary.p[i].label;
+		const dd_string value = a->summary.p[i].value;
+		if (label.len != 0)
+		{
+			memcpy(p + len, label.p, label.len);
+		}
+		len += label.len;
+		p[len++] = ':';
+		p[len++] = ' ';
+		if (value.len != 0)
+		{
+			memcpy(p + len, value.p, value.len);
+		}
+		len += value.len;
+		p[len++] = '\r';
+		p[len++] = '\n';
+	}
+	p[len] = 0;
+	return dd_string_make(p, len);
+}
+
+dd_string sm_title(const sm_app* a, dd_arena* arena)
+{
+	char text[256];
+	size_t i;
+	for (i = 0; i < a->summary.len; ++i)
+	{
+		const dd_string value = a->summary.p[i].value;
+		if (dd_string_eq(a->summary.p[i].label, cstr("Computer Name")) && value.len != 0)
+		{
+			const int length = snprintf(text, sizeof text, "SysMate - %.*s", (int)value.len, (const char*)value.p);
+			return printed(arena, text, length, sizeof text);
+		}
+	}
+	return sm_text(arena, "SysMate");
+}
+
+static void report(sm_app* a, const char* message)
+{
+	if (message != NULL)
+	{
+		sm_views_message(a, cstr("SysMate"), cstr(message));
+	}
+}
+
+static void copy_text(sm_app* a, dd_string text)
+{
+	pf_clip_data clip;
+	memset(&clip, 0, sizeof clip);
+	clip.text = text;
+	if (pf_clipboard_set(&clip) != DD_OK)
+	{
+		report(a, "The clipboard is unavailable.");
+	}
+}
+
+/* ---- The row actions ----------------------------------------------------------------------------------------------- */
+
+static sm_table* table_of_control(sm_app* a, uint32_t control)
+{
+	switch (control)
+	{
+	case SM_ID_PROCESSES: return &a->processes;
+	case SM_ID_MODULES: return &a->modules;
+	case SM_ID_NETWORK: return &a->network;
+	case SM_ID_WINDOWS: return &a->windows;
+	case SM_ID_PROPERTIES: return &a->properties;
+	default: return NULL;
+	}
+}
+
+/* The list a command acts on: the one its row menu was opened for, the one it came from, the one the keyboard was on
+   last where that is on the tab shown, or the tab's first. */
+static sm_table* command_table(sm_app* a, uint64_t item, uint32_t control)
+{
+	const sm_main_view* v = &a->main_view;
+	sm_table* t = table_of_control(a, control);
+	if (t == NULL && item != 0 && item == v->menu_item)
+	{
+		t = table_of_control(a, v->menu_control);
+	}
+	if (t == NULL)
+	{
+		sm_table* last = table_of_control(a, v->last_list);
+		const bool on_tab = (a->tab == SM_TAB_PROCESSES && (last == &a->processes || last == &a->modules)) ||
+		                    (a->tab == SM_TAB_NETWORK && last == &a->network) ||
+		                    (a->tab == SM_TAB_WINDOWS && (last == &a->windows || last == &a->properties));
+		t = on_tab ? last : sm_tab_table(a, a->tab);
+	}
+	return t;
+}
+
+static const sm_row* command_row(sm_app* a, uint64_t item, uint32_t control)
+{
+	sm_table* t = command_table(a, item, control);
+	const sm_row* row;
+	if (t == NULL)
+	{
+		return NULL;
+	}
+	row = item != 0 ? sm_table_find(t, item) : NULL;
+	return row != NULL ? row : sm_table_selected_row(t);
+}
+
+/* What Show, Kill and Close act on: a row of the right kind, or null. */
+static const sm_row* row_of(sm_app* a, uint64_t item, uint32_t control, sm_kind kind)
+{
+	const sm_row* row = command_row(a, item, control);
+	if (row != NULL && row->kind == (uint32_t)kind)
+	{
+		return row;
+	}
+	switch (kind)
+	{
+	case SM_KIND_PROCESS: return sm_table_selected_row(&a->processes);
+	case SM_KIND_WINDOW: return sm_table_selected_row(&a->windows);
+	case SM_KIND_NONE:
+	case SM_KIND_MODULE:
+	case SM_KIND_CONNECTION:
+	case SM_KIND_PROPERTY: break;
+	}
+	return NULL;
+}
+
+static const sm_row* show_target(sm_app* a, uint64_t item, uint32_t control)
+{
+	const sm_row* row = command_row(a, item, control);
+	if (row != NULL && (row->kind == (uint32_t)SM_KIND_PROCESS || row->kind == (uint32_t)SM_KIND_MODULE ||
+	                    row->kind == (uint32_t)SM_KIND_WINDOW))
+	{
+		return row;
+	}
+	switch (a->tab)
+	{
+	case SM_TAB_PROCESSES: return sm_table_selected_row(&a->processes);
+	case SM_TAB_WINDOWS: return sm_table_selected_row(&a->windows);
+	case SM_TAB_PERFORMANCE:
+	case SM_TAB_NETWORK:
+	case SM_TAB_ABOUT: break;
+	}
+	return NULL;
+}
+
+static void show_row(sm_app* a, const sm_row* row)
+{
+	switch ((sm_kind)row->kind)
+	{
+	case SM_KIND_PROCESS: report(a, sm_show_process(&row->data.process)); break;
+	case SM_KIND_MODULE: report(a, sm_show_module(&row->data.module)); break;
+	case SM_KIND_WINDOW: report(a, sm_show_window_process(&row->data.window, a->alloc)); break;
+	case SM_KIND_NONE:
+	case SM_KIND_CONNECTION:
+	case SM_KIND_PROPERTY: break;
+	}
+}
+
+/* ---- The links between the tabs ------------------------------------------------------------------------------------ */
+
+/* Whether a link to pid lands on row: the process, or a top-level window of it. The first child window of it met is
+   kept in *fallback, for a process with no top-level window listed. */
+static bool link_lands(const sm_row* row, sm_kind kind, uint32_t pid, uint64_t* fallback)
+{
+	if (row == NULL || row->kind != (uint32_t)kind)
+	{
+		return false;
+	}
+	if (kind == SM_KIND_PROCESS)
+	{
+		return row->data.process.pid == pid;
+	}
+	if (row->data.window.pid != pid)
+	{
+		return false;
+	}
+	if (row->data.window.parent_id == 0)
+	{
+		return true;
+	}
+	if (*fallback == 0)
+	{
+		*fallback = row->id;
+	}
+	return false;
+}
+
+/* The row of t a link to pid lands on, 0 where none: a row the filter shows before one it hides, which leaves *shown
+   false, and a top-level window before a child. */
+static uint64_t link_target(const sm_table* t, sm_kind kind, uint32_t pid, bool* shown)
+{
+	uint64_t fallback = 0;
+	size_t i;
+	*shown = true;
+	for (i = 0; i < sm_table_shown_count(t); ++i)
+	{
+		const sm_row* row = sm_table_shown_row(t, i);
+		if (link_lands(row, kind, pid, &fallback))
+		{
+			return row->id;
+		}
+	}
+	if (fallback != 0)
+	{
+		return fallback;
+	}
+	*shown = false;
+	for (i = 0; i < t->rows.count; ++i)
+	{
+		const sm_row* row = (const sm_row*)t->rows.items + i;
+		if (link_lands(row, kind, pid, &fallback))
+		{
+			return row->id;
+		}
+	}
+	return fallback;
+}
+
+/* Lands on row id of tab's list - Processes or Windows - which is listed: its filter cleared where it hides the row
+   (shown false), the tab shown, and the row selected, made the keyboard's cursor and scrolled to. */
+static void land(sm_app* a, sm_tab tab, uint64_t id, bool shown)
+{
+	const bool windows = tab == SM_TAB_WINDOWS;
+	if (!shown)
+	{
+		sm_views_clear_filter(a, tab);
+	}
+	show_tab(a, tab, true);
+	if (windows)
+	{
+		sm_select_window(a, id);
+	}
+	else
+	{
+		sm_select_process(a, id);
+	}
+	sm_views_reveal(a, windows ? SM_ID_WINDOWS : SM_ID_PROCESSES);
+}
+
+/* Follows a link to the row of tab - Processes or Windows - for pid, which comes by value: the listing taken here frees
+   the rows the caller read it from. The list is taken afresh, and the row landed on. Where the list has none, says none
+   and leaves the tab shown, and the sampling that runs only while Processes is shown, as they were. */
+static void go_to(sm_app* a, sm_tab tab, uint32_t pid, const char* none)
+{
+	const bool windows = tab == SM_TAB_WINDOWS;
+	sm_table* t = windows ? &a->windows : &a->processes;
+	bool shown;
+	uint64_t id;
+	if (windows)
+	{
+		sm_refresh_windows(a);
+	}
+	else
+	{
+		sm_refresh_processes(a);
+	}
+	id = link_target(t, windows ? SM_KIND_WINDOW : SM_KIND_PROCESS, pid, &shown);
+	if (id == 0)
+	{
+		if (!windows)
+		{
+			sm_process_sampling_stop();
+			a->process_sample_ns = 0;
+		}
+		report(a, none);
+		return;
+	}
+	land(a, tab, id, shown);
+}
+
+void sm_pick_window(sm_app* a, uint64_t id)
+{
+	bool shown = false;
+	size_t i;
+	if (id == 0 || !sm_shows_windows(a))
+	{
+		return;
+	}
+	sm_refresh_windows(a);
+	if (sm_table_find(&a->windows, id) == NULL)
+	{
+		report(a, "The window is not in the list. It may have closed or hidden itself.");
+		return;
+	}
+	for (i = 0; i < sm_table_shown_count(&a->windows) && !shown; ++i)
+	{
+		shown = sm_table_shown_row(&a->windows, i)->id == id;
+	}
+	land(a, SM_TAB_WINDOWS, id, shown);
+}
+
+static dd_string keep(sm_question* q, uint32_t slot, dd_string text)
+{
+	const size_t n = text.len < sizeof q->text[slot] ? text.len : sizeof q->text[slot];
+	if (n != 0)
+	{
+		memcpy(q->text[slot], text.p, n);
+	}
+	return dd_string_make(q->text[slot], n);
+}
+
+static void ask_kill(sm_app* a, const sm_row* row)
+{
+	sm_question* q = &a->question;
+	char text[SM_DIALOG_BYTES];
+	int n;
+	if (a->dialog_open)
+	{
+		return;
+	}
+	memset(q, 0, sizeof *q);
+	q->ask = (uint32_t)SM_ASK_KILL;
+	q->process.pid = row->data.process.pid;
+	q->process.created = row->data.process.created;
+	q->process.name = keep(q, 0, row->data.process.name);
+	q->process.path = keep(q, 1, row->data.process.path);
+	n = snprintf(text, sizeof text, "Terminate %.*s (PID %" PRIu32 ")?\n\nUnsaved work in this process will be lost.",
+	             (int)q->process.name.len, (const char*)q->process.name.p, q->process.pid);
+	sm_views_ask(a, cstr("Kill Process"), dd_string_make((const uint8_t*)text, n > 0 ? (size_t)n : 0));
+}
+
+static void ask_close(sm_app* a, const sm_row* row)
+{
+	sm_question* q = &a->question;
+	char text[SM_DIALOG_BYTES];
+	dd_string name;
+	int n;
+	if (a->dialog_open)
+	{
+		return;
+	}
+	memset(q, 0, sizeof *q);
+	q->ask = (uint32_t)SM_ASK_CLOSE;
+	q->window = row->data.window;
+	q->window.title = keep(q, 0, row->data.window.title);
+	q->window.class_name = keep(q, 1, row->data.window.class_name);
+	name = q->window.title.len != 0 ? q->window.title : q->window.class_name;
+	n = snprintf(text, sizeof text, "Close \"%.*s\"?", (int)name.len, (const char*)name.p);
+	sm_views_ask(a, cstr("Close Window"), dd_string_make((const uint8_t*)text, n > 0 ? (size_t)n : 0));
+}
+
+/* OK was pressed on a question, and the question has closed. */
+void sm_answered(sm_app* a)
+{
+	const sm_ask ask = (sm_ask)a->question.ask;
+	a->question.ask = (uint32_t)SM_ASK_NONE;
+	switch (ask)
+	{
+	case SM_ASK_NONE: break;
+	case SM_ASK_KILL:
+	{
+		const char* failed = sm_terminate_process(&a->question.process, a->alloc);
+		sm_refresh_processes(a);
+		report(a, failed);
+		break;
+	}
+	case SM_ASK_CLOSE:
+	{
+		const char* failed = sm_close_window(&a->question.window, a->alloc);
+		report(a, failed);
+		sm_refresh_windows(a);
+		break;
+	}
+	}
+}
+
+/* The tab step tabs on from the one shown, round the strip, past a tab that is not there. */
+static sm_tab tab_after(const sm_app* a, uint32_t step)
+{
+	uint32_t tab = (uint32_t)a->tab;
+	do
+	{
+		tab = (tab + step) % SM_TAB_COUNT;
+	} while (tab == SM_TAB_WINDOWS && !sm_shows_windows(a));
+	return (sm_tab)tab;
+}
+
+bool sm_run_command(sm_app* a, uint32_t id, uint64_t item, uint32_t control)
+{
+	const dd_arena_mark mark = dd_arena_save(&a->scratch);
+	bool ran = true;
+	switch (id)
+	{
+	case SM_CMD_REFRESH: sm_refresh_current(a); break;
+	case SM_CMD_EXIT: (void)pf_window_close(SM_WINDOW); break;
+	case SM_CMD_VIEW_PERFORMANCE: sm_switch_tab(a, SM_TAB_PERFORMANCE); break;
+	case SM_CMD_VIEW_PROCESSES: sm_switch_tab(a, SM_TAB_PROCESSES); break;
+	case SM_CMD_VIEW_NETWORK: sm_switch_tab(a, SM_TAB_NETWORK); break;
+	case SM_CMD_VIEW_WINDOWS:
+		ran = sm_shows_windows(a);
+		sm_switch_tab(a, SM_TAB_WINDOWS);
+		break;
+	case SM_CMD_VIEW_ABOUT: sm_switch_tab(a, SM_TAB_ABOUT); break;
+	case SM_CMD_NEXT_TAB: sm_switch_tab(a, tab_after(a, 1)); break;
+	case SM_CMD_PREVIOUS_TAB: sm_switch_tab(a, tab_after(a, SM_TAB_COUNT - 1)); break;
+	case SM_CMD_FOCUS_FILTER: sm_views_focus_filter(a); break;
+	case SM_CMD_REPORT_ISSUE: report(a, sm_open_issue()); break;
+	case SM_CMD_COPY_ROW:
+	{
+		const sm_row* row = command_row(a, item, control);
+		if (row != NULL)
+		{
+			copy_text(a, sm_row_text(row, &a->scratch));
+		}
+		break;
+	}
+	case SM_CMD_SHOW:
+	{
+		const sm_row* row = show_target(a, item, control);
+		if (row != NULL)
+		{
+			show_row(a, row);
+		}
+		break;
+	}
+	case SM_CMD_KILL:
+	{
+		const sm_row* row = row_of(a, item, control, SM_KIND_PROCESS);
+		if (row != NULL)
+		{
+			ask_kill(a, row);
+		}
+		break;
+	}
+	case SM_CMD_CLOSE_WINDOW:
+	{
+		if (!sm_can_close_windows())
+		{
+			ran = false;
+			break;
+		}
+		const sm_row* row = row_of(a, item, control, SM_KIND_WINDOW);
+		if (row != NULL && row->data.window.parent_id != 0)
+		{
+			/* A child window closes with its top-level window, never alone. */
+			ran = false;
+			break;
+		}
+		if (row != NULL)
+		{
+			ask_close(a, row);
+		}
+		break;
+	}
+	case SM_CMD_COPY_ABOUT: copy_text(a, sm_about_text(a, &a->scratch)); break;
+	case SM_CMD_GO_TO_WINDOW:
+	{
+		const sm_row* row = row_of(a, item, control, SM_KIND_PROCESS);
+		ran = a->tab == SM_TAB_PROCESSES && sm_shows_windows(a);
+		if (ran && row != NULL)
+		{
+			go_to(a, SM_TAB_WINDOWS, row->data.process.pid, "This process has no visible window.");
+		}
+		break;
+	}
+	case SM_CMD_GO_TO_PROCESS:
+	{
+		const sm_row* row = row_of(a, item, control, SM_KIND_WINDOW);
+		ran = a->tab == SM_TAB_WINDOWS;
+		if (ran && row != NULL)
+		{
+			go_to(a, SM_TAB_PROCESSES, row->data.window.pid, "The window's process is no longer listed.");
+		}
+		break;
+	}
+	default: ran = false; break;
+	}
+	a->main_view.menu_item = 0;
+	a->main_view.menu_control = 0;
+	dd_arena_restore(&a->scratch, mark);
+	return ran;
+}
+
+static void set_disabled(sm_app* a, uint32_t id, bool disabled)
+{
+	uint8_t* state = &a->command_states[id - 1];
+	*state = disabled ? (uint8_t)(*state | UI_COMMAND_DISABLED) : (uint8_t)(*state & ~UI_COMMAND_DISABLED);
+}
+
+void sm_update_commands(sm_app* a)
+{
+	ui_window* w = pf_window_ui(SM_WINDOW);
+	const sm_table* t = sm_tab_table(a, a->tab);
+	const bool process = sm_table_selected_row(&a->processes) != NULL;
+	const bool module = sm_table_selected_row(&a->modules) != NULL;
+	const sm_row* window_row = sm_table_selected_row(&a->windows);
+	const bool window = window_row != NULL;
+	const bool top_window = window && window_row->data.window.parent_id == 0;
+	const bool on_processes = a->tab == SM_TAB_PROCESSES;
+	const bool on_windows = a->tab == SM_TAB_WINDOWS;
+	set_disabled(a, SM_CMD_COPY_ROW,
+	             t == NULL ||
+	                 (sm_table_selected_row(t) == NULL && !module && sm_table_selected_row(&a->properties) == NULL));
+	set_disabled(a, SM_CMD_SHOW, !((on_processes && (process || module)) || (on_windows && window)));
+	set_disabled(a, SM_CMD_KILL, !(on_processes && process));
+	set_disabled(a, SM_CMD_CLOSE_WINDOW, !(on_windows && top_window && sm_can_close_windows()));
+	set_disabled(a, SM_CMD_GO_TO_WINDOW, !(on_processes && process && sm_shows_windows(a)));
+	set_disabled(a, SM_CMD_GO_TO_PROCESS, !(on_windows && window));
+	if (w != NULL)
+	{
+		ui_commands_changed(w);
+	}
+}
+
+/* ---- The tables ---------------------------------------------------------------------------------------------------- */
+
+/* The name names the command to an agent's command_run, whatever its text says: its menu's path, file_refresh. Show's
+   text is the file browser's name, written at the start. */
+static const ui_command command_table_init[SM_COMMANDS] = {
+	{.id = SM_CMD_REFRESH,
+     .text = DD_STR("&Refresh"),
+     .name = DD_STR("file_refresh"),
+     .keys = {UI_KEY_F1 + 4, UI_MOD_CTRL | 'R'}},
+	/* Exit would end an agent's session, so it is the watching user's alone. */
+	{.id = SM_CMD_EXIT,
+     .text = DD_STR("E&xit"),
+     .name = DD_STR("file_exit"),
+     .tier = UI_AGENT_TIER_REFUSED,
+     .role = UI_COMMAND_ROLE_QUIT},
+	{.id = SM_CMD_VIEW_PERFORMANCE,
+     .text = DD_STR("Performance"),
+     .name = DD_STR("view_performance"),
+     .keys = {UI_MOD_CTRL | '1'}},
+	{.id = SM_CMD_VIEW_PROCESSES,
+     .text = DD_STR("Processes"),
+     .name = DD_STR("view_processes"),
+     .keys = {UI_MOD_CTRL | '2'}},
+	{.id = SM_CMD_VIEW_NETWORK, .text = DD_STR("Network"), .name = DD_STR("view_network"), .keys = {UI_MOD_CTRL | '3'}},
+	{.id = SM_CMD_VIEW_WINDOWS, .text = DD_STR("Windows"), .name = DD_STR("view_windows"), .keys = {UI_MOD_CTRL | '4'}},
+	{.id = SM_CMD_VIEW_ABOUT, .text = DD_STR("About"), .name = DD_STR("view_about"), .keys = {UI_MOD_CTRL | '5'}},
+	{.id = SM_CMD_NEXT_TAB,
+     .text = DD_STR("Next Tab"),
+     .name = DD_STR("view_next_tab"),
+     .keys = {UI_MOD_CTRL | UI_KEY_TAB, UI_MOD_CTRL | UI_KEY_PAGE_DOWN}},
+	{.id = SM_CMD_PREVIOUS_TAB,
+     .text = DD_STR("Previous Tab"),
+     .name = DD_STR("view_previous_tab"),
+     .keys = {UI_MOD_CTRL | UI_MOD_SHIFT | UI_KEY_TAB, UI_MOD_CTRL | UI_KEY_PAGE_UP}},
+	{.id = SM_CMD_FOCUS_FILTER,
+     .text = DD_STR("Focus Filter"),
+     .name = DD_STR("view_focus_filter"),
+     .keys = {UI_MOD_CTRL | 'F'}},
+	{.id = SM_CMD_REPORT_ISSUE,
+     .text = DD_STR("Report an Issue"),
+     .name = DD_STR("help_report_an_issue"),
+     .tier = UI_AGENT_TIER_LAUNCH},
+	{.id = SM_CMD_COPY_ROW, .text = DD_STR("&Copy"), .name = DD_STR("row_copy"), .tier = UI_AGENT_TIER_WRITE},
+	{.id = SM_CMD_SHOW, .text = DD_STR("Show"), .name = DD_STR("row_show"), .tier = UI_AGENT_TIER_LAUNCH},
+	{.id = SM_CMD_KILL, .text = DD_STR("Kill Process"), .name = DD_STR("process_kill"), .tier = UI_AGENT_TIER_WRITE},
+	{.id = SM_CMD_CLOSE_WINDOW,
+     .text = DD_STR("Close Window"),
+     .name = DD_STR("window_close"),
+     .tier = UI_AGENT_TIER_WRITE},
+	{.id = SM_CMD_COPY_ABOUT,
+     .text = DD_STR("Copy to Clipboard"),
+     .name = DD_STR("about_copy"),
+     .tier = UI_AGENT_TIER_WRITE},
+	/* The links between a process and its windows only move the view, so any session may follow them. */
+	{.id = SM_CMD_GO_TO_WINDOW, .text = DD_STR("Go to Window"), .name = DD_STR("process_go_to_window")},
+	{.id = SM_CMD_GO_TO_PROCESS, .text = DD_STR("Go to Process"), .name = DD_STR("window_go_to_process")},
+};
+
+static const ui_menu_entry main_entries[] = {
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_REFRESH},
+	{.kind = UI_MENU_SEPARATOR},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_VIEW_PERFORMANCE},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_VIEW_PROCESSES},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_VIEW_NETWORK},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_VIEW_WINDOWS},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_VIEW_ABOUT},
+	{.kind = UI_MENU_SEPARATOR},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_NEXT_TAB},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_PREVIOUS_TAB},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_FOCUS_FILTER},
+	{.kind = UI_MENU_SEPARATOR},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_REPORT_ISSUE},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_EXIT},
+};
+
+/* A list's row menu: Copy, then a rule and the row's actions. */
+static const ui_menu_entry process_row_entries[] = {
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_COPY_ROW}, {.kind = UI_MENU_SEPARATOR},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_SHOW},     {.kind = UI_MENU_COMMAND, .command = SM_CMD_GO_TO_WINDOW},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_KILL},
+};
+
+static const ui_menu_entry module_row_entries[] = {
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_COPY_ROW},
+	{.kind = UI_MENU_SEPARATOR},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_SHOW},
+};
+
+static const ui_menu_entry window_row_entries[] = {
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_COPY_ROW},
+	{.kind = UI_MENU_SEPARATOR},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_SHOW},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_GO_TO_PROCESS},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_CLOSE_WINDOW},
+};
+
+static const ui_menu_entry plain_row_entries[] = {
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_COPY_ROW},
+};
+
+static const ui_menu menus[] = {
+	{.id = SM_MENU_MAIN, .entries = main_entries, .entry_count = sizeof main_entries / sizeof main_entries[0]},
+	{.id = SM_MENU_PROCESS_ROW,
+     .entries = process_row_entries,
+     .entry_count = sizeof process_row_entries / sizeof process_row_entries[0]},
+	{.id = SM_MENU_MODULE_ROW,
+     .entries = module_row_entries,
+     .entry_count = sizeof module_row_entries / sizeof module_row_entries[0]},
+	{.id = SM_MENU_WINDOW_ROW,
+     .entries = window_row_entries,
+     .entry_count = sizeof window_row_entries / sizeof window_row_entries[0]},
+	{.id = SM_MENU_PLAIN_ROW,
+     .entries = plain_row_entries,
+     .entry_count = sizeof plain_row_entries / sizeof plain_row_entries[0]},
+};
+
+static ui_color rgb(uint32_t r, uint32_t g, uint32_t b)
+{
+	return (ui_color)((uint32_t)0xFF000000 | (b << 16) | (g << 8) | r);
+}
+
+/* SysMate is always dark. */
+static void make_theme(ui_theme* t)
+{
+	memset(t, 0, sizeof *t);
+	t->dark = 1;
+	t->ground = rgb(0x1E, 0x1E, 0x1E);
+	t->text = rgb(0xE1, 0xE1, 0xE1);
+	t->text_muted = rgb(0xA5, 0xA5, 0xAA);
+	t->header = rgb(0x32, 0x32, 0x38);
+	t->edit = rgb(0x2A, 0x2A, 0x2E);
+	t->accent = rgb(0x00, 0x96, 0xE6);
+	t->button = rgb(0x46, 0x46, 0x46);
+}
+
+static void make_tables(sm_app* a)
+{
+	const dd_string browser = sm_file_browser_name();
+	int n;
+	memcpy(a->commands, command_table_init, sizeof a->commands);
+	n = snprintf(a->show_command_text, sizeof a->show_command_text, "Show in %.*s", (int)browser.len,
+	             (const char*)browser.p);
+	if (n > 0)
+	{
+		a->commands[SM_CMD_SHOW - 1].text = dd_string_make((const uint8_t*)a->show_command_text,
+		                                                   (size_t)n < sizeof a->show_command_text
+		                                                       ? (size_t)n
+		                                                       : sizeof a->show_command_text - 1);
+	}
+	memset(a->command_states, 0, sizeof a->command_states);
+	if (!sm_can_close_windows())
+	{
+		a->command_states[SM_CMD_CLOSE_WINDOW - 1] = UI_COMMAND_HIDDEN | UI_COMMAND_DISABLED;
+	}
+	memset(&a->tables, 0, sizeof a->tables);
+	make_theme(&a->theme);
+	a->tables.name = cstr("SysMate");
+	a->tables.commands = a->commands;
+	a->tables.command_count = SM_COMMANDS;
+	a->tables.command_states = a->command_states;
+	a->tables.menus = menus;
+	a->tables.menu_count = (uint32_t)(sizeof menus / sizeof menus[0]);
+	a->tables.theme = &a->theme;
+}
+
+/* ---- The start and the end ----------------------------------------------------------------------------------------- */
+
+static bool switch_named(dd_string part, const char* name)
+{
+	const size_t n = strlen(name);
+	size_t dashes = 0;
+	while (dashes < part.len && dashes < 2 && part.p[dashes] == '-')
+	{
+		dashes += 1;
+	}
+	return dashes != 0 && part.len - dashes == n && memcmp(part.p + dashes, name, n) == 0;
+}
+
+static void read_command_line(sm_app* a, dd_view_string args)
+{
+	size_t i;
+	for (i = 1; i < args.len; ++i)
+	{
+		if (switch_named(args.p[i], "fixtures"))
+		{
+			a->fixtures = true;
+		}
+	}
+}
+
+static dd_status open_window(sm_app* a)
+{
+	pf_window_desc desc;
+	memset(&desc, 0, sizeof desc);
+	desc.title = sm_title(a, &a->scratch);
+	desc.size.width = 1000;
+	desc.size.height = 700;
+	desc.min_size.width = SM_MIN_WIDTH;
+	desc.min_size.height = SM_MIN_HEIGHT;
+	desc.flags = a->unseen ? (uint32_t)PF_WINDOW_OFFSCREEN : 0;
+	return pf_window_open(SM_WINDOW, &desc);
+}
+
+static dd_status app_start(void* ctx, const pf_start* start)
+{
+	sm_app* a = (sm_app*)ctx;
+	const dd_arena_mark mark = dd_arena_save(&a->scratch);
+	ui_window* w;
+	dd_status status;
+	read_command_line(a, start->args);
+	if (!sm_shows_windows(a))
+	{
+		a->command_states[SM_CMD_VIEW_WINDOWS - 1] = UI_COMMAND_HIDDEN | UI_COMMAND_DISABLED;
+		a->command_states[SM_CMD_GO_TO_WINDOW - 1] = UI_COMMAND_HIDDEN | UI_COMMAND_DISABLED;
+		a->command_states[SM_CMD_GO_TO_PROCESS - 1] = UI_COMMAND_HIDDEN | UI_COMMAND_DISABLED;
+	}
+	a->processes.sort_column = -1;
+	a->modules.sort_column = -1;
+	a->network.sort_column = -1;
+	a->windows.sort_column = -1;
+	a->properties.sort_column = -1;
+	a->summary_table.sort_column = -1;
+	/* Processes under the process that started them, open; child windows under their parents, closed. */
+	a->processes.tree = true;
+	a->windows.tree = true;
+	a->process_tree.open_by_default = true;
+	a->window_tree.open_by_default = false;
+	a->network_peak = 1024.0 * 1024.0;
+	a->handle_peak = 10000.0;
+	a->monitor = sm_monitor_initialize(a->alloc);
+	a->hardware = a->monitor ? sm_monitor_hardware() : NULL;
+	if (a->hardware == NULL)
+	{
+		memset(&a->fixture_hardware, 0, sizeof a->fixture_hardware);
+		a->fixture_hardware.system_drive = (uint8_t)'/';
+		a->hardware = &a->fixture_hardware;
+	}
+	sm_refresh_summary(a);
+	sm_take_sample(a);
+	status = open_window(a);
+	dd_arena_restore(&a->scratch, mark);
+	if (status != DD_OK)
+	{
+		return status;
+	}
+	w = pf_window_ui(SM_WINDOW);
+	status = sm_views_open(a, w);
+	if (status != DD_OK)
+	{
+		return status;
+	}
+	a->views_open = true;
+	sm_views_rebind_summary(a);
+	sm_views_sampled(a);
+	sm_update_commands(a);
+	return DD_OK;
+}
+
+static void app_stop(void* ctx)
+{
+	sm_app* a = (sm_app*)ctx;
+	a->views_open = false;
+	sm_table_free(&a->processes);
+	sm_table_free(&a->modules);
+	sm_table_free(&a->network);
+	sm_table_free(&a->windows);
+	sm_table_free(&a->properties);
+	sm_table_free(&a->summary_table);
+	sm_expansion_free(&a->process_tree, a->alloc);
+	sm_expansion_free(&a->window_tree, a->alloc);
+	memset(&a->summary, 0, sizeof a->summary);
+	if (a->monitor)
+	{
+		sm_monitor_shutdown();
+		a->monitor = false;
+	}
+	a->hardware = NULL;
+	dd_arena_free(&a->agent_arena);
+	dd_arena_free(&a->scratch);
+}
+
+pf_config sm_config(const dd_allocator* alloc, dd_view_string args, bool headless)
+{
+	pf_config config;
+	memset(&app, 0, sizeof app);
+	app.alloc = alloc;
+	app.unseen = headless;
+	/* The scratch arena's first chunk is taken now, so that the marks taken after it keep it: a cursor's batch fits. */
+	dd_arena_init_growable(&app.scratch, alloc, (size_t)256 * 1024);
+	(void)dd_arena_reserve(&app.scratch, (size_t)BATCH * 128 + BATCH_TEXT);
+	dd_arena_init_growable(&app.agent_arena, alloc, (size_t)64 * 1024);
+	make_tables(&app);
+	memset(&config, 0, sizeof config);
+	/* A run nobody sees - a test's, an agent's - keeps no files: with no name, its log is in memory alone. */
+	config.name = headless ? none() : cstr("SysMate");
+	config.args = args;
+	config.alloc = alloc;
+	config.render = PF_RENDER_SOFTWARE_DEFAULT;
+	config.ui = &app.tables;
+	config.agent = sm_agent_app();
+	return config;
+}
+
+pf_app sm_callbacks(void)
+{
+	pf_app callbacks;
+	memset(&callbacks, 0, sizeof callbacks);
+	callbacks.ctx = &app;
+	callbacks.start = app_start;
+	callbacks.stop = app_stop;
+	return callbacks;
+}

@@ -1,0 +1,1199 @@
+/* SysMate by Zac Walker
+ *
+ * UI suite: runs the real SysMate application headlessly with -fixtures through pf_begin / pf_pump / pf_end, driving
+ * its tabs, tables, sort, selection, UTF-8 filter, commands, context menu, dialog cancellation, the message log's scope
+ * and resize through ui_window_act and pf_window_input. Every allocation goes through t->alloc, locked across threads. */
+
+#include "sm_test.h"
+
+#include "app.h"
+
+#include "libdesktop/sys/sync.h"
+#include "libdesktop/sys/time.h"
+
+#include <string.h>
+
+enum
+{
+	PATIENCE_MS = 20000
+};
+
+static sys_mutex sm_tally_lock;
+
+static void tally_lock(void* ctx)
+{
+	sys_mutex_lock_exclusive((sys_mutex*)ctx);
+}
+
+static void tally_unlock(void* ctx)
+{
+	sys_mutex_unlock_exclusive((sys_mutex*)ctx);
+}
+
+static void tally_alone(dd_test* t)
+{
+	t->tally.lock = NULL;
+	t->tally.unlock = NULL;
+	t->tally.lock_ctx = NULL;
+}
+
+static bool begin_as(dd_test* t, bool fixtures)
+{
+	static const dd_string args[] = {DD_STR("sys-mate"), DD_STR("-fixtures")};
+	pf_config config;
+	pf_app callbacks;
+	t->tally.lock = tally_lock;
+	t->tally.unlock = tally_unlock;
+	t->tally.lock_ctx = &sm_tally_lock;
+	config = sm_config(t->alloc, dd_view_string_make(args, fixtures ? 2 : 1), true);
+	callbacks = sm_callbacks();
+	if (!DD_EXPECT_OK(t, pf_begin(&config, &callbacks)))
+	{
+		tally_alone(t);
+		return false;
+	}
+	return true;
+}
+
+static bool begin(dd_test* t)
+{
+	return begin_as(t, true);
+}
+
+static int end(dd_test* t)
+{
+	const int code = pf_end();
+	tally_alone(t);
+	return code;
+}
+
+typedef bool sm_ready_fn(sm_app* a, const void* ctx);
+
+static bool pump_until(sm_ready_fn* ready, const void* ctx)
+{
+	sm_app* a = sm_app_state();
+	const uint64_t start = sys_monotonic_ns();
+	while (!ready(a, ctx))
+	{
+		if ((sys_monotonic_ns() - start) / UINT64_C(1000000) >= (uint64_t)PATIENCE_MS || !pf_pump(10))
+		{
+			return ready(a, ctx);
+		}
+	}
+	return true;
+}
+
+static void pump_for(uint32_t ms)
+{
+	const uint64_t start = sys_monotonic_ns();
+	while ((sys_monotonic_ns() - start) / UINT64_C(1000000) < (uint64_t)ms)
+	{
+		if (!pf_pump(10))
+		{
+			return;
+		}
+	}
+}
+
+static bool frame_drawn(sm_app* a, const void* ctx)
+{
+	pf_window_info info;
+	(void)a;
+	const uint64_t previous = ctx != NULL ? *(const uint64_t*)ctx : 0;
+	return pf_window_get(SM_WINDOW, &info) == DD_OK && info.frames > previous;
+}
+
+static bool dialog_closed(sm_app* a, const void* ctx)
+{
+	(void)ctx;
+	return !a->dialog_open;
+}
+
+static bool message_closed(sm_app* a, const void* ctx)
+{
+	(void)ctx;
+	return !a->message_open;
+}
+
+static dd_status act(uint32_t view, uint32_t id, uint32_t kind, uint64_t key, double number, dd_string text)
+{
+	ui_action action;
+	memset(&action, 0, sizeof action);
+	action.kind = kind;
+	action.via = (uint32_t)UI_VIA_TEST;
+	action.view = view;
+	action.id = id;
+	action.key = key;
+	action.number = number;
+	action.text = text;
+	return ui_window_act(pf_window_ui(SM_WINDOW), &action);
+}
+
+static dd_status select_tab(sm_app* a, sm_tab tab)
+{
+	return act(a->main_view.view.index, SM_ID_TABS, UI_DO_SELECT, 0, (double)(SM_ID_TAB_PERFORMANCE + (uint32_t)tab),
+	           dd_string_make(NULL, 0));
+}
+
+static void send_key(uint16_t code, uint16_t mods)
+{
+	pf_input in;
+	memset(&in, 0, sizeof in);
+	in.kind = (uint8_t)PF_IN_KEY_DOWN;
+	in.key = code;
+	in.mods = mods;
+	(void)pf_window_input(SM_WINDOW, &in, NULL);
+	in.kind = (uint8_t)PF_IN_KEY_UP;
+	(void)pf_window_input(SM_WINDOW, &in, NULL);
+}
+
+static void send_text(const char* utf8)
+{
+	pf_input in;
+	memset(&in, 0, sizeof in);
+	in.kind = (uint8_t)PF_IN_TEXT;
+	in.text = dd_string_cstr(utf8);
+	(void)pf_window_input(SM_WINDOW, &in, NULL);
+}
+
+static void pointer(pf_input_kind kind, int32_t x, int32_t y)
+{
+	pf_input in = {0};
+	in.kind = (uint8_t)kind;
+	in.pointer = PF_POINTER_MOUSE;
+	in.button = PF_BUTTON_LEFT;
+	in.at = (ld_point){x, y};
+	(void)pf_window_input(SM_WINDOW, &in, NULL);
+}
+
+static void click(int32_t x, int32_t y)
+{
+	pointer(PF_IN_POINTER_DOWN, x, y);
+	pointer(PF_IN_POINTER_UP, x, y);
+}
+
+static const ui_snapshot_node* find_node(const ui_snapshot* snap, uint32_t view, uint32_t id)
+{
+	const ui_snapshot_node_list nodes = ui_snapshot_nodes(snap);
+	size_t i;
+	for (i = 0; i < nodes.len; ++i)
+	{
+		if (nodes.p[i].view == view && nodes.p[i].id == id)
+		{
+			return &nodes.p[i];
+		}
+	}
+	return NULL;
+}
+
+static bool header_bounds(dd_test* t, uint32_t id, const char* name, ld_rect* bounds)
+{
+	const ui_snapshot* snap = NULL;
+	dd_pack pack = dd_pack_alloc(t->alloc);
+	bool found = false;
+	if (DD_EXPECT_OK(t, ui_window_snapshot(pf_window_ui(SM_WINDOW), &pack, &snap)))
+	{
+		const ui_snapshot_node_list nodes = ui_snapshot_nodes(snap);
+		for (size_t i = 0; i < nodes.len; ++i)
+		{
+			const ui_snapshot_node* h = &nodes.p[i];
+			if (h->role == UI_ROLE_COLUMN_HEADER && h->parent < nodes.len && nodes.p[h->parent].id == id &&
+			    h->width > 0 && dd_string_eq(ui_snapshot_string(snap, h->name), dd_string_cstr(name)))
+			{
+				*bounds = (ld_rect){h->x, h->y, h->x + h->width, h->y + h->height};
+				found = true;
+				break;
+			}
+		}
+		dd_block_free(&snap->block, t->alloc);
+	}
+	return DD_EXPECT(t, found);
+}
+
+static bool sample_advanced(sm_app* a, const void* ctx)
+{
+	const uint64_t* before = ctx;
+	return a->samples > *before;
+}
+
+/* ---- Cases ------------------------------------------------------------------------------------------------------- */
+
+/* The drawn text's vertical extent, excluding the dark card background. */
+static ld_rect header_ink(dd_image_slice shot, ld_rectf bounds, double scale)
+{
+	ld_rect ink = {.top = shot.height};
+	const int32_t left = (int32_t)((double)bounds.x * scale);
+	const int32_t right = (int32_t)((double)(bounds.x + bounds.width) * scale + 0.5);
+	const int32_t top = (int32_t)((double)bounds.y * scale);
+	const int32_t bottom = (int32_t)((double)(bounds.y + bounds.height) * scale + 0.5);
+	for (int32_t y = top; y < bottom && y < shot.height; ++y)
+	{
+		const uint8_t* line = shot.pixels + (ptrdiff_t)y * shot.stride;
+		for (int32_t x = left; x < right && x < shot.width; ++x)
+		{
+			const uint8_t* pixel = line + (ptrdiff_t)x * 4;
+			if (pixel[0] >= 128 && pixel[1] >= 128 && pixel[2] >= 128)
+			{
+				if (y < ink.top)
+				{
+					ink.top = y;
+				}
+				ink.bottom = y + 1;
+				break;
+			}
+		}
+	}
+	return ink;
+}
+
+static void expect_chart_header_ink(dd_test* t, const sm_card* card)
+{
+	pf_window_info info = {0};
+	if (!DD_EXPECT_OK(t, pf_window_get(SM_WINDOW, &info)) || info.size.width <= 0 || info.size.height <= 0)
+	{
+		return;
+	}
+	const ptrdiff_t stride = (ptrdiff_t)info.size.width * 4;
+	const size_t bytes = (size_t)stride * (size_t)info.size.height;
+	uint8_t* pixels = dd_alloc(t->alloc, bytes);
+	if (!DD_EXPECT(t, pixels != NULL))
+	{
+		return;
+	}
+	dd_image_slice shot = {.pixels = pixels,
+	                       .width = info.size.width,
+	                       .height = info.size.height,
+	                       .stride = stride,
+	                       .format = DD_PIXEL_BGRA8};
+	if (DD_EXPECT_OK(t, pf_window_screenshot(SM_WINDOW, shot)))
+	{
+		const ld_rect name = header_ink(shot, card->name.control.bounds, info.scale);
+		const ld_rect value = header_ink(shot, card->value.control.bounds, info.scale);
+		DD_EXPECT(t, name.bottom > name.top && value.bottom > value.top);
+		DD_EXPECT(t, value.bottom - value.top > name.bottom - name.top);
+		DD_EXPECT_NEAR(t, (double)(name.top + name.bottom) * 0.5, (double)(value.top + value.bottom) * 0.5, 1.0);
+	}
+	dd_free(t->alloc, pixels, bytes);
+}
+
+static void test_offscreen_startup_and_snapshot(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		pf_window_info info;
+		dd_pack pack = dd_pack_alloc(t->alloc);
+		const ui_snapshot* snap = NULL;
+		DD_EXPECT(t, pump_until(frame_drawn, NULL));
+		DD_EXPECT(t, a->unseen && a->fixtures && a->views_open);
+		DD_EXPECT(t, a->samples >= 1);
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_PERFORMANCE, a->tab);
+		DD_EXPECT_OK(t, pf_window_get(SM_WINDOW, &info));
+		DD_EXPECT(t, info.size.width > 0 && info.size.height > 0);
+		const ld_rectf icon = a->main_view.app_icon.control.bounds;
+		const ld_rectf tabs = a->main_view.tabs.control.bounds;
+		DD_EXPECT_NEAR(t, icon.width, 96.0, 0.5);
+		DD_EXPECT_NEAR(t, icon.height, 96.0, 0.5);
+		DD_EXPECT_NEAR(t, icon.x, a->main_view.cards[SM_CHART_CPU].box.control.bounds.x, 0.5);
+		DD_EXPECT(t, icon.x + icon.width <= tabs.x && tabs.y + tabs.height <= icon.y + icon.height);
+		DD_EXPECT_NEAR(t, icon.y + icon.height, a->main_view.pages.control.bounds.y, 0.5);
+		const uint32_t last = a->history_count - 1;
+		a->history[SM_CHART_CPU][last].value = 29.5;
+		a->history[SM_CHART_DISK][last].value = 29.4;
+		sm_views_sampled(a);
+		DD_EXPECT(t, pump_until(frame_drawn, &info.frames));
+		expect_chart_header_ink(t, &a->main_view.cards[SM_CHART_CPU]);
+		if (DD_EXPECT_OK(t, ui_window_snapshot(pf_window_ui(SM_WINDOW), &pack, &snap)) && snap != NULL)
+		{
+			uint32_t c;
+			DD_EXPECT(t, find_node(snap, a->main_view.view.index, SM_ID_TABS) != NULL);
+			for (c = 0; c < SM_CHARTS; ++c)
+			{
+				DD_EXPECT(t, find_node(snap, a->main_view.view.index, SM_ID_CARD_CHART + c) != NULL);
+				const sm_card* card = &a->main_view.cards[c];
+				const ld_rectf name = card->name.control.bounds;
+				const ld_rectf value = card->value.control.bounds;
+				DD_EXPECT(t, value.x - name.x - name.width >= 11.9f);
+				DD_EXPECT(t, name.height < value.height);
+				DD_EXPECT_NEAR(t, (double)name.y + (double)name.height * 0.5,
+				               (double)value.y + (double)value.height * 0.5, 0.1);
+			}
+			const ui_snapshot_node* cpu = find_node(snap, a->main_view.view.index, SM_ID_CARD_VALUE + SM_CHART_CPU);
+			const ui_snapshot_node* disk = find_node(snap, a->main_view.view.index, SM_ID_CARD_VALUE + SM_CHART_DISK);
+			if (DD_EXPECT(t, cpu != NULL && disk != NULL))
+			{
+				DD_EXPECT_STR(t, "30%", ui_snapshot_string(snap, cpu->name));
+				DD_EXPECT_STR(t, "29%", ui_snapshot_string(snap, disk->name));
+			}
+			dd_block_free(&snap->block, t->alloc);
+		}
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
+static void test_cpu_rendering(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	pf_window_info info;
+	DD_EXPECT(t, pump_until(frame_drawn, NULL));
+	if (DD_EXPECT_OK(t, pf_window_get(SM_WINDOW, &info)))
+	{
+		DD_EXPECT(t, info.frames != 0 && !info.gpu);
+	}
+	DD_EXPECT_EQ_I64(t, 0, end(t));
+}
+
+static void test_tabs_and_commands(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		ui_window* w = pf_window_ui(SM_WINDOW);
+		DD_EXPECT(t, pump_until(frame_drawn, NULL));
+
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_PROCESSES));
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_PROCESSES, a->tab);
+		DD_EXPECT_EQ_U64(t, SM_ID_TAB_PROCESSES, a->main_view.tabs.selected);
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_PROCESSES, a->main_view.pages.shown);
+
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_NETWORK));
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_NETWORK, a->tab);
+
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_WINDOWS));
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_WINDOWS, a->tab);
+
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_ABOUT));
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_ABOUT, a->tab);
+		DD_EXPECT(t, a->summary.len >= 3 && a->summary.len == sm_table_shown_count(&a->summary_table));
+
+		DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_NEXT_TAB, 0, UI_VIA_TEST));
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_PERFORMANCE, a->tab);
+
+		DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_PREVIOUS_TAB, 0, UI_VIA_TEST));
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_ABOUT, a->tab);
+
+		DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_VIEW_PROCESSES, 0, UI_VIA_TEST));
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_PROCESSES, a->tab);
+
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
+static void test_fixture_rows_and_sort(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		DD_EXPECT(t, pump_until(frame_drawn, NULL));
+
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_PROCESSES));
+		/* beta is zeta's child: listed under it, a level deeper. */
+		DD_EXPECT_EQ_U64(t, 3, sm_table_shown_count(&a->processes));
+		DD_EXPECT_EQ_U64(t, 41001, sm_table_shown_row(&a->processes, 0)->data.process.pid);
+		DD_EXPECT_EQ_U64(t, 41004, sm_table_shown_row(&a->processes, 1)->data.process.pid);
+		DD_EXPECT_EQ_U64(t, 1, sm_table_shown_row(&a->processes, 1)->depth);
+		DD_EXPECT_EQ_U64(t, 41002, sm_table_shown_row(&a->processes, 2)->data.process.pid);
+
+		/* Sort by Name (field index 2 -> column 1-based field number 3): ascending then descending, the roots sorted
+		   and each child kept under its parent. */
+		DD_EXPECT_OK(t, act(a->main_view.view.index, SM_ID_PROCESSES, UI_DO_PRESS, 0, 3.0, dd_string_make(NULL, 0)));
+		DD_EXPECT_EQ_U64(t, 41002, sm_table_shown_row(&a->processes, 0)->data.process.pid);
+		DD_EXPECT_EQ_U64(t, 41004, sm_table_shown_row(&a->processes, 2)->data.process.pid);
+		DD_EXPECT_OK(t, act(a->main_view.view.index, SM_ID_PROCESSES, UI_DO_PRESS, 0, 3.0, dd_string_make(NULL, 0)));
+		DD_EXPECT_EQ_U64(t, 41001, sm_table_shown_row(&a->processes, 0)->data.process.pid);
+		DD_EXPECT_EQ_U64(t, 41004, sm_table_shown_row(&a->processes, 1)->data.process.pid);
+
+		/* Order by displayed private memory rather than the opposite order of the total working sets. */
+		DD_EXPECT_OK(t, act(a->main_view.view.index, SM_ID_PROCESSES, UI_DO_PRESS, 0, 4.0, dd_string_make(NULL, 0)));
+		DD_EXPECT_EQ_U64(t, 41001, sm_table_shown_row(&a->processes, 0)->data.process.pid);
+		DD_EXPECT_STR(t, "2.0 MB", sm_table_shown_row(&a->processes, 0)->cells[SM_PROCESS_MEMORY]);
+		DD_EXPECT_OK(t, act(a->main_view.view.index, SM_ID_PROCESSES, UI_DO_PRESS, 0, 4.0, dd_string_make(NULL, 0)));
+		DD_EXPECT_EQ_U64(t, 41002, sm_table_shown_row(&a->processes, 0)->data.process.pid);
+		DD_EXPECT_STR(t, "4.0 MB", sm_table_shown_row(&a->processes, 0)->cells[SM_PROCESS_MEMORY]);
+
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_NETWORK));
+		DD_EXPECT_EQ_U64(t, 1, sm_table_shown_count(&a->network));
+		DD_EXPECT_EQ_U64(t, 41001, sm_table_shown_row(&a->network, 0)->data.connection.pid);
+
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_WINDOWS));
+		DD_EXPECT_EQ_U64(t, 2, sm_table_shown_count(&a->windows));
+		DD_EXPECT_EQ_U64(t, 0x1234, sm_table_shown_row(&a->windows, 0)->data.window.window_id);
+		DD_EXPECT_EQ_U64(t, 0x1235, sm_table_shown_row(&a->windows, 1)->data.window.window_id);
+		DD_EXPECT_EQ_U64(t, 1, sm_table_shown_row(&a->windows, 1)->depth);
+
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
+static void test_live_process_sort_and_resize(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	sm_app* a = sm_app_state();
+	DD_EXPECT(t, pump_until(frame_drawn, NULL));
+	ui_window_resize(pf_window_ui(SM_WINDOW), (ld_size){1100, 650}, 1.0f);
+	DD_EXPECT_OK(t, select_tab(a, SM_TAB_PROCESSES));
+	const sm_row* first = sm_table_shown_row(&a->processes, 0);
+	const uint64_t selected = first->id;
+	DD_EXPECT_STR(t, "n/a", first->cells[SM_PROCESS_CPU]);
+	DD_EXPECT_STR(t, "n/a", first->cells[SM_PROCESS_DISK]);
+	DD_EXPECT_STR(t, "n/a", first->cells[SM_PROCESS_NETWORK]);
+	DD_EXPECT_OK(t, act(a->main_view.view.index, SM_ID_PROCESSES, UI_DO_SELECT, selected, 0, (dd_string){0}));
+
+	const ui_snapshot* snap = NULL;
+	dd_pack pack = dd_pack_alloc(t->alloc);
+	if (DD_EXPECT_OK(t, ui_window_snapshot(pf_window_ui(SM_WINDOW), &pack, &snap)))
+	{
+		const ui_snapshot_node_list nodes = ui_snapshot_nodes(snap);
+		for (size_t i = 0; i < nodes.len; ++i)
+		{
+			const ui_snapshot_node* h = &nodes.p[i];
+			if (h->role == UI_ROLE_COLUMN_HEADER && h->parent < nodes.len && nodes.p[h->parent].id == SM_ID_PROCESSES)
+			{
+				DD_EXPECT(t, !dd_string_eq(ui_snapshot_string(snap, h->name), dd_string_cstr("PID")));
+			}
+		}
+		dd_block_free(&snap->block, t->alloc);
+	}
+	ld_rect name = {0};
+	if (header_bounds(t, SM_ID_PROCESSES, "Name", &name))
+	{
+		const int32_t edge = name.right - 1;
+		const int32_t y = (name.top + name.bottom) / 2;
+		pointer(PF_IN_POINTER_DOWN, edge, y);
+		const uint64_t sample_ns = a->process_sample_ns;
+		sm_take_sample(a);
+		DD_EXPECT_EQ_U64(t, sample_ns, a->process_sample_ns);
+		pointer(PF_IN_POINTER_MOVE, edge + 35, y);
+		pointer(PF_IN_POINTER_UP, edge + 35, y);
+		ld_rect wider;
+		if (header_bounds(t, SM_ID_PROCESSES, "Name", &wider))
+		{
+			DD_EXPECT_EQ_I64(t, name.right - name.left + 35, wider.right - wider.left);
+		}
+		DD_EXPECT_EQ_I64(t, -1, a->processes.sort_column);
+	}
+
+	uint64_t before = a->samples;
+	DD_EXPECT(t, pump_until(sample_advanced, &before));
+	static const char* const headers[] = {"CPU", "Disk I/O", "GPU", "Network"};
+	for (int32_t i = 0; i < (int32_t)(sizeof headers / sizeof headers[0]); ++i)
+	{
+		ld_rect heading;
+		if (header_bounds(t, SM_ID_PROCESSES, headers[i], &heading))
+		{
+			click((heading.left + heading.right) / 2, (heading.top + heading.bottom) / 2);
+			DD_EXPECT_EQ_I64(t, SM_PROCESS_CPU + i, a->processes.sort_column);
+			DD_EXPECT(t, !a->processes.sort_ascending);
+			DD_EXPECT_EQ_U64(t, 41001 + a->samples % 2, sm_table_shown_row(&a->processes, 0)->data.process.pid);
+		}
+	}
+	const uint32_t leader = sm_table_shown_row(&a->processes, 0)->data.process.pid;
+	before = a->samples;
+	DD_EXPECT(t, pump_until(sample_advanced, &before));
+	DD_EXPECT_EQ_I64(t, SM_PROCESS_NETWORK, a->processes.sort_column);
+	DD_EXPECT(t, sm_table_shown_row(&a->processes, 0)->data.process.pid != leader);
+	DD_EXPECT_EQ_U64(t, selected, a->processes.selected);
+	DD_EXPECT_NEAR(t, 80.0, sm_table_shown_row(&a->processes, 0)->usage.gpu_percent, 1e-9);
+	DD_EXPECT_STR(t, "25.3%", sm_table_shown_row(&a->processes, 0)->cells[SM_PROCESS_CPU]);
+	DD_EXPECT_NEAR(t, 2097152.0, sm_table_shown_row(&a->processes, 0)->usage.bytes_per_second, 1e-9);
+	DD_EXPECT_NEAR(t, 262144.0, sm_table_shown_row(&a->processes, 0)->usage.network_bytes_per_second, 1e-9);
+	DD_EXPECT_NEAR(t, (double)(name.right - name.left + 35), (double)a->main_view.processes.widths[0], 1e-9);
+	DD_EXPECT_EQ_I64(t, 0, end(t));
+}
+
+static void test_process_network_status(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	sm_app* a = sm_app_state();
+	DD_EXPECT(t, pump_until(frame_drawn, NULL));
+	DD_EXPECT_OK(t, select_tab(a, SM_TAB_PROCESSES));
+	const dd_error states[] = {{0}, {.status = DD_ACCESS_DENIED}, {0}};
+	for (size_t i = 0; i < sizeof states / sizeof states[0]; ++i)
+	{
+		sm_views_process_network_status(a, &states[i]);
+		const ui_snapshot* snap = NULL;
+		dd_pack pack = dd_pack_alloc(t->alloc);
+		if (DD_EXPECT_OK(t, ui_window_snapshot(pf_window_ui(SM_WINDOW), &pack, &snap)))
+		{
+			const ui_snapshot_node* notice = find_node(snap, a->main_view.view.index, SM_ID_PROCESS_NETWORK_STATUS);
+			if (i == 1)
+			{
+				DD_EXPECT(t, notice != NULL);
+				if (notice != NULL)
+				{
+					DD_EXPECT_STR(
+						t,
+						"Windows blocked process network monitoring. Run SysMate as administrator to see network usage.",
+						ui_snapshot_string(snap, notice->name));
+				}
+			}
+			else
+			{
+				DD_EXPECT(t, notice == NULL);
+			}
+			DD_EXPECT(t, find_node(snap, a->main_view.view.index, SM_ID_PROCESSES) != NULL);
+			dd_block_free(&snap->block, t->alloc);
+		}
+	}
+	DD_EXPECT_EQ_I64(t, 0, end(t));
+}
+
+static void test_network_failed_text(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	sm_app* a = sm_app_state();
+	DD_EXPECT(t, pump_until(frame_drawn, NULL));
+	DD_EXPECT_OK(t, select_tab(a, SM_TAB_NETWORK));
+	/* The listing a failed read leaves: empty, and marked as failed. */
+	sm_table_begin(&a->network, a->alloc);
+	sm_table_finish(&a->network, dd_string_make(NULL, 0));
+	a->network_failed = true;
+	sm_views_rebind(a, SM_TAB_NETWORK);
+	const ui_snapshot* snap = NULL;
+	dd_pack pack = dd_pack_alloc(t->alloc);
+	if (DD_EXPECT_OK(t, ui_window_snapshot(pf_window_ui(SM_WINDOW), &pack, &snap)))
+	{
+		const ui_snapshot_node* empty = find_node(snap, a->main_view.view.index, SM_ID_NETWORK_EMPTY);
+		if (DD_EXPECT(t, empty != NULL))
+		{
+			DD_EXPECT_STR(t, "The connection list could not be read", ui_snapshot_string(snap, empty->name));
+		}
+		dd_block_free(&snap->block, t->alloc);
+	}
+	DD_EXPECT_EQ_I64(t, 0, end(t));
+}
+
+static uint32_t open_menu_commands(dd_test* t)
+{
+	const ui_snapshot* snap = NULL;
+	dd_pack pack = dd_pack_alloc(t->alloc);
+	uint32_t commands = 0;
+	if (DD_EXPECT_OK(t, ui_window_snapshot(pf_window_ui(SM_WINDOW), &pack, &snap)))
+	{
+		const ui_snapshot_node_list nodes = ui_snapshot_nodes(snap);
+		for (size_t i = 0; i < nodes.len; ++i)
+		{
+			const ui_snapshot_node* n = &nodes.p[i];
+			if (n->role == UI_ROLE_MENU_ITEM && n->surface != 0)
+			{
+				DD_EXPECT(t, n->command > 0 && n->command <= SM_COMMANDS);
+				if (n->command > 0 && n->command <= SM_COMMANDS)
+				{
+					commands |= 1u << (n->command - 1);
+				}
+			}
+		}
+		dd_block_free(&snap->block, t->alloc);
+	}
+	return commands;
+}
+
+static void test_flat_application_menu(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	sm_app* a = sm_app_state();
+	DD_EXPECT(t, pump_until(frame_drawn, NULL));
+	DD_EXPECT_OK(t, select_tab(a, SM_TAB_PROCESSES));
+	const ui_snapshot* snap = NULL;
+	dd_pack pack = dd_pack_alloc(t->alloc);
+	if (DD_EXPECT_OK(t, ui_window_snapshot(pf_window_ui(SM_WINDOW), &pack, &snap)))
+	{
+		const ui_snapshot_node* menu = find_node(snap, a->main_view.view.index, SM_ID_MENU);
+		const ui_snapshot_node* tabs = find_node(snap, a->main_view.view.index, SM_ID_TABS);
+		if (DD_EXPECT(t, menu != NULL && tabs != NULL))
+		{
+			DD_EXPECT_STR(t, "...", ui_snapshot_string(snap, menu->name));
+			DD_EXPECT(t, menu->x >= tabs->x + tabs->width);
+			DD_EXPECT_NEAR(t, tabs->y + tabs->height * 0.5, menu->y + menu->height * 0.5, 1.0);
+			click(menu->x + menu->width / 2, menu->y + menu->height / 2);
+		}
+		dd_block_free(&snap->block, t->alloc);
+	}
+	const uint32_t flat_commands = (1u << SM_CMD_REPORT_ISSUE) - 1u;
+	DD_EXPECT_EQ_U64(t, flat_commands, open_menu_commands(t));
+	send_key(PF_KEY_ESCAPE, 0);
+	DD_EXPECT_EQ_U64(t, 0, open_menu_commands(t));
+
+	ld_rect heading;
+	if (header_bounds(t, SM_ID_PROCESSES, "Name", &heading))
+	{
+		click((heading.left + heading.right) / 2, (heading.top + heading.bottom) / 2);
+	}
+	DD_EXPECT_EQ_U64(t, SM_ID_PROCESSES, a->main_view.view.focus);
+	send_key(PF_KEY_MENU, 0);
+	DD_EXPECT_EQ_U64(t, flat_commands, open_menu_commands(t));
+	send_key(PF_KEY_ESCAPE, 0);
+
+	DD_EXPECT(t, ui_focus(&a->main_view.view, SM_ID_PROCESSES_FILTER));
+	DD_EXPECT_EQ_U64(t, SM_ID_PROCESSES_FILTER, a->main_view.view.focus);
+	send_key(PF_KEY_MENU, 0);
+	DD_EXPECT_EQ_U64(t, flat_commands, open_menu_commands(t));
+	send_key(PF_KEY_ESCAPE, 0);
+	DD_EXPECT_EQ_U64(t, 0, open_menu_commands(t));
+	send_key(PF_KEY_F10, PF_MOD_SHIFT);
+	DD_EXPECT_EQ_U64(t, flat_commands, open_menu_commands(t));
+	send_key(PF_KEY_ESCAPE, 0);
+	DD_EXPECT_EQ_I64(t, 0, end(t));
+}
+
+/* The Windows tab is there only where the system lists other programs' windows: without fixtures, the tab, its command,
+   tab cycling and the menu all follow sm_lists_windows(). */
+static void test_windows_tab_where_listed(dd_test* t)
+{
+	if (!begin_as(t, false))
+	{
+		return;
+	}
+	sm_app* a = sm_app_state();
+	ui_window* w = pf_window_ui(SM_WINDOW);
+	const bool listed = sm_lists_windows();
+	const uint32_t view_windows = 1u << (SM_CMD_VIEW_WINDOWS - 1);
+	DD_EXPECT(t, pump_until(frame_drawn, NULL));
+	DD_EXPECT(t, listed == sm_shows_windows(a));
+
+	DD_EXPECT_STATUS(t, listed ? DD_OK : DD_NOT_FOUND, select_tab(a, SM_TAB_WINDOWS));
+	DD_EXPECT_EQ_U64(t, (uint64_t)(listed ? SM_TAB_WINDOWS : SM_TAB_PERFORMANCE), a->tab);
+
+	DD_EXPECT_OK(t, select_tab(a, SM_TAB_PERFORMANCE));
+	DD_EXPECT_STATUS(t, listed ? DD_OK : DD_ACCESS_DENIED, ui_command_run(w, SM_CMD_VIEW_WINDOWS, 0, UI_VIA_TEST));
+	DD_EXPECT_EQ_U64(t, (uint64_t)(listed ? SM_TAB_WINDOWS : SM_TAB_PERFORMANCE), a->tab);
+
+	DD_EXPECT_OK(t, select_tab(a, SM_TAB_NETWORK));
+	DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_NEXT_TAB, 0, UI_VIA_TEST));
+	DD_EXPECT_EQ_U64(t, (uint64_t)(listed ? SM_TAB_WINDOWS : SM_TAB_ABOUT), a->tab);
+	DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_PREVIOUS_TAB, 0, UI_VIA_TEST));
+	DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_NETWORK, a->tab);
+
+	const ui_snapshot* snap = NULL;
+	dd_pack pack = dd_pack_alloc(t->alloc);
+	if (DD_EXPECT_OK(t, ui_window_snapshot(w, &pack, &snap)))
+	{
+		const ui_snapshot_node_list nodes = ui_snapshot_nodes(snap);
+		size_t tabs = 0;
+		bool windows_tab = false;
+		for (size_t i = 0; i < nodes.len; ++i)
+		{
+			if (nodes.p[i].role == UI_ROLE_TAB)
+			{
+				++tabs;
+				windows_tab |= dd_string_eq(ui_snapshot_string(snap, nodes.p[i].name), dd_string_cstr("Windows"));
+			}
+		}
+		DD_EXPECT_EQ_U64(t, listed ? SM_TAB_COUNT : SM_TAB_COUNT - 1, tabs);
+		DD_EXPECT(t, windows_tab == listed);
+		const ui_snapshot_node* menu = find_node(snap, a->main_view.view.index, SM_ID_MENU);
+		DD_EXPECT(t, menu != NULL);
+		if (menu != NULL)
+		{
+			click(menu->x + menu->width / 2, menu->y + menu->height / 2);
+		}
+		dd_block_free(&snap->block, t->alloc);
+	}
+	const uint32_t commands = open_menu_commands(t);
+	DD_EXPECT(t, commands != 0);
+	DD_EXPECT(t, ((commands & view_windows) != 0) == listed);
+	send_key(PF_KEY_ESCAPE, 0);
+	DD_EXPECT_EQ_I64(t, 0, end(t));
+}
+
+static void test_selection_and_refresh_identity(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		ui_window* w = pf_window_ui(SM_WINDOW);
+		const sm_row* alpha;
+		uint64_t alpha_id;
+		const sm_row* selected;
+		const sm_row* win_row;
+		DD_EXPECT(t, pump_until(frame_drawn, NULL));
+
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_PROCESSES));
+		alpha = sm_table_shown_row(&a->processes, 2);
+		DD_EXPECT(t, alpha != NULL && alpha->data.process.pid == 41002);
+		alpha_id = alpha != NULL ? alpha->id : 0;
+		DD_EXPECT_OK(t, act(a->main_view.view.index, SM_ID_PROCESSES, UI_DO_SELECT, alpha_id, 0.0,
+		                    dd_string_make(NULL, 0)));
+		selected = sm_table_selected_row(&a->processes);
+		DD_EXPECT(t, selected != NULL && selected->id == alpha_id && selected->data.process.pid == 41002);
+		DD_EXPECT(t, (a->command_states[SM_CMD_KILL - 1] & UI_COMMAND_DISABLED) == 0);
+
+		/* Refreshing preserves selection by row identity. */
+		DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_REFRESH, 0, UI_VIA_TEST));
+		selected = sm_table_selected_row(&a->processes);
+		DD_EXPECT(t, selected != NULL && selected->id == alpha_id && selected->data.process.pid == 41002);
+
+		/* Selecting the fixture window populates its properties; only Windows offers Close Window. */
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_WINDOWS));
+		win_row = sm_table_shown_row(&a->windows, 0);
+		if (DD_EXPECT(t, win_row != NULL))
+		{
+			DD_EXPECT_OK(t, act(a->main_view.view.index, SM_ID_WINDOWS, UI_DO_SELECT, win_row->id, 0.0,
+			                    dd_string_make(NULL, 0)));
+			DD_EXPECT_EQ_U64(t, 11, sm_table_shown_count(&a->properties));
+			const uint8_t close_state = a->command_states[SM_CMD_CLOSE_WINDOW - 1];
+#if defined(_WIN32)
+			DD_EXPECT(t, (close_state & (UI_COMMAND_DISABLED | UI_COMMAND_HIDDEN)) == 0);
+#else
+			DD_EXPECT(t, (close_state & UI_COMMAND_HIDDEN) != 0);
+			DD_EXPECT_STATUS(t, DD_ACCESS_DENIED, ui_command_run(w, SM_CMD_CLOSE_WINDOW, 0, UI_VIA_TEST));
+			DD_EXPECT(t, !a->dialog_open);
+#endif
+		}
+		DD_EXPECT(t, (a->command_states[SM_CMD_KILL - 1] & UI_COMMAND_DISABLED) != 0);
+
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
+static void test_filter_utf8_and_input(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		ui_window* w = pf_window_ui(SM_WINDOW);
+		DD_EXPECT(t, pump_until(frame_drawn, NULL));
+
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_PROCESSES));
+		DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_FOCUS_FILTER, 0, UI_VIA_TEST));
+		DD_EXPECT_EQ_U64(t, SM_ID_PROCESSES_FILTER, a->main_view.view.focus);
+
+		/* Type UTF-8 characters into the focused filter, delete one, and replace with Ctrl+A. */
+		send_text("a");
+		send_text("\xC3\xA9");
+		send_text("\xE7\x8C\xAB");
+		DD_EXPECT_STR(t, "a\xC3\xA9\xE7\x8C\xAB", sm_filter_of(a, SM_TAB_PROCESSES));
+		send_key(PF_KEY_LEFT, PF_MOD_SHIFT);
+		send_key(PF_KEY_BACKSPACE, 0);
+		DD_EXPECT_STR(t, "a\xC3\xA9", sm_filter_of(a, SM_TAB_PROCESSES));
+		send_key('A', PF_MOD_CTRL);
+		send_text("x");
+		DD_EXPECT_STR(t, "x", sm_filter_of(a, SM_TAB_PROCESSES));
+
+		/* Filter through ui_window_act and verify row counts and empty label visibility. */
+		DD_EXPECT_OK(t, act(a->main_view.view.index, SM_ID_PROCESSES_FILTER, UI_DO_SET_TEXT, 0, 0.0,
+		                    dd_string_cstr("\xC3\xA9")));
+		DD_EXPECT_EQ_U64(t, 2, sm_table_shown_count(&a->processes));
+		DD_EXPECT_EQ_U64(t, 41001, sm_table_shown_row(&a->processes, 0)->data.process.pid);
+		DD_EXPECT_EQ_U64(t, 41004, sm_table_shown_row(&a->processes, 1)->data.process.pid);
+
+		/* A match's parent shows with it, though the filter does not match the parent. */
+		DD_EXPECT_OK(t, act(a->main_view.view.index, SM_ID_PROCESSES_FILTER, UI_DO_SET_TEXT, 0, 0.0,
+		                    dd_string_cstr("beta")));
+		DD_EXPECT_EQ_U64(t, 2, sm_table_shown_count(&a->processes));
+		DD_EXPECT_EQ_U64(t, 41001, sm_table_shown_row(&a->processes, 0)->data.process.pid);
+
+		DD_EXPECT_OK(t, act(a->main_view.view.index, SM_ID_PROCESSES_FILTER, UI_DO_SET_TEXT, 0, 0.0,
+		                    dd_string_cstr("no-such-process")));
+		DD_EXPECT_EQ_U64(t, 0, sm_table_shown_count(&a->processes));
+		DD_EXPECT(t, (a->main_view.processes_empty.label.control.flags & UI_HIDDEN) == 0);
+
+		DD_EXPECT_OK(t,
+		             act(a->main_view.view.index, SM_ID_PROCESSES_FILTER, UI_DO_SET_TEXT, 0, 0.0, dd_string_cstr("")));
+		DD_EXPECT_EQ_U64(t, 3, sm_table_shown_count(&a->processes));
+		DD_EXPECT(t, (a->main_view.processes_empty.label.control.flags & UI_HIDDEN) != 0);
+
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
+static void test_context_menu_and_dialog_cancel(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		const sm_row* first;
+		DD_EXPECT(t, pump_until(frame_drawn, NULL));
+
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_PROCESSES));
+		first = sm_table_shown_row(&a->processes, 0);
+		if (!DD_EXPECT(t, first != NULL))
+		{
+			DD_EXPECT_EQ_I64(t, 0, end(t));
+			return;
+		}
+		DD_EXPECT_OK(t, act(a->main_view.view.index, SM_ID_PROCESSES, UI_DO_CONTEXT, first->id, 0.0,
+		                    dd_string_make(NULL, 0)));
+		DD_EXPECT_EQ_U64(t, first->id, a->processes.selected);
+		DD_EXPECT_EQ_U64(t, SM_ID_PROCESSES, a->main_view.menu_control);
+		DD_EXPECT_EQ_U64(t, first->id, a->main_view.menu_item);
+		send_key(PF_KEY_ESCAPE, 0);
+		pump_for(30);
+
+		/* Pressing Kill Process opens the modal confirm dialog; Escape/Cancel dismisses it without killing. */
+		DD_EXPECT_OK(t,
+		             act(a->main_view.view.index, SM_ID_PROCESSES_KILL, UI_DO_PRESS, 0, 0.0, dd_string_make(NULL, 0)));
+		DD_EXPECT(t, a->dialog_open);
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_ASK_KILL, a->question.ask);
+
+		DD_EXPECT_OK(t, act(a->dialog_view.view.index, 0, UI_DO_DISMISS, 0, 0.0, dd_string_make(NULL, 0)));
+		DD_EXPECT(t, pump_until(dialog_closed, NULL));
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_ASK_NONE, a->question.ask);
+		DD_EXPECT_EQ_U64(t, 3, sm_table_shown_count(&a->processes));
+
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
+static void test_window_resize_and_close(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		ui_window* w = pf_window_ui(SM_WINDOW);
+		dd_pack pack = dd_pack_alloc(t->alloc);
+		const ui_snapshot* snap = NULL;
+		bool going = true;
+		uint32_t passes;
+		pf_window_info info = {0};
+		DD_EXPECT(t, pump_until(frame_drawn, NULL));
+		DD_EXPECT_OK(t, pf_window_get(SM_WINDOW, &info));
+		DD_EXPECT_OK(t, pf_window_set_size(SM_WINDOW, (ld_size){SM_MIN_WIDTH, SM_MIN_HEIGHT}));
+		DD_EXPECT(t, pump_until(frame_drawn, &info.frames));
+
+		for (uint32_t i = 0; i < SM_CHARTS; ++i)
+		{
+			const ld_rectf card = a->main_view.cards[i].box.control.bounds;
+			const ld_rectf chart = a->main_view.cards[i].chart.control.bounds;
+			if (DD_EXPECT(t, chart.width > 0 && chart.height > 0))
+			{
+				DD_EXPECT(t, chart.y + chart.height <= card.y + card.height &&
+				                 card.y + card.height <= SM_MIN_HEIGHT + 1.0f);
+			}
+			else
+			{
+				dd_test_note(t, "a Performance chart is empty after resize");
+			}
+		}
+
+		if (DD_EXPECT_OK(t, ui_window_snapshot(w, &pack, &snap)) && snap != NULL)
+		{
+			const ui_snapshot_node* tabs = find_node(snap, a->main_view.view.index, SM_ID_TABS);
+			const ui_snapshot_node* pages = find_node(snap, a->main_view.view.index, SM_ID_PAGES);
+			DD_EXPECT(t, tabs != NULL && tabs->width > 0 && tabs->height > 0);
+			if (tabs != NULL)
+			{
+				DD_EXPECT(t, (tabs->state & UI_STATE_SCROLLABLE) == 0);
+			}
+			DD_EXPECT(t, pages != NULL && pages->width > 0 && pages->height > 0);
+			dd_block_free(&snap->block, t->alloc);
+		}
+
+		ui_window_resize(w, (ld_size){0, 0}, 1.0f);
+		(void)pf_pump(10);
+		DD_EXPECT_OK(t, pf_window_close(SM_WINDOW));
+		for (passes = 0; passes < 200 && going; ++passes)
+		{
+			going = pf_pump(10);
+		}
+		DD_EXPECT(t, !going);
+		DD_EXPECT(t, !pf_window_exists(SM_WINDOW));
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
+/* The rows a list control shows once a frame has laid it out: a closed row hides those below it. */
+static uint32_t rows_in_view(const ui_table_state* table)
+{
+	pf_window_info info;
+	uint64_t frames = 0;
+	if (pf_window_get(SM_WINDOW, &info) == DD_OK)
+	{
+		frames = info.frames;
+	}
+	(void)pump_until(frame_drawn, &frames);
+	return table->items.shown;
+}
+
+/* Processes and windows list as trees: a child process under its parent, open by default; a child window under its
+   own, closed by default. Closing and opening a row survives a refresh, selecting or filtering for a hidden row opens
+   the rows above it, and Close Window refuses a child window, whose WM_CLOSE would destroy it under its application. */
+static void test_tree_collapse_expand(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		ui_window* w = pf_window_ui(SM_WINDOW);
+		const uint32_t view = a->main_view.view.index;
+		const dd_string none = dd_string_make(NULL, 0);
+		const sm_row* row;
+		uint64_t zeta_id = 0;
+		uint64_t top_id = 0;
+		uint64_t child_id = 0;
+		DD_EXPECT(t, pump_until(frame_drawn, NULL));
+
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_PROCESSES));
+		row = sm_table_shown_row(&a->processes, 0);
+		if (DD_EXPECT(t, row != NULL && row->data.process.pid == 41001))
+		{
+			zeta_id = row->id;
+		}
+		DD_EXPECT(t, sm_expansion_is_open(&a->process_tree, zeta_id));
+		DD_EXPECT_EQ_U64(t, 3, rows_in_view(&a->main_view.processes));
+		DD_EXPECT_OK(t, act(view, SM_ID_PROCESSES, UI_DO_COLLAPSE, zeta_id, 0.0, none));
+		DD_EXPECT(t, !sm_expansion_is_open(&a->process_tree, zeta_id));
+		DD_EXPECT_EQ_U64(t, 2, rows_in_view(&a->main_view.processes));
+		DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_REFRESH, 0, UI_VIA_TEST));
+		DD_EXPECT(t, !sm_expansion_is_open(&a->process_tree, zeta_id));
+		DD_EXPECT_EQ_U64(t, 2, rows_in_view(&a->main_view.processes));
+		DD_EXPECT_OK(t, act(view, SM_ID_PROCESSES, UI_DO_EXPAND, zeta_id, 0.0, none));
+		DD_EXPECT(t, sm_expansion_is_open(&a->process_tree, zeta_id));
+		DD_EXPECT_EQ_U64(t, 3, rows_in_view(&a->main_view.processes));
+
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_WINDOWS));
+		row = sm_table_shown_row(&a->windows, 0);
+		if (DD_EXPECT(t, row != NULL && row->data.window.window_id == 0x1234))
+		{
+			top_id = row->id;
+		}
+		row = sm_table_shown_row(&a->windows, 1);
+		if (DD_EXPECT(t, row != NULL && row->data.window.window_id == 0x1235))
+		{
+			child_id = row->id;
+		}
+		DD_EXPECT(t, !sm_expansion_is_open(&a->window_tree, top_id));
+		DD_EXPECT_EQ_U64(t, 1, rows_in_view(&a->main_view.windows));
+
+		/* Selecting the hidden child opens its parent. */
+		DD_EXPECT_OK(t, act(view, SM_ID_WINDOWS, UI_DO_SELECT, child_id, 0.0, none));
+		DD_EXPECT_EQ_U64(t, child_id, a->windows.selected);
+		DD_EXPECT(t, sm_expansion_is_open(&a->window_tree, top_id));
+		DD_EXPECT_EQ_U64(t, 2, rows_in_view(&a->main_view.windows));
+		DD_EXPECT(t, (a->command_states[SM_CMD_CLOSE_WINDOW - 1] & (UI_COMMAND_DISABLED | UI_COMMAND_HIDDEN)) != 0);
+		DD_EXPECT_STATUS(t, DD_ACCESS_DENIED, ui_command_run(w, SM_CMD_CLOSE_WINDOW, 0, UI_VIA_TEST));
+		DD_EXPECT(t, !a->dialog_open);
+
+		/* Filtering for the closed child shows it under its opened parent. */
+		DD_EXPECT_OK(t, act(view, SM_ID_WINDOWS, UI_DO_COLLAPSE, top_id, 0.0, none));
+		DD_EXPECT(t, !sm_expansion_is_open(&a->window_tree, top_id));
+		DD_EXPECT_EQ_U64(t, 1, rows_in_view(&a->main_view.windows));
+		DD_EXPECT_OK(t, act(view, SM_ID_WINDOWS_FILTER, UI_DO_SET_TEXT, 0, 0.0, dd_string_cstr("Child")));
+		DD_EXPECT_EQ_U64(t, 2, sm_table_shown_count(&a->windows));
+		DD_EXPECT(t, sm_expansion_is_open(&a->window_tree, top_id));
+		DD_EXPECT_EQ_U64(t, 2, rows_in_view(&a->main_view.windows));
+
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
+/* Go to Window and Go to Process link a process and its windows: the other tab shown with its list taken afresh, the
+   row selected and made the list's cursor, and the filter that hid it cleared. A process's top-level window comes
+   before its child, and a link with nowhere to land says so and moves nothing. */
+static void test_links_between_processes_and_windows(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		ui_window* w = pf_window_ui(SM_WINDOW);
+		const uint32_t view = a->main_view.view.index;
+		const dd_string none = dd_string_make(NULL, 0);
+		const uint8_t off = UI_COMMAND_DISABLED | UI_COMMAND_HIDDEN;
+		const sm_row* row;
+		uint64_t zeta_id = 0;
+		uint64_t alpha_id = 0;
+		uint64_t child_id = 0;
+		DD_EXPECT(t, pump_until(frame_drawn, NULL));
+
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_PROCESSES));
+		row = sm_table_shown_row(&a->processes, 0);
+		if (DD_EXPECT(t, row != NULL && row->data.process.pid == 41001))
+		{
+			zeta_id = row->id;
+		}
+		row = sm_table_shown_row(&a->processes, 2);
+		if (DD_EXPECT(t, row != NULL && row->data.process.pid == 41002))
+		{
+			alpha_id = row->id;
+		}
+		DD_EXPECT_OK(t, act(view, SM_ID_PROCESSES, UI_DO_SELECT, zeta_id, 0.0, none));
+		DD_EXPECT(t, (a->command_states[SM_CMD_GO_TO_WINDOW - 1] & off) == 0);
+		DD_EXPECT(t, (a->command_states[SM_CMD_GO_TO_PROCESS - 1] & UI_COMMAND_DISABLED) != 0);
+		DD_EXPECT_STATUS(t, DD_ACCESS_DENIED, ui_command_run(w, SM_CMD_GO_TO_PROCESS, 0, UI_VIA_TEST));
+
+		/* The process's top-level window, not its child. */
+		DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_GO_TO_WINDOW, 0, UI_VIA_TEST));
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_WINDOWS, a->tab);
+		row = sm_table_selected_row(&a->windows);
+		DD_EXPECT(t, row != NULL && row->data.window.window_id == 0x1234);
+		DD_EXPECT_EQ_U64(t, a->windows.selected, a->main_view.windows.items.focus);
+		DD_EXPECT_EQ_U64(t, SM_ID_WINDOWS, a->main_view.view.focus);
+		DD_EXPECT(t, (a->command_states[SM_CMD_GO_TO_PROCESS - 1] & off) == 0);
+		DD_EXPECT(t, (a->command_states[SM_CMD_GO_TO_WINDOW - 1] & UI_COMMAND_DISABLED) != 0);
+
+		/* From the child window back to its process, through a Processes filter that hides it. */
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_PROCESSES));
+		DD_EXPECT_OK(t, act(view, SM_ID_PROCESSES_FILTER, UI_DO_SET_TEXT, 0, 0.0, dd_string_cstr("alpha")));
+		DD_EXPECT_EQ_U64(t, 1, sm_table_shown_count(&a->processes));
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_WINDOWS));
+		row = sm_table_shown_row(&a->windows, 1);
+		if (DD_EXPECT(t, row != NULL && row->data.window.window_id == 0x1235))
+		{
+			child_id = row->id;
+		}
+		DD_EXPECT_OK(t, act(view, SM_ID_WINDOWS, UI_DO_SELECT, child_id, 0.0, none));
+		DD_EXPECT_OK(t, act(view, SM_ID_WINDOWS_PROCESS, UI_DO_PRESS, 0, 0.0, none));
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_PROCESSES, a->tab);
+		DD_EXPECT_EQ_U64(t, 0, sm_filter_of(a, SM_TAB_PROCESSES).len);
+		DD_EXPECT_EQ_U64(t, 0, strlen(a->main_view.processes_bar.filter_text));
+		DD_EXPECT_EQ_U64(t, 3, sm_table_shown_count(&a->processes));
+		DD_EXPECT_EQ_U64(t, zeta_id, a->processes.selected);
+		DD_EXPECT_EQ_U64(t, zeta_id, a->main_view.processes.items.focus);
+
+		/* A process with no window says so, and stays where it is. */
+		DD_EXPECT_OK(t, act(view, SM_ID_PROCESSES, UI_DO_SELECT, alpha_id, 0.0, none));
+		DD_EXPECT_OK(t, act(view, SM_ID_PROCESSES_WINDOW, UI_DO_PRESS, 0, 0.0, none));
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_PROCESSES, a->tab);
+		DD_EXPECT_EQ_U64(t, alpha_id, a->processes.selected);
+		DD_EXPECT(t, a->message_open);
+		DD_EXPECT_OK(t, act(a->message_view.view.index, 0, UI_DO_DISMISS, 0, 0.0, none));
+		DD_EXPECT(t, pump_until(message_closed, NULL));
+
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
+/* The finder let go over a window lands on it as a link does: the Windows tab shown with its list taken afresh, the row
+   selected and made the list's cursor, and a filter that hid it cleared; a window gone since is said to be gone. Only
+   the pointer drags the finder - an agent's press on it starts no find. */
+static void test_pick_window(dd_test* t)
+{
+	if (!begin(t))
+	{
+		return;
+	}
+	{
+		sm_app* a = sm_app_state();
+		ui_window* w = pf_window_ui(SM_WINDOW);
+		const uint32_t view = a->main_view.view.index;
+		const dd_string none = dd_string_make(NULL, 0);
+		const sm_row* row;
+		uint64_t selected;
+		DD_EXPECT(t, pump_until(frame_drawn, NULL));
+
+		/* A child window, from another tab. */
+		DD_EXPECT_OK(t, select_tab(a, SM_TAB_PROCESSES));
+		sm_pick_window(a, 0x1235);
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_WINDOWS, a->tab);
+		row = sm_table_selected_row(&a->windows);
+		DD_EXPECT(t, row != NULL && row->data.window.window_id == 0x1235);
+		DD_EXPECT_EQ_U64(t, a->windows.selected, a->main_view.windows.items.focus);
+		DD_EXPECT_EQ_U64(t, SM_ID_WINDOWS, a->main_view.view.focus);
+
+		/* Through a filter that hides it. */
+		DD_EXPECT_OK(t, act(view, SM_ID_WINDOWS_FILTER, UI_DO_SET_TEXT, 0, 0.0, dd_string_cstr("zzz")));
+		DD_EXPECT_EQ_U64(t, 0, sm_table_shown_count(&a->windows));
+		sm_pick_window(a, 0x1234);
+		DD_EXPECT_EQ_U64(t, 0, sm_filter_of(a, SM_TAB_WINDOWS).len);
+		DD_EXPECT_EQ_U64(t, 0, strlen(a->main_view.windows_bar.filter_text));
+		row = sm_table_selected_row(&a->windows);
+		DD_EXPECT(t, row != NULL && row->data.window.window_id == 0x1234);
+		DD_EXPECT_EQ_U64(t, a->windows.selected, a->main_view.windows.items.focus);
+
+		/* A window gone since: said, and the selection kept. */
+		selected = a->windows.selected;
+		sm_pick_window(a, 0x9999);
+		DD_EXPECT_EQ_U64(t, (uint64_t)SM_TAB_WINDOWS, a->tab);
+		DD_EXPECT_EQ_U64(t, selected, a->windows.selected);
+		DD_EXPECT(t, a->message_open);
+		DD_EXPECT_OK(t, act(a->message_view.view.index, 0, UI_DO_DISMISS, 0, 0.0, none));
+		DD_EXPECT(t, pump_until(message_closed, NULL));
+
+		if (sm_can_find_windows())
+		{
+			const ui_snapshot* snap = NULL;
+			dd_pack pack = dd_pack_alloc(t->alloc);
+			if (DD_EXPECT_OK(t, ui_window_snapshot(w, &pack, &snap)))
+			{
+				const ui_snapshot_node* finder = find_node(snap, view, SM_ID_WINDOWS_FINDER);
+				if (DD_EXPECT(t, finder != NULL && finder->width > 0 && finder->height > 0))
+				{
+					ui_input in;
+					memset(&in, 0, sizeof in);
+					in.via = (uint16_t)UI_VIA_AGENT;
+					in.button = (uint16_t)UI_POINTER_LEFT;
+					in.at.x = (float)finder->x + (float)finder->width * 0.5f;
+					in.at.y = (float)finder->y + (float)finder->height * 0.5f;
+					in.kind = (uint16_t)UI_IN_POINTER_MOVE;
+					(void)ui_window_input(w, &in);
+					in.kind = (uint16_t)UI_IN_POINTER_DOWN;
+					in.clicks = 1;
+					(void)ui_window_input(w, &in);
+					DD_EXPECT_EQ_U64(t, 1, a->main_view.windows_finder.captured);
+					DD_EXPECT(t, !a->main_view.finding);
+					in.kind = (uint16_t)UI_IN_POINTER_UP;
+					(void)ui_window_input(w, &in);
+					DD_EXPECT_EQ_U64(t, 0, a->main_view.windows_finder.captured);
+					DD_EXPECT(t, !a->main_view.finding);
+					DD_EXPECT_EQ_U64(t, 0, strlen(a->main_view.found_text));
+					DD_EXPECT_EQ_U64(t, selected, a->windows.selected);
+				}
+				dd_block_free(&snap->block, t->alloc);
+			}
+		}
+
+		DD_EXPECT_EQ_I64(t, 0, end(t));
+	}
+}
+
+static const dd_test_case ui_cases[] = {
+	{"offscreen_startup_and_snapshot", test_offscreen_startup_and_snapshot},
+	{"cpu_rendering", test_cpu_rendering},
+	{"tabs_and_commands", test_tabs_and_commands},
+	{"fixture_rows_and_sort", test_fixture_rows_and_sort},
+	{"live_process_sort_and_resize", test_live_process_sort_and_resize},
+	{"process_network_status", test_process_network_status},
+	{"network_failed_text", test_network_failed_text},
+	{"flat_application_menu", test_flat_application_menu},
+	{"windows_tab_where_listed", test_windows_tab_where_listed},
+	{"selection_and_refresh_identity", test_selection_and_refresh_identity},
+	{"filter_utf8_and_input", test_filter_utf8_and_input},
+	{"context_menu_and_dialog_cancel", test_context_menu_and_dialog_cancel},
+	{"tree_collapse_expand", test_tree_collapse_expand},
+	{"links_between_processes_and_windows", test_links_between_processes_and_windows},
+	{"pick_window", test_pick_window},
+	{"window_resize_and_close", test_window_resize_and_close},
+};
+
+const dd_test_suite sm_ui_suite = {"ui", ui_cases, sizeof ui_cases / sizeof ui_cases[0]};

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(sys-mate LANGUAGES CXX VERSION 2.0.0)
+project(sys-mate LANGUAGES C VERSION 2.1.0)
 
 if(WIN32 AND NOT MSVC)
     message(FATAL_ERROR "sys-mate builds with MSVC on Windows; no other Windows toolchain is supported.")
@@ -12,31 +12,36 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "sys-mate is 64-bit only; configure with an x64 toolchain.")
 endif()
 
-set(CMAKE_CXX_STANDARD 23)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# Keep the application and libdesktop on the same CRT.  This must be set
-# before FetchContent_MakeAvailable so the platform layer is built alike.
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:DebugDLL>")
-
-# Release and RelWithDebInfo are compiled for speed with full inlining. CMake's MSVC RelWithDebInfo downgrades
-# /O2's implied /Ob2 to /Ob1, which limits inlining to functions marked inline; replace /Ob1 with /Ob2 rather than
-# appending (which triggers D9025) for C and C++ before any library is added.
-if(MSVC)
-    foreach(_sys_mate_lang IN ITEMS C CXX)
-        if(DEFINED CMAKE_${_sys_mate_lang}_FLAGS_RELWITHDEBINFO)
-            string(REGEX REPLACE "(^| )/Ob1( |$)" "\\1/Ob2\\2"
-                CMAKE_${_sys_mate_lang}_FLAGS_RELWITHDEBINFO "${CMAKE_${_sys_mate_lang}_FLAGS_RELWITHDEBINFO}")
-        endif()
-    endforeach()
+option(DD_SANITIZE "Instrument the application, tests and dependencies with AddressSanitizer" OFF)
+if(DD_SANITIZE)
+    if(MSVC)
+        string(REGEX REPLACE "/RTC[1csu]+" "" CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG}")
+        add_compile_options(/fsanitize=address)
+        add_link_options(/INCREMENTAL:NO)
+    elseif(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+        add_link_options(-fsanitize=address,undefined)
+    else()
+        add_compile_options(-fsanitize=address -fno-omit-frame-pointer)
+        add_link_options(-fsanitize=address)
+    endif()
 endif()
 
-# GCC's Release is CMake's -O3. Its Debug build checks what MSVC's Debug library checks - an index
-# past the end - with libstdc++'s assertions, in libdesktop too.
-if(NOT MSVC)
-    add_compile_definitions($<$<CONFIG:Debug>:_GLIBCXX_ASSERTIONS>)
+# Keep the application and libdesktop on the same CRT. This must be set before FetchContent_MakeAvailable.
+if(NOT DD_WORKSPACE_BUILD)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:DebugDLL>")
 endif()
+
+# Release and RelWithDebInfo are compiled for speed with full inlining. Replace /Ob1 with /Ob2 before any library is
+# added so CMake's RelWithDebInfo does not limit inlining.
+if(MSVC AND DEFINED CMAKE_C_FLAGS_RELWITHDEBINFO)
+    string(REGEX REPLACE "(^| )/Ob1( |$)" "\\1/Ob2\\2"
+        CMAKE_C_FLAGS_RELWITHDEBINFO "${CMAKE_C_FLAGS_RELWITHDEBINFO}")
+endif()
+
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dd-c.cmake")
 
 # libdesktop's pin is in cmake/dd-dependencies.json. A sibling ../libdesktop checkout is built in its place when there
 # is one, so a local edit there reaches this build at once; CI and a fresh clone build the pin.
@@ -44,58 +49,47 @@ option(DD_SIBLINGS "Build a dependency from the sibling checkout its declaration
 include(FetchContent)
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dependencies.cmake")
 dd_load_dependencies("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dd-dependencies.json")
-
-# Warnings are /W4 with MSVC and -Wall -Wextra with GCC, and every target builds without one.
-function(sys_mate_options target)
-    if(MSVC)
-        target_compile_options(${target} PRIVATE /W4 /EHsc ${ARGN})
-    else()
-        target_compile_options(${target} PRIVATE -Wall -Wextra)
-    endif()
-endfunction()
-
-# Monitoring is each system's own: Win32's counters, snapshots and tables, or what Linux's /proc and
-# /sys report, beside the platform-neutral half both share; what either opens goes through libdesktop's platform layer.
-# Linux also takes the window's icon from a bitmap the icon generator writes beside the ICO.
-set(sys_mate_monitoring src/native_monitoring_common.cpp)
-if(WIN32)
-    list(APPEND sys_mate_monitoring src/native_monitoring.cpp)
-    set(sys_mate_monitoring_libraries pdh iphlpapi psapi ws2_32 advapi32 libdesktop::platform)
-elseif(APPLE)
-    list(APPEND sys_mate_monitoring src/native_monitoring_macos.cpp)
-    set(sys_mate_monitoring_libraries
-        libdesktop::platform
-        "-framework CoreFoundation"
-        "-framework CoreGraphics"
-        "-framework IOKit"
-    )
-else()
-    list(APPEND sys_mate_monitoring src/native_monitoring_linux.cpp)
-    set(sys_mate_monitoring_libraries libdesktop::platform)
+if(NOT TARGET libdesktop::sys)
+    message(FATAL_ERROR
+        "SysMate requires libdesktop's C API. Use a C libdesktop sibling for local development, "
+        "or pin a published C libdesktop revision in cmake/dd-dependencies.json for a standalone build.")
 endif()
 
+# SysMate's monitoring is each system's own, in fenced files named for it; native_common.c is what they share.
+set(sys_mate_native_sources src/native_common.c)
+if(WIN32)
+    list(APPEND sys_mate_native_sources src/native_win.c src/native_win_finder.c src/native_win_network.c)
+    set(sys_mate_native_libraries pdh iphlpapi psapi ws2_32 advapi32 dwmapi shcore)
+elseif(APPLE)
+    list(APPEND sys_mate_native_sources src/native_macos.c)
+    set(sys_mate_native_libraries "-framework CoreFoundation" "-framework IOKit")
+else()
+    list(APPEND sys_mate_native_sources src/native_linux.c)
+    set(sys_mate_native_libraries "")
+endif()
+
+set(sys_mate_app_sources
+    src/agent.c
+    src/app.c
+    src/app.h
+    src/model.c
+    src/model.h
+    src/native.h
+    src/native_internal.h
+    src/views.c
+    ${sys_mate_native_sources})
+
 libdesktop_add_app(sys-mate
-    SOURCES
-        src/main.cpp
-        ${sys_mate_monitoring}
+    SOURCES     src/main.c ${sys_mate_app_sources}
     ICON        src/res/sys-mate.ico
     DESCRIPTION "SysMate system information utility"
     OUTPUT_NAME sys-mate-64
-    EMBED       src/res/sys-mate.png
-)
-
-target_include_directories(sys-mate PRIVATE src)
-target_compile_features(sys-mate PRIVATE cxx_std_23)
+    VERSION     "${PROJECT_VERSION}")
+dd_c_target(sys-mate)
+target_include_directories(sys-mate PRIVATE src include)
+target_link_libraries(sys-mate PRIVATE libdesktop::ui ${sys_mate_native_libraries})
 if(MSVC)
     target_compile_definitions(sys-mate PRIVATE WIN32 _WINDOWS UNICODE _UNICODE)
-endif()
-sys_mate_options(sys-mate /MP /permissive- /sdl)
-target_link_libraries(sys-mate PRIVATE
-    libdesktop::ui
-    ${sys_mate_monitoring_libraries}
-)
-
-if(MSVC)
     target_link_options(sys-mate PRIVATE
         /DEBUG
         $<$<CONFIG:Release>:/OPT:REF>
@@ -103,93 +97,80 @@ if(MSVC)
     )
 endif()
 
-set_property(TARGET sys-mate PROPERTY
-    INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
-
+set_property(TARGET sys-mate PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
 set_target_properties(sys-mate PROPERTIES DEBUG_POSTFIX d)
-# Windows binaries land in exe\. Linux ones stay in the build tree, so neither they nor the log each
-# writes beside itself meet the Windows ones.
-if(WIN32)
+if(DD_SANITIZE)
     set_target_properties(sys-mate PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}/exe"
-        RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_SOURCE_DIR}/exe"
-        RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_SOURCE_DIR}/exe"
-    )
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/exe"
+        RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_CURRENT_BINARY_DIR}/exe")
+elseif(WIN32)
+    # Windows binaries land in exe\. Linux and macOS ones stay in the build tree.
+    set_target_properties(sys-mate PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/exe"
+        RUNTIME_OUTPUT_DIRECTORY_DEBUG "${PROJECT_SOURCE_DIR}/exe"
+        RUNTIME_OUTPUT_DIRECTORY_RELEASE "${PROJECT_SOURCE_DIR}/exe")
 endif()
 
 include(CTest)
 if(BUILD_TESTING)
-    add_executable(sys_mate_tests tests/smoke.cpp)
-    target_compile_features(sys_mate_tests PRIVATE cxx_std_23)
-    sys_mate_options(sys_mate_tests)
-    add_test(NAME sys_mate_unit COMMAND sys_mate_tests)
-    set_tests_properties(sys_mate_unit PROPERTIES TIMEOUT 30 LABELS "sys-mate;headless")
+    add_executable(sys_mate_tests
+        ${sys_mate_app_sources}
+        tests/dd_test.h
+        tests/sm_test.h
+        tests/sys_mate_tests_main.c
+        tests/model_tests.c
+        tests/monitoring_tests.c
+        tests/ui_tests.c)
+    dd_c_target(sys_mate_tests)
+    target_include_directories(sys_mate_tests PRIVATE src include tests)
+    target_link_libraries(sys_mate_tests PRIVATE libdesktop::platform libdesktop::ui ${sys_mate_native_libraries})
+    if(MSVC)
+        target_compile_definitions(sys_mate_tests PRIVATE WIN32 _WINDOWS UNICODE _UNICODE)
+    endif()
+    set_target_properties(sys_mate_tests PROPERTIES DEBUG_POSTFIX d)
 
-    add_executable(sys_mate_sort_tests tests/sort.cpp)
-    target_compile_features(sys_mate_sort_tests PRIVATE cxx_std_23)
-    sys_mate_options(sys_mate_sort_tests)
-    target_include_directories(sys_mate_sort_tests PRIVATE src)
-    add_test(NAME sys_mate_sort COMMAND sys_mate_sort_tests)
-    set_tests_properties(sys_mate_sort PROPERTIES TIMEOUT 30 LABELS "sys-mate;headless")
+    set(sys_mate_suites model monitoring ui)
+    foreach(suite IN LISTS sys_mate_suites)
+        add_test(NAME sys-mate-${suite}
+            COMMAND sys_mate_tests --data "${PROJECT_SOURCE_DIR}/tests" "${suite}.*")
+        set_tests_properties(sys-mate-${suite} PROPERTIES LABELS "sys-mate;headless" TIMEOUT 60)
+    endforeach()
 
-    add_executable(sys_mate_ui_model_tests tests/ui_model.cpp)
-    target_compile_features(sys_mate_ui_model_tests PRIVATE cxx_std_23)
-    sys_mate_options(sys_mate_ui_model_tests)
-    target_include_directories(sys_mate_ui_model_tests PRIVATE src)
-    add_test(NAME sys_mate_ui_model COMMAND sys_mate_ui_model_tests)
-    set_tests_properties(sys_mate_ui_model PROPERTIES TIMEOUT 30 LABELS "sys-mate;headless")
+    # The vendored dd.h and dd_test.h are dd's own (cmake/dd-h.cmake).
+    add_test(NAME dd-h COMMAND "${CMAKE_COMMAND}" -DROOT=${PROJECT_SOURCE_DIR}
+        -P "${PROJECT_SOURCE_DIR}/cmake/dd-h.cmake")
+    set_tests_properties(dd-h PROPERTIES LABELS "sys-mate;headless")
 
-    add_executable(sys_mate_monitoring_tests tests/monitoring.cpp ${sys_mate_monitoring})
-    target_compile_features(sys_mate_monitoring_tests PRIVATE cxx_std_23)
-    sys_mate_options(sys_mate_monitoring_tests)
-    target_include_directories(sys_mate_monitoring_tests PRIVATE src)
-    target_link_libraries(sys_mate_monitoring_tests PRIVATE ${sys_mate_monitoring_libraries})
-    add_test(NAME sys_mate_monitoring COMMAND sys_mate_monitoring_tests)
-    set_tests_properties(sys_mate_monitoring PROPERTIES TIMEOUT 30 LABELS "sys-mate;headless")
+    # dd's allocation-site test: no source outside tests/dd_test.h calls the C runtime's allocator.
+    add_test(NAME sys_mate_alloc_sites COMMAND "${CMAKE_COMMAND}" "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+        "-DDIRS=src;include;tests" "-DALLOWED=tests/dd_test.h"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/alloc-sites.cmake")
+    set_tests_properties(sys_mate_alloc_sites PROPERTIES LABELS "sys-mate;headless" TIMEOUT 60
+        PASS_REGULAR_EXPRESSION "alloc-sites: [1-9][0-9]* C files checked, none allocates outside the base")
 
-    add_executable(sys_mate_filter_input_tests tests/filter_input.cpp)
-    target_compile_features(sys_mate_filter_input_tests PRIVATE cxx_std_23)
-    sys_mate_options(sys_mate_filter_input_tests)
-    target_link_libraries(sys_mate_filter_input_tests PRIVATE libdesktop::ui)
-    add_test(NAME sys_mate_filter_input COMMAND sys_mate_filter_input_tests)
-    set_tests_properties(sys_mate_filter_input PROPERTIES TIMEOUT 30 LABELS "sys-mate;headless")
-
-    add_test(NAME sys_mate_offscreen COMMAND sys-mate --test-offscreen)
-    set_tests_properties(sys_mate_offscreen PROPERTIES
-        TIMEOUT 30 LABELS "sys-mate;headless" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-        PASS_REGULAR_EXPRESSION "offscreen: lifecycle passed"
-        FAIL_REGULAR_EXPRESSION "offscreen: lifecycle FAILED")
-
-    add_test(NAME sys_mate_ui COMMAND sys-mate --test-ui)
-    set_tests_properties(sys_mate_ui PROPERTIES
-        TIMEOUT 30 LABELS "sys-mate;headless" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-        PASS_REGULAR_EXPRESSION "ui-test: lifecycle passed"
-        FAIL_REGULAR_EXPRESSION "ui-test: .*FAILED")
-
-    # The app's agent session (docs/mcp.md and libdesktop's docs/mcp.md), driven as an agent drives it with its window out of sight.
+    # The app's agent session (docs/mcp.md and libdesktop's docs/mcp.md), driven with its window out of sight.
     libdesktop_add_agent_test(sys-mate NAME sys_mate_agent LABELS "sys-mate;headless")
     find_package(Python3 3.9 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         add_test(NAME sys_mate_mcp
-            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/test_mcp_session.py"
-                    "${libdesktop_SOURCE_DIR}/tools" "$<TARGET_FILE:sys-mate>")
+            COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/test_mcp_session.py"
+                    "${LIBDESKTOP_CMAKE_DIR}/../tools" "$<TARGET_FILE:sys-mate>")
         set_tests_properties(sys_mate_mcp PROPERTIES LABELS "sys-mate;headless" TIMEOUT 120)
     endif()
 
-    if(NOT WIN32)
-        # An offscreen window still needs a video driver, and SDL's offscreen one needs no display. Folders
-        # of their own keep the settings the runs save from the user's.
+    if(APPLE)
+        set_tests_properties(sys-mate-ui PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIO_DRIVER=dummy")
+        if(TEST sys_mate_mcp)
+            set_tests_properties(sys_mate_mcp PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIO_DRIVER=dummy")
+        endif()
+    elseif(NOT WIN32)
         set(home "${CMAKE_CURRENT_BINARY_DIR}/offscreen-home")
         file(MAKE_DIRECTORY "${home}/config" "${home}/data" "${home}/cache")
-        set_tests_properties(sys_mate_offscreen sys_mate_ui PROPERTIES ENVIRONMENT
-            "SDL_VIDEODRIVER=offscreen;XDG_CONFIG_HOME=${home}/config;XDG_DATA_HOME=${home}/data;XDG_CACHE_HOME=${home}/cache")
-        if(TEST sys_mate_agent)
-            set_property(TEST sys_mate_agent APPEND PROPERTY ENVIRONMENT
-                "XDG_CONFIG_HOME=${home}/config;XDG_DATA_HOME=${home}/data;XDG_CACHE_HOME=${home}/cache")
-        endif()
+        set_tests_properties(sys-mate-ui PROPERTIES ENVIRONMENT
+            "SDL_VIDEODRIVER=offscreen;SDL_AUDIO_DRIVER=dummy;DBUS_SESSION_BUS_ADDRESS=disabled:;XDG_CONFIG_HOME=${home}/config;XDG_DATA_HOME=${home}/data;XDG_CACHE_HOME=${home}/cache")
         if(TEST sys_mate_mcp)
             set_tests_properties(sys_mate_mcp PROPERTIES ENVIRONMENT
-                "SDL_VIDEODRIVER=offscreen;XDG_CONFIG_HOME=${home}/config;XDG_DATA_HOME=${home}/data;XDG_CACHE_HOME=${home}/cache")
+                "SDL_VIDEODRIVER=offscreen;SDL_AUDIO_DRIVER=dummy;DBUS_SESSION_BUS_ADDRESS=disabled:;XDG_CONFIG_HOME=${home}/config;XDG_DATA_HOME=${home}/data;XDG_CACHE_HOME=${home}/cache")
         endif()
     endif()
 endif()
