@@ -310,24 +310,29 @@ static const char* tcp_state_name(const int state)
 /* Every process id, in the arena: the list from proc_listallpids, which may change between its two calls. */
 static bool list_all_pids(dd_arena* arena, pid_t** pids, size_t* count)
 {
-	int bytes = proc_listallpids(NULL, 0);
-	if (bytes <= 0)
+	/* proc_listallpids returns a PID count, but takes the buffer size in bytes. */
+	const int estimate = proc_listallpids(NULL, 0);
+	if (estimate <= 0)
 	{
 		return false;
 	}
-	size_t capacity = (size_t)bytes / sizeof(pid_t) + 64;
+	const size_t capacity = (size_t)estimate + 64;
+	if (capacity > INT32_MAX / sizeof(pid_t))
+	{
+		return false;
+	}
 	pid_t* buffer = dd_arena_array(arena, capacity, sizeof(pid_t), _Alignof(pid_t));
 	if (buffer == NULL)
 	{
 		return false;
 	}
-	bytes = proc_listallpids(buffer, (int)(capacity * sizeof(pid_t)));
-	if (bytes <= 0)
+	const int actual = proc_listallpids(buffer, (int)(capacity * sizeof(pid_t)));
+	if (actual <= 0 || (size_t)actual >= capacity)
 	{
 		return false;
 	}
 	*pids = buffer;
-	*count = (size_t)bytes / sizeof(pid_t);
+	*count = (size_t)actual;
 	return true;
 }
 
@@ -525,9 +530,9 @@ dd_status sm_snapshot_processes(dd_arena* arena, const bool usage, sm_process_sl
 				                                            : sm_text(arena, all.pbsd.pbi_comm);
 				process.path = process_path_for(arena, pid);
 				process.working_set = (uint64_t)all.ptinfo.pti_resident_size;
+				process.counters |= SM_PROCESS_HAS_MEMORY;
 			}
 			process.memory_bytes = process.working_set;
-			process.counters |= SM_PROCESS_HAS_MEMORY;
 			if (usage)
 			{
 				read_process_usage(&process, &timebase);
@@ -645,9 +650,13 @@ dd_status sm_snapshot_network(dd_arena* arena, sm_connection_slice* out)
 				continue;
 			}
 			const dd_arena_mark mark = dd_arena_save(&scratch);
-			struct proc_fdinfo* fds = dd_arena_array(&scratch, (size_t)fd_bytes / sizeof(struct proc_fdinfo),
-			                                         sizeof(struct proc_fdinfo), _Alignof(struct proc_fdinfo));
-			const int actual = fds != NULL ? proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, fd_bytes) : 0;
+			struct proc_fdinfo* fds = dd_arena_alloc(&scratch, (size_t)fd_bytes, _Alignof(struct proc_fdinfo));
+			if (fds == NULL)
+			{
+				dd_arena_free(&scratch);
+				return DD_NO_MEMORY;
+			}
+			const int actual = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, fd_bytes);
 			if (actual > 0)
 			{
 				const size_t fd_count = (size_t)actual / sizeof(struct proc_fdinfo);
@@ -726,6 +735,12 @@ dd_status sm_snapshot_network(dd_arena* arena, sm_connection_slice* out)
 			}
 			dd_arena_restore(&scratch, mark);
 		}
+	}
+	else
+	{
+		const dd_status status = scratch.failed ? DD_NO_MEMORY : DD_IO;
+		dd_arena_free(&scratch);
+		return status;
 	}
 	dd_arena_free(&scratch);
 	out->p = (sm_connection*)result.items;
@@ -866,6 +881,15 @@ dd_status sm_lighting_snapshot(dd_arena* arena, sm_lighting_slice* out)
 	out->p = NULL;
 	out->len = 0;
 	return DD_OK;
+}
+
+bool sm_lighting_poll(void)
+{
+	return false;
+}
+
+void sm_lighting_stop(void)
+{
 }
 
 const char* sm_lighting_apply(sm_lighting_device* device, const sm_lighting_state* state)

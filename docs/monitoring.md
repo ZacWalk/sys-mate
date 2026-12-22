@@ -5,11 +5,10 @@ them. An agent's tools are in [mcp.md](mcp.md).
 
 ## Performance
 
-SysMate samples the whole system's CPU, physical memory, disk, network, GPU and handles once a second, on the main
-thread's timer, and keeps the last minute of each. A card's header gives its percentage to a whole number, or the
-network's rate or the handle count, and its plot fills the card without axes. Network and handles have no fixed
-maximum: their scales start at 1 MiB/s and 10,000, each rises to 1.2 times any reading above it, and neither falls.
-The GPU chart measures the system's GPU, whichever way SysMate itself renders.
+SysMate samples each chart once a second on the main thread and keeps the last minute. The network scale starts
+at 1 MiB/s, rises to 1.2 times any reading above it and never falls. GPU load and temperature are independent of
+each other and of how SysMate renders. GPU Temp shows the hottest reported GPU on a 0–150 °C scale, or `n/a`
+when no driver reports a usable temperature.
 
 | Chart | Windows | Linux | macOS |
 | --- | --- | --- | --- |
@@ -18,9 +17,12 @@ The GPU chart measures the system's GPU, whichever way SysMate itself renders.
 | Disk | PDH `\PhysicalDisk(_Total)\% Disk Time` | the busiest disk's busy time, from `/proc/diskstats` | not measured: 0 |
 | Network | PDH `\Network Interface(*)\Bytes Total/sec` | `/proc/net/dev`, less the loopback | `getifaddrs`, less the loopback |
 | GPU | PDH `\GPU Engine(*)\Utilization Percentage`: each engine type's instances summed, the busiest type taken | `gpu_busy_percent` of the first card in `/sys/class/drm` that has it, which amdgpu provides; elsewhere `n/a` | not measured: `n/a` |
-| Handles | PDH `\Process(_Total)\Handle Count` | open file descriptions, from `/proc/sys/fs/file-nr` | `kern.num_files` |
+| GPU Temp | Windows display driver performance data (`KMTQAITYPE_ADAPTERPERFDATA`), in tenths of a degree Celsius | `device/hwmon/hwmon*/temp1_input` on DRM cards, in thousandths of a degree Celsius | not measured: `n/a` |
 
 The disk card also gives the used, free and total space of the system drive, which is `/` on Linux and macOS.
+
+The agent's `handle_count` comes from PDH `\Process(_Total)\Handle Count` on Windows, `/proc/sys/fs/file-nr`
+on Linux (open file descriptions) and `kern.num_files` on macOS.
 
 ## Processes
 
@@ -79,6 +81,15 @@ and `GetExtendedUdpTable`, on Linux from `/proc/net/tcp`, `tcp6`, `udp` and `udp
 the sockets in its `/proc/<pid>/fd`, and on macOS from each process's socket descriptors. It is read when the tab is
 chosen and on Refresh. If it cannot be read, the tab shows no rows and says **The connection list could not be read**.
 
+Connections are grouped by process name and PID. Groups start open and remember their state through Refresh.
+Filter by process, PID, protocol, address, port, state or resolved name to show matching connections with their owners.
+
+**Resolve names** is off by default. It asks the system resolver for remote IPv4 and IPv6 names, which can send
+those addresses to your DNS provider. Numeric addresses stay visible. The tab looks up at most 128 distinct peers
+per listing, two at a time in the background. It skips sockets without a peer and reuses successful and failed
+lookups for five minutes across refreshes. A blank Remote Name means no name is available yet or none was found.
+Leaving Network or clearing the checkbox stops new lookups; requests already running can finish.
+
 ## Desktop windows
 
 The Windows tab is there on Windows alone, where it lists the visible top-level windows, each with its visible child
@@ -103,15 +114,33 @@ included, and the bar gives its handle, class and title. Let go to select the wi
 finder passes over SysMate's own windows, and where the list does not have the window, as one that has since hidden
 itself, it says so and keeps the selection. It follows the mouse, a pen or a finger alone: no key or agent starts it.
 
-## Peripheral RGB lighting
+## RGB lighting
 
-The Lighting tab is there on Windows alone (and with `-fixtures` on every system for the tests), providing direct USB
-HID RGB control for EVision V1 / Sonix keyboards (e.g. SPC Gear GK530 Tournament, `VID 0x0C45 PID 0x8508`,
-`UsagePage 0xFF1C Usage 0x0092`, never touching the `MI_00` ISP bootloader) and Xenta 1D57 wireless mice (e.g. Rapture
-Cobra Wireless, `VID 0x1D57 PID 0xFA61`, `UsagePage 0x000B`, read-modify-write preserving sleep and debounce timers).
-Users can select a device, pick a quick palette swatch or custom HSV/hex color, choose an effect mode, adjust
-brightness and speed, toggle random color or reverse direction, sync the style across all connected peripherals via
-**Sync All**, or enable live CPU/GPU telemetry-reactive lighting (four load bands with ±3% hysteresis).
+The Windows Lighting tab supports HID LampArray devices through Windows Dynamic Lighting, plus direct USB HID for
+compatible EVision V1 / Sonix keyboards (e.g. SPC Gear GK530 Tournament), Xenta 1D57 mice (e.g. Rapture Cobra
+Wireless), and Gigabyte RGB Fusion 2.0 motherboards with supported ITE USB controllers. SysMate ships no RGB driver
+or vendor SDK. Some devices, including some Logitech models, need their manufacturer's driver to expose a LampArray.
+
+Selecting a device, rescanning, or picking a palette color leaves its lights unchanged. **Rescan** refreshes the
+device list. **Apply to Device** sends the previewed settings to the selected device; **Apply to All** uses them
+across compatible devices. To turn the lights off, choose **Off** in **Effect Mode** and apply it, or use
+**Turn Off** in the device's context menu. Effects from other devices fall back to solid color on LampArray and
+RGB Fusion devices.
+Speed, random color and direction appear only where supported. CPU/GPU telemetry sync is a separate opt-in mode
+that changes lights automatically using four load bands with ±3% hysteresis.
+
+Windows controls when SysMate can write to a LampArray. Use **Settings > Personalization > Dynamic Lighting** on
+Windows 11 to enable it, and keep SysMate in the foreground for control. SysMate only requests control when you
+apply a change or enable telemetry sync. It shows the last color it applied, not the color set by another app;
+before an apply, the picker shows a starting color.
+
+**Motherboard and case lights.** SysMate detects the USB lighting controller, not the motherboard's model name.
+Supported [RGB Fusion 2.0](https://github.com/liquidctl/liquidctl/blob/main/docs/gigabyte-rgb-fusion2-guide.md)
+controllers are ITE `048D:5702` and `048D:8297` with the matching lighting interface. The motherboard appears
+as one device with solid color, brightness and off. Case lights connected to its RGB/ARGB headers or a hub in
+motherboard-sync mode can follow the board. SysMate does not save to controller firmware or read back its color,
+and does not control individual headers, separate controllers such as an NZXT USB hub, or RGB RAM through this
+backend. A separate device can still be controlled if it exposes a compatible LampArray.
 
 ## Shortcuts
 
@@ -148,6 +177,7 @@ brightness and speed, toggle random color or reverse direction, sync the style a
   `sm_process_sampling_stop`. [AGENTS.md](../AGENTS.md#rules) says who owns what crosses that thread.
 - [src/native_win_finder.c](../src/native_win_finder.c): the finder's search under the pointer and its frame,
   `sm_finder_track` and `sm_finder_stop`; the other backends say they cannot find windows.
-- [src/native_win_lighting.c](../src/native_win_lighting.c): Windows USB HID RGB peripheral discovery and protocol I/O
+- [src/native_win_lighting.c](../src/native_win_lighting.c): Windows HID discovery and direct protocol I/O.
+- [src/native_win_lamparray.c](../src/native_win_lamparray.c): asynchronous Windows LampArray connections and color.
   (EVision V1 keyboards and Xenta 1D57 wireless mice); platform-neutral codecs live in
   [src/native_common.c](../src/native_common.c) and non-Windows stubs in `native_linux.c` / `native_macos.c`.

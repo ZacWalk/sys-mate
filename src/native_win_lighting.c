@@ -1,7 +1,7 @@
-/* SysMate's Windows USB HID RGB peripheral lighting backend: EVision V1 keyboards (e.g., SPC Gear GK530 Tournament,
-   VID 0x0C45 PID 0x8508, UsagePage 0xFF1C Usage 0x0092) and Xenta 1D57 wireless mice (e.g., Rapture Cobra Wireless,
-   VID 0x1D57 PID 0xFA61, UsagePage 0x000B). Never opens Sonix ISP bootloader interfaces (MI_00). Zero C runtime
-   allocations: fixed stack buffers and caller arenas only. */
+/* SysMate's Windows USB HID lighting backend: EVision V1 keyboards (e.g., SPC Gear GK530 Tournament,
+   VID 0x0C45 PID 0x8508, UsagePage 0xFF1C Usage 0x0092), Xenta 1D57 wireless mice (e.g., Rapture Cobra Wireless,
+   VID 0x1D57 PID 0xFA61, UsagePage 0x000B), and Gigabyte RGB Fusion motherboard controllers. Never opens Sonix ISP
+   bootloader interfaces (MI_00). Zero C runtime allocations: fixed stack buffers and caller arenas only. */
 
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -32,10 +32,26 @@ enum
 	SM_PID_XENTA_FA60 = 0xFA60,
 	SM_XENTA_CMD_USAGE_PAGE = 0x000B,
 
+	SM_VID_ITE = 0x048D,
+	SM_PID_ITE_5702 = 0x5702,
+	SM_PID_ITE_8297 = 0x8297,
+	SM_RGB_FUSION_USAGE_PAGE = 0xFF89,
+	SM_RGB_FUSION_USAGE = 0x00CC,
+
 	SM_HID_PATH_CHARS = 512,
-	SM_HID_DETAIL_BYTES = 1024,
+	SM_HID_DETAIL_BYTES = 2048,
 	SM_HID_FEATURE_MAX = 512
 };
+
+typedef struct sm_rgb_fusion_applied
+{
+	uint64_t path_key;
+	sm_lighting_state state;
+} sm_rgb_fusion_applied;
+
+/* No color readback: remember a bounded number of successful requests in this process only. */
+static sm_rgb_fusion_applied fusion_applied[8];
+static size_t fusion_replace;
 
 static size_t wide_len(const wchar_t* text, const size_t capacity)
 {
@@ -47,7 +63,7 @@ static size_t wide_len(const wchar_t* text, const size_t capacity)
 	return n;
 }
 
-static dd_string wide_to_arena(dd_arena* arena, const wchar_t* text, const size_t count)
+dd_string sm_win_lighting_text(dd_arena* arena, const wchar_t* text, const size_t count)
 {
 	int bytes;
 	dd_slice_u8 out;
@@ -100,7 +116,7 @@ static dd_string query_product_string(dd_arena* arena, const HANDLE handle)
 	{
 		--n;
 	}
-	return wide_to_arena(arena, buffer, n);
+	return sm_win_lighting_text(arena, buffer, n);
 }
 
 static bool evision_exchange(const HANDLE handle, const uint8_t request[SM_EVISION_PACKET_SIZE],
@@ -422,11 +438,134 @@ static const char* apply_xenta_device(sm_lighting_device* device, const sm_light
 	return NULL;
 }
 
+static bool is_rgb_fusion(const HIDD_ATTRIBUTES* attrs, const HIDP_CAPS* caps, PHIDP_PREPARSED_DATA preparsed)
+{
+	char report[SM_RGB_FUSION_REPORT_SIZE];
+	return attrs->VendorID == SM_VID_ITE &&
+	       (attrs->ProductID == SM_PID_ITE_5702 || attrs->ProductID == SM_PID_ITE_8297) &&
+	       caps->UsagePage == SM_RGB_FUSION_USAGE_PAGE && caps->Usage == SM_RGB_FUSION_USAGE &&
+	       caps->FeatureReportByteLength == sizeof report &&
+	       HidP_InitializeReportForID(HidP_Feature, SM_RGB_FUSION_REPORT_ID, preparsed, report, sizeof report) ==
+	           HIDP_STATUS_SUCCESS;
+}
+
+static sm_rgb_fusion_applied* find_fusion_applied(const uint64_t path_key)
+{
+	for (size_t i = 0; i < ARRAYSIZE(fusion_applied); ++i)
+	{
+		if (fusion_applied[i].path_key == path_key)
+		{
+			return &fusion_applied[i];
+		}
+	}
+	return NULL;
+}
+
+static const char* write_rgb_fusion(const HANDLE handle, const sm_lighting_device* device,
+                                    uint8_t reports[SM_RGB_FUSION_REPORT_COUNT][SM_RGB_FUSION_REPORT_SIZE])
+{
+	HIDD_ATTRIBUTES attrs = {.Size = sizeof attrs};
+	PHIDP_PREPARSED_DATA preparsed = NULL;
+	HIDP_CAPS caps = {0};
+	if (!HidD_GetAttributes(handle, &attrs) || attrs.VendorID != device->vendor_id ||
+	    attrs.ProductID != device->product_id || !HidD_GetPreparsedData(handle, &preparsed) || preparsed == NULL)
+	{
+		return "RGB Fusion controller changed or is no longer available. Rescan lighting devices.";
+	}
+	const bool matches = HidP_GetCaps(preparsed, &caps) == HIDP_STATUS_SUCCESS &&
+	                     is_rgb_fusion(&attrs, &caps, preparsed);
+	HidD_FreePreparsedData(preparsed);
+	if (!matches)
+	{
+		return "RGB Fusion HID reports do not match a supported controller.";
+	}
+	for (size_t i = 0; i < SM_RGB_FUSION_REPORT_COUNT; ++i)
+	{
+		if (!HidD_SetFeature(handle, reports[i], SM_RGB_FUSION_REPORT_SIZE))
+		{
+			return i == SM_RGB_FUSION_REPORT_COUNT - 1 ? "RGB Fusion could not apply the staged lighting settings."
+			                                           : "RGB Fusion could not stage lighting; apply was not sent.";
+		}
+	}
+	return NULL;
+}
+
+static const char* apply_rgb_fusion(sm_lighting_device* device, const sm_lighting_state* state)
+{
+	wchar_t path[SM_HID_PATH_CHARS];
+	uint8_t reports[SM_RGB_FUSION_REPORT_COUNT][SM_RGB_FUSION_REPORT_SIZE];
+	if (!sm_rgb_fusion_build_reports(state, reports))
+	{
+		return "RGB Fusion supports only solid color, off and brightness from 0 to 100.";
+	}
+	if (!utf8_to_wide_buf(device->transport_path, path, ARRAYSIZE(path)))
+	{
+		return "RGB Fusion device path is invalid.";
+	}
+	const HANDLE handle = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0,
+	                                  NULL);
+	if (handle == INVALID_HANDLE_VALUE)
+	{
+		return "Could not open the RGB Fusion controller for lighting control.";
+	}
+	const char* error = write_rgb_fusion(handle, device, reports);
+	CloseHandle(handle);
+	if (error != NULL)
+	{
+		return error;
+	}
+	const uint64_t path_key = sm_identity(device->transport_path);
+	sm_rgb_fusion_applied* applied = find_fusion_applied(path_key);
+	if (applied == NULL)
+	{
+		applied = &fusion_applied[fusion_replace];
+		fusion_replace = (fusion_replace + 1) % ARRAYSIZE(fusion_applied);
+	}
+	*applied = (sm_rgb_fusion_applied){.path_key = path_key, .state = *state};
+	device->state = *state;
+	device->control = SM_LIGHTING_READY;
+	device->status_text = dd_string_cstr("Applied (color not read)");
+	return NULL;
+}
+
+static bool add_rgb_fusion(dd_arena* arena, sm_list* devices, const wchar_t* path, const HIDD_ATTRIBUTES* attrs)
+{
+	sm_lighting_device* dev = (sm_lighting_device*)sm_list_push(arena, devices);
+	if (dev == NULL)
+	{
+		return false;
+	}
+	dev->transport_path = sm_win_lighting_text(arena, path, wcslen(path));
+	const uint64_t path_key = sm_identity(dev->transport_path);
+	char id[32];
+	(void)snprintf(id, sizeof id, "fusion:%016" PRIx64, path_key);
+	dev->id = sm_text(arena, id);
+	if (dev->transport_path.len == 0 || dev->id.len == 0)
+	{
+		return false;
+	}
+	dev->name = dd_string_cstr("Gigabyte RGB Fusion Motherboard");
+	dev->vendor_label = dd_string_cstr("Gigabyte / ITE");
+	dev->kind = SM_LIGHTING_CHASSIS;
+	dev->protocol = SM_LIGHTING_RGB_FUSION;
+	dev->vendor_id = attrs->VendorID;
+	dev->product_id = attrs->ProductID;
+	dev->max_brightness = 100;
+	const sm_rgb_fusion_applied* applied = find_fusion_applied(path_key);
+	dev->state = applied != NULL ? applied->state
+	                             : (sm_lighting_state){.mode = SM_LIGHTING_SOLID_STATIC,
+	                                                   .color = {0, 180, 255, 0},
+	                                                   .brightness = 100};
+	dev->control = applied != NULL ? SM_LIGHTING_READY : SM_LIGHTING_DISCOVERED;
+	dev->status_text = applied != NULL ? dd_string_cstr("Applied (color not read)") : dd_string_cstr("Color not read");
+	return true;
+}
+
 static bool lighting_before(const sm_lighting_device* left, const sm_lighting_device* right)
 {
 	if (left->kind != right->kind)
 	{
-		return left->kind == SM_LIGHTING_KEYBOARD;
+		return left->kind < right->kind;
 	}
 	return sm_compare_folded(left->name, right->name) < 0;
 }
@@ -470,7 +609,7 @@ dd_status sm_lighting_snapshot(dd_arena* arena, sm_lighting_slice* out)
 	dev_info = SetupDiGetClassDevsW(&hid_guid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
 	if (dev_info == INVALID_HANDLE_VALUE)
 	{
-		return DD_OK;
+		return DD_IO;
 	}
 
 	memset(&if_data, 0, sizeof if_data);
@@ -522,7 +661,20 @@ dd_status sm_lighting_snapshot(dd_arena* arena, sm_lighting_slice* out)
 			CloseHandle(probe);
 			continue;
 		}
+		const bool rgb_fusion = is_rgb_fusion(&attrs, &caps, preparsed);
 		HidD_FreePreparsedData(preparsed);
+
+		if (rgb_fusion)
+		{
+			const bool added = add_rgb_fusion(arena, &list, detail->DevicePath, &attrs);
+			CloseHandle(probe);
+			if (!added)
+			{
+				SetupDiDestroyDeviceInfoList(dev_info);
+				return DD_NO_MEMORY;
+			}
+			continue;
+		}
 
 		if ((attrs.VendorID == SM_VID_SONIX || attrs.VendorID == SM_VID_EVISION) &&
 		    caps.UsagePage == SM_EVISION_USAGE_PAGE && caps.Usage == SM_EVISION_USAGE &&
@@ -539,7 +691,7 @@ dd_status sm_lighting_snapshot(dd_arena* arena, sm_lighting_slice* out)
 				dev->product_id = attrs.ProductID;
 				dev->kind = SM_LIGHTING_KEYBOARD;
 				dev->protocol = SM_LIGHTING_EVISION_V1;
-				dev->transport_path = wide_to_arena(arena, detail->DevicePath, wcslen(detail->DevicePath));
+				dev->transport_path = sm_win_lighting_text(arena, detail->DevicePath, wcslen(detail->DevicePath));
 				dev->min_brightness = 0;
 				dev->max_brightness = 5;
 				dev->min_speed = 1;
@@ -592,7 +744,7 @@ dd_status sm_lighting_snapshot(dd_arena* arena, sm_lighting_slice* out)
 				dev->product_id = attrs.ProductID;
 				dev->kind = SM_LIGHTING_MOUSE;
 				dev->protocol = SM_LIGHTING_XENTA_1D57;
-				dev->transport_path = wide_to_arena(arena, detail->DevicePath, wcslen(detail->DevicePath));
+				dev->transport_path = sm_win_lighting_text(arena, detail->DevicePath, wcslen(detail->DevicePath));
 				dev->min_brightness = 1;
 				dev->max_brightness = 8;
 				dev->min_speed = 1;
@@ -640,7 +792,17 @@ dd_status sm_lighting_snapshot(dd_arena* arena, sm_lighting_slice* out)
 		CloseHandle(probe);
 	}
 
+	const DWORD scan_error = GetLastError();
 	SetupDiDestroyDeviceInfoList(dev_info);
+	if (scan_error != ERROR_NO_MORE_ITEMS)
+	{
+		return DD_IO;
+	}
+	const dd_status lamp_status = sm_win_lamp_snapshot(arena, &list);
+	if (lamp_status != DD_OK)
+	{
+		return lamp_status;
+	}
 	sort_lighting_devices((sm_lighting_device*)list.items, list.count);
 	out->p = (sm_lighting_device*)list.items;
 	out->len = list.count;
@@ -657,6 +819,16 @@ const char* sm_lighting_apply(sm_lighting_device* device, const sm_lighting_stat
 	{
 	case SM_LIGHTING_EVISION_V1: return apply_evision_device(device, state);
 	case SM_LIGHTING_XENTA_1D57: return apply_xenta_device(device, state);
+	case SM_LIGHTING_RGB_FUSION: return apply_rgb_fusion(device, state);
+	case SM_LIGHTING_LAMP_ARRAY:
+	{
+		wchar_t path[SM_HID_PATH_CHARS];
+		if (!utf8_to_wide_buf(device->transport_path, path, ARRAYSIZE(path)))
+		{
+			return "Windows lighting device path is invalid.";
+		}
+		return sm_win_lamp_apply(path, device, state);
+	}
 	}
 	return "Unsupported lighting device protocol.";
 }

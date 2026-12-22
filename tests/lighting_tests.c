@@ -1,8 +1,8 @@
 /* SysMate by Zac Walker
  *
  * Lighting suite: pure-C unit tests for hex/HSV color conversion, EVision V1 packet framing, checksums and 126-LED
- * custom fill chunks, Xenta 1D57 read-grant / read-modify-write / nibble mode codecs, cross-device sync mapping, and
- * telemetry load-band hysteresis. Runs headlessly on all platforms without touching real USB hardware. */
+ * custom fill chunks, Xenta 1D57 and RGB Fusion reports, cross-device sync mapping, and telemetry load-band
+ * hysteresis. Runs headlessly on all platforms without touching real USB hardware. */
 
 #include "sm_test.h"
 
@@ -243,6 +243,97 @@ static void test_modes_palette_and_sync_mapping(dd_test* t)
 	DD_EXPECT(t, mapped.brightness >= 2 && mapped.brightness <= 3);
 }
 
+static void test_lamparray_solid_and_sync(dd_test* t)
+{
+	const sm_lighting_device lamp = {.kind = SM_LIGHTING_CHASSIS,
+	                                 .protocol = SM_LIGHTING_LAMP_ARRAY,
+	                                 .max_brightness = 100};
+	const sm_lighting_device keyboard = {.protocol = SM_LIGHTING_EVISION_V1,
+	                                     .max_brightness = 5,
+	                                     .max_speed = 5,
+	                                     .min_speed = 1};
+	const sm_lighting_state wave = {.mode = SM_EVISION_MODE_WAVE_LONG,
+	                                .color = {15, 80, 255, 0},
+	                                .brightness = 3,
+	                                .speed = 5,
+	                                .direction = 1,
+	                                .random_color = true};
+	sm_lighting_state mapped = sm_lighting_map_synced(&keyboard, &wave, &lamp);
+	sm_lighting_state back = sm_lighting_map_synced(&lamp, &mapped, &keyboard);
+	DD_EXPECT_EQ_U64(t, SM_LIGHTING_SOLID_STATIC, mapped.mode);
+	DD_EXPECT_EQ_U64(t, 60, mapped.brightness);
+	DD_EXPECT_EQ_U64(t, 80, mapped.color.g);
+	DD_EXPECT_EQ_U64(t, 0, mapped.speed);
+	DD_EXPECT_EQ_U64(t, 0, mapped.direction);
+	DD_EXPECT(t, !mapped.random_color);
+	DD_EXPECT_EQ_U64(t, SM_EVISION_MODE_STATIC, back.mode);
+	DD_EXPECT_EQ_U64(t, 3, back.brightness);
+	DD_EXPECT_EQ_U64(t, 80, back.color.g);
+
+	sm_lighting_state_off(&lamp, &mapped);
+	DD_EXPECT(t, sm_lighting_state_is_off(&lamp, &mapped));
+	back = sm_lighting_map_synced(&lamp, &mapped, &keyboard);
+	DD_EXPECT_EQ_U64(t, SM_EVISION_MODE_OFF, back.mode);
+	DD_EXPECT_EQ_U64(t, 0, back.brightness);
+	sm_lighting_state_solid(&lamp, &mapped);
+	DD_EXPECT(t, !sm_lighting_state_is_off(&lamp, &mapped));
+	DD_EXPECT_EQ_U64(t, 100, mapped.brightness);
+	DD_EXPECT_EQ_U64(t, 80, mapped.color.g);
+}
+
+static void test_rgb_fusion_reports(dd_test* t)
+{
+	uint8_t reports[SM_RGB_FUSION_REPORT_COUNT][SM_RGB_FUSION_REPORT_SIZE];
+	uint8_t expected[64] = {0xCC, [11] = 0x01, [12] = 45, [14] = 0xCD, [15] = 0x5E, [16] = 0x27};
+	const uint8_t apply[64] = {0xCC, 0x28, 0xFF};
+	const uint8_t channel_masks[] = {0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80};
+	sm_lighting_state state = {.mode = SM_LIGHTING_SOLID_STATIC, .color = {0x27, 0x5E, 0xCD, 0}, .brightness = 50};
+
+	memset(reports, 0xA5, sizeof reports);
+	DD_EXPECT(t, sm_rgb_fusion_build_reports(&state, reports));
+	for (size_t i = 0; i < sizeof channel_masks; ++i)
+	{
+		expected[1] = (uint8_t)(0x20 + i);
+		expected[2] = channel_masks[i];
+		DD_EXPECT(t, memcmp(expected, reports[i], sizeof expected) == 0);
+	}
+	DD_EXPECT(t, memcmp(apply, reports[8], sizeof apply) == 0);
+
+	state.brightness = 100;
+	DD_EXPECT(t, sm_rgb_fusion_build_reports(&state, reports));
+	DD_EXPECT_EQ_U64(t, 90, reports[7][12]);
+
+	state.mode = SM_LIGHTING_SOLID_OFF;
+	DD_EXPECT(t, sm_rgb_fusion_build_reports(&state, reports));
+	expected[12] = expected[14] = expected[15] = expected[16] = 0;
+	DD_EXPECT(t, memcmp(expected, reports[7], sizeof expected) == 0);
+	state.mode = SM_LIGHTING_SOLID_STATIC;
+	state.brightness = 0;
+	DD_EXPECT(t, sm_rgb_fusion_build_reports(&state, reports));
+	DD_EXPECT(t, memcmp(expected, reports[7], sizeof expected) == 0);
+
+	state.brightness = 101;
+	DD_EXPECT(t, !sm_rgb_fusion_build_reports(&state, reports));
+	state.brightness = 100;
+	state.mode = SM_EVISION_MODE_BREATHING;
+	DD_EXPECT(t, !sm_rgb_fusion_build_reports(&state, reports));
+}
+
+static void test_rgb_fusion_sync(dd_test* t)
+{
+	const sm_lighting_device board = {.protocol = SM_LIGHTING_RGB_FUSION, .max_brightness = 100};
+	const sm_lighting_device keyboard = {.protocol = SM_LIGHTING_EVISION_V1, .max_brightness = 5};
+	sm_lighting_state wave = {.mode = SM_EVISION_MODE_WAVE_LONG, .color = {15, 80, 255, 0}, .brightness = 2};
+	sm_lighting_state mapped = sm_lighting_map_synced(&keyboard, &wave, &board);
+	DD_EXPECT_EQ_U64(t, SM_LIGHTING_SOLID_STATIC, mapped.mode);
+	DD_EXPECT_EQ_U64(t, 40, mapped.brightness);
+	DD_EXPECT_EQ_U64(t, 80, mapped.color.g);
+	sm_lighting_state_off(&keyboard, &wave);
+	mapped = sm_lighting_map_synced(&keyboard, &wave, &board);
+	DD_EXPECT_EQ_U64(t, SM_LIGHTING_SOLID_OFF, mapped.mode);
+	DD_EXPECT_EQ_U64(t, 0, mapped.brightness);
+}
+
 static void test_load_band_hysteresis(dd_test* t)
 {
 	const sm_rgb_color c0 = sm_lighting_load_color(0);
@@ -273,6 +364,9 @@ static const dd_test_case lighting_cases[] = {
 	{"evision_packet_and_config", test_evision_packet_and_config},
 	{"xenta_grant_rmw_and_decode", test_xenta_grant_rmw_and_decode},
 	{"modes_palette_and_sync_mapping", test_modes_palette_and_sync_mapping},
+	{"lamparray_solid_and_sync", test_lamparray_solid_and_sync},
+	{"rgb_fusion_reports", test_rgb_fusion_reports},
+	{"rgb_fusion_sync", test_rgb_fusion_sync},
 	{"load_band_hysteresis", test_load_band_hysteresis},
 };
 

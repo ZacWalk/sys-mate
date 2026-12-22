@@ -56,11 +56,11 @@ if(NOT TARGET libdesktop::sys)
 endif()
 
 # SysMate's monitoring is each system's own, in fenced files named for it; native_common.c is what they share.
-set(sys_mate_native_sources src/native_common.c)
+set(sys_mate_native_sources src/native_common.c src/native_dns.c)
 if(WIN32)
     list(APPEND sys_mate_native_sources src/native_win.c src/native_win_finder.c src/native_win_network.c
-         src/native_win_lighting.c)
-    set(sys_mate_native_libraries pdh iphlpapi psapi ws2_32 advapi32 dwmapi shcore hid setupapi)
+         src/native_win_lighting.c src/native_win_lamparray.c)
+    set(sys_mate_native_libraries pdh iphlpapi psapi ws2_32 advapi32 dwmapi shcore hid setupapi runtimeobject)
 elseif(APPLE)
     list(APPEND sys_mate_native_sources src/native_macos.c)
     set(sys_mate_native_libraries "-framework CoreFoundation" "-framework IOKit")
@@ -83,6 +83,8 @@ set(sys_mate_app_sources
 libdesktop_add_app(sys-mate
     SOURCES     src/main.c ${sys_mate_app_sources}
     ICON        src/res/sys-mate.ico
+    EMBED       src/res/sys-mate.png src/res/processes.png src/res/network.png
+                src/res/windows.png src/res/lighting.png src/res/about.png
     DESCRIPTION "SysMate system information utility"
     OUTPUT_NAME sys-mate-64
     VERSION     "${PROJECT_VERSION}")
@@ -115,6 +117,7 @@ endif()
 include(CTest)
 if(BUILD_TESTING)
     add_executable(sys_mate_tests
+        "${CMAKE_CURRENT_BINARY_DIR}/generated/sys-mate/embedded_resources.c"
         ${sys_mate_app_sources}
         tests/dd_test.h
         tests/sm_test.h
@@ -123,6 +126,8 @@ if(BUILD_TESTING)
         tests/monitoring_tests.c
         tests/lighting_tests.c
         tests/ui_tests.c)
+    # Both targets consume the same generated artwork; run its custom command only once.
+    add_dependencies(sys_mate_tests sys-mate)
     dd_c_target(sys_mate_tests)
     target_include_directories(sys_mate_tests PRIVATE src include tests)
     target_link_libraries(sys_mate_tests PRIVATE libdesktop::platform libdesktop::ui ${sys_mate_native_libraries})

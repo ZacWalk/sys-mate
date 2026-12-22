@@ -14,7 +14,7 @@ tools and Python client belong to
 Register the release build as a stdio MCP server: `exe\sys-mate-64.exe` on Windows,
 `build/linux-release/sys-mate-64` on Linux, `build/macos-release/sys-mate-64.app/Contents/MacOS/sys-mate-64` on macOS.
 Read-only monitoring requires **no** extra `-mcp-allow` tiers; add `capture` only if you want screenshots of the
-charts.
+charts. A `snapshot` of Performance includes the GPU Temp chart in degrees Celsius, or `n/a` if unavailable.
 
 **VS Code (`.vscode/mcp.json`):**
 
@@ -51,7 +51,7 @@ charts.
 | (none) | `status`, `diagnostics`, `help`, `list_windows`, `snapshot`, `wait_until_idle`, `log_read`, `job_wait`, `job_cancel`, `system_performance`, `system_processes`, `system_network`, `system_windows`, `system_lighting`, `system_info` |
 | `write` | `act`, `press`, `set_text`, `run_command` (Refresh, switching tabs, Focus Filter, Copy, Copy to Clipboard, Kill Process; on Windows alone `view_windows`, `view_lighting`, Close Window, `lighting_apply`, `lighting_sync_all`, `lighting_off`, and `process_go_to_window` and `window_go_to_process`), `system_lighting_set`, `keys`, `type_text`, `resize_window`, `window_command` |
 | `capture` | `screenshot` |
-| `launch` | `help_report_an_issue` (opening the issue URL in the browser) and `row_show` (Show in Explorer, Finder or File Manager: a process's or module's file, or a window's process); both run through `run_command` or a press, so need `write` too |
+| `launch` | `help_author` (zacwalk.com), `help_support` (SysMate's GitHub issue tracker), `help_report_an_issue` (new issue form) and `row_show` (Show in Explorer, Finder or File Manager: a process's or module's file, or a window's process); all run through `run_command` or a press, so need `write` too |
 | Refused | `file_exit` (left to a user watching `-mcp-ui:visible`; close stdin to end the session) |
 
 ## Application tools
@@ -62,20 +62,29 @@ charts.
 | `system_processes` | (none) | No | Running processes with optional `filter`, `sort` (`memory`, `name`, `pid`), `limit`, and optional `pid` to list loaded modules/DLLs |
 | `system_network` | (none) | No | Active TCP/UDP sockets with protocol, local/remote address, state, PID and process name, filtered by `filter`, at most `limit` |
 | `system_windows` | (none) | No | Visible top-level windows with title, class, PID, TID, handle, rect and styles (Windows alone; elsewhere `supported` is `false` and the list is empty) |
-| `system_lighting` | (none) | No | Detected compatible USB HID RGB peripherals with current mode, hex color, brightness, speed and supported modes (Windows alone; elsewhere `supported` is `false` and the list is empty) |
-| `system_lighting_set` | `write` | No | Updates mode, hex color (`#RRGGBB`), brightness, speed, direction, `random_color`, `sync_all` or telemetry `reactive_source` (`manual`, `cpu`, `gpu`) on compatible USB HID RGB peripherals |
+| `system_lighting` | (none) | No | Detected RGB devices, status, color and supported modes (Windows alone; elsewhere `supported` is `false` and the list is empty) |
+| `system_lighting_set` | `write` | For LampArray | Updates mode, hex color (`#RRGGBB`), brightness, speed, direction, `random_color`, `sync_all` or telemetry `reactive_source` (`manual`, `cpu`, `gpu`) on supported RGB devices |
 | `system_info` | (none) | No | The About tab's summary as labels and values: computer, OS, architecture, CPU, GPU, RAM, system drive and, on Windows and Linux, user and uptime |
 
 `act`, `press` and `set_text` also return SysMate's `view` state: the active `tab`, structured `performance` readings on
 the Performance tab, `devices` and `reactive_source` on Lighting, `summary` on About, and `filter`, `rows`, `selected`
 and `items` on Processes, Network and Windows.
-Processes and Windows are trees: their `rows` and `items` count and list only the rows in view, leaving out those
-under a closed row, and the text indents each row two spaces a level. `system_windows` lists the top-level windows
+Processes, Network and Windows are trees: their `rows` and `items` count and list only the rows in view, leaving out those
+under a closed row, and the text indents each row two spaces a level. Network groups connections by owner;
+`system_network` returns a flat list of numeric endpoints without requesting DNS lookups. `system_windows` lists the top-level windows
 alone, where the Windows tab also shows their child windows. The Windows tab's finder follows the system's pointer,
 so an agent's press on it does nothing; `system_windows` lists the top-level windows in the tab.
 On Windows, `system_processes` reports and sorts by the whole working set (`working_set_bytes`), where the Processes
 tab shows the private working set. When you pass `pid`, use a positive 32-bit unsigned integer. The result includes
 `modules_available`; `false` means the modules could not be read, rather than a successful empty list.
+
+Windows searches for LampArrays asynchronously; repeat `system_lighting` in the same session if the first call
+doesn't list them yet. Listing devices does not acquire lighting control. To change a LampArray, use a visible
+session (`-mcp-ui:visible`) and let Windows grant the foreground window control. The first write may be pending:
+`updated` counts completed writes, and the device's `status` says whether to check `system_lighting` again.
+For LampArray and [RGB Fusion](monitoring.md#rgb-lighting), the returned color is a starting or last applied color,
+not device readback. The brightness input of 0–8 scales to 0–100, and `static` and `off` are the supported modes.
+When `sync_all` only succeeds on some devices, `updated` counts successful writes and `status` explains individual failures.
 
 ## Example workflows
 

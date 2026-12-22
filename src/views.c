@@ -1,6 +1,6 @@
 /* SysMate by Zac Walker
  *
- * SysMate's window: an app header and a tab strip with an application menu over five pages. Performance is a grid
+ * SysMate's window: an illustrated tab strip with an application menu over six pages. Performance is a grid
  * of six cards, each a value, a line of detail and a chart of the last minute; Processes, Network and Windows are
  * tables bound to the model's rows, with a filter and the page's buttons under them; About is the product's
  * lines and the system's summary table. A question and a message are modal dialogs of their own. */
@@ -8,6 +8,7 @@
 #include "app.h"
 
 #include "libdesktop/sys/log.h"
+#include "libdesktop/sys/resources.h"
 
 #include <inttypes.h>
 #include <math.h>
@@ -22,7 +23,10 @@ enum
 	D_OK,
 	D_CANCEL,
 	BUTTON_WIDTH = 130,
-	FILTER_WIDTH = 220,
+	FILTER_WIDTH = 216,
+	CAPTION_GAP = 8,
+	TITLE_WIDTH = 124,
+	DRAG_WIDTH = 180,
 	CARD_HEADER_GAP = 12
 };
 
@@ -36,10 +40,28 @@ static dd_string cstr(const char* s)
 /* clang-format off */
 static const ui_def main_def[] = {
 	{.kind = UI_COLUMN, .children = 2, .state = (uint32_t)offsetof(sm_main_view, root)},
-	{.kind = UI_ROW, .children = 3, .pad_x = 12, .gap = 8, .align = UI_ALIGN_STRETCH,
-	 .state = (uint32_t)offsetof(sm_main_view, app_header)},
+	{.kind = UI_ROW, .children = 2, .pad_x = 12, .gap = 8, .align = UI_ALIGN_STRETCH,
+	 .state = (uint32_t)offsetof(sm_main_view, app_header), .flags = UI_CAPTION},
 	{.kind = UI_PICTURE, .id = SM_ID_APP_ICON, .width = SM_APP_ICON_SIZE, .height = SM_APP_ICON_SIZE,
 	 .state = (uint32_t)offsetof(sm_main_view, app_icon), .flags = UI_DECORATIVE},
+	{.kind = UI_COLUMN, .children = 2, .grow = 1, .align = UI_ALIGN_STRETCH,
+	 .state = (uint32_t)offsetof(sm_main_view, header_stack)},
+	{.kind = UI_ROW, .children = 4, .height = SM_APP_ICON_SIZE / 2, .gap = CAPTION_GAP,
+	 .state = (uint32_t)offsetof(sm_main_view, caption)},
+	{.kind = UI_LABEL, .id = SM_ID_APP_NAME, .width = TITLE_WIDTH, .pad_x = 10, .text = DD_STR("sys-mate"), .style = UI_TEXT_HEADING,
+	 .state = (uint32_t)offsetof(sm_main_view, app_name)},
+	{.kind = UI_SPACER, .grow = 1},
+	{.kind = UI_BUTTON, .id = SM_ID_MENU, .width = 40, .height = 36, .state = (uint32_t)offsetof(sm_main_view, menu),
+	 .text = DD_STR("Menu"), .icon = SM_ICON_MENU, .style = UI_BUTTON_ICON, .flags = UI_NO_FOCUS | UI_TOOLTIP},
+	{.kind = UI_ROW, .id = SM_ID_WINDOW_BUTTONS, .children = 4, .gap = 4, .align = UI_ALIGN_CENTRE,
+	 .state = (uint32_t)offsetof(sm_main_view, window_buttons)},
+	{.kind = UI_SEPARATOR, .height = 24, .state = (uint32_t)offsetof(sm_main_view, caption_separator)},
+	{.kind = UI_BUTTON, .id = SM_ID_MINIMISE, .width = 40, .height = 36, .state = (uint32_t)offsetof(sm_main_view, minimise),
+	 .icon = SM_ICON_MINIMISE, .command = UI_CMD_MINIMISE, .style = UI_BUTTON_ICON, .flags = UI_NO_FOCUS},
+	{.kind = UI_BUTTON, .id = SM_ID_MAXIMISE, .width = 40, .height = 36, .state = (uint32_t)offsetof(sm_main_view, maximise),
+	 .icon = SM_ICON_MAXIMISE, .restore_icon = SM_ICON_RESTORE, .command = UI_CMD_MAXIMISE, .style = UI_BUTTON_ICON, .flags = UI_NO_FOCUS},
+	{.kind = UI_BUTTON, .id = SM_ID_CAPTION_CLOSE, .width = 40, .height = 36, .state = (uint32_t)offsetof(sm_main_view, caption_close),
+	 .icon = SM_ICON_CLOSE, .command = UI_CMD_CLOSE, .style = UI_BUTTON_ICON, .flags = UI_NO_FOCUS},
 	{.kind = UI_TABS, .id = SM_ID_TABS, .children = 6, .grow = 1, .state = (uint32_t)offsetof(sm_main_view, tabs), .flags = UI_NO_FOCUS},
 	{.kind = UI_LABEL, .id = SM_ID_TAB_PERFORMANCE, .text = DD_STR("Performance")},
 	{.kind = UI_LABEL, .id = SM_ID_TAB_PROCESSES, .text = DD_STR("Processes")},
@@ -47,7 +69,6 @@ static const ui_def main_def[] = {
 	{.kind = UI_LABEL, .id = SM_ID_TAB_WINDOWS, .text = DD_STR("Windows")},
 	{.kind = UI_LABEL, .id = SM_ID_TAB_LIGHTING, .text = DD_STR("Lighting")},
 	{.kind = UI_LABEL, .id = SM_ID_TAB_ABOUT, .text = DD_STR("About")},
-	{.kind = UI_BUTTON, .id = SM_ID_MENU, .width = 44, .state = (uint32_t)offsetof(sm_main_view, menu), .text = DD_STR("...")},
 	{.kind = UI_SWITCH, .id = SM_ID_PAGES, .children = 6, .grow = 1, .state = (uint32_t)offsetof(sm_main_view, pages)},
 
 	/* Performance: three cards across, two down. */
@@ -113,16 +134,16 @@ static const ui_def main_def[] = {
 	{.kind = UI_COLUMN, .children = 3, .grow = 1, .align = UI_ALIGN_STRETCH, .pad = 10, .gap = 4,
 	 .state = (uint32_t)offsetof(sm_main_view, cards[5].box), .flags = UI_PANEL | UI_BORDER},
 	{.kind = UI_ROW, .children = 2, .gap = CARD_HEADER_GAP, .state = (uint32_t)offsetof(sm_main_view, cards[5].head)},
-	{.kind = UI_LABEL, .grow = 1, .align = UI_ALIGN_CENTRE, .state = (uint32_t)offsetof(sm_main_view, cards[5].name), .text = DD_STR("Handles"), .style = UI_TEXT_STRONG},
+	{.kind = UI_LABEL, .grow = 1, .align = UI_ALIGN_CENTRE, .state = (uint32_t)offsetof(sm_main_view, cards[5].name), .text = DD_STR("GPU Temp"), .style = UI_TEXT_STRONG},
 	{.kind = UI_LABEL, .id = SM_ID_CARD_VALUE + 5, .state = (uint32_t)offsetof(sm_main_view, cards[5].value),
 	 .buffer = (uint32_t)offsetof(sm_main_view, cards[5].value_text), .capacity = (uint32_t)sizeof(((sm_card*)0)->value_text), .style = UI_TEXT_HEADING},
 	{.kind = UI_LABEL, .id = SM_ID_CARD_DETAIL + 5, .state = (uint32_t)offsetof(sm_main_view, cards[5].detail),
 	 .buffer = (uint32_t)offsetof(sm_main_view, cards[5].detail_text), .capacity = (uint32_t)sizeof(((sm_card*)0)->detail_text), .style = UI_TEXT_MUTED},
 	{.kind = UI_CHART, .id = SM_ID_CARD_CHART + 5, .grow = 1, .min_height = 60, .state = (uint32_t)offsetof(sm_main_view, cards[5].chart),
-	 .text = DD_STR("Handles"), .style = UI_CHART_AREA, .flags = UI_CHART_HIDE_AXES, .min = 0.0, .max = 100.0},
+	 .text = DD_STR("GPU Temp"), .style = UI_CHART_AREA, .flags = UI_CHART_HIDE_AXES, .min = 0.0, .max = 150.0},
 
 	/* Processes: an optional network notice, the process and module tables, then the filter and buttons. */
-	{.kind = UI_COLUMN, .children = 3, .pad = 8, .gap = 8, .state = (uint32_t)offsetof(sm_main_view, processes_page)},
+	{.kind = UI_COLUMN, .children = 3, .pad = 12, .gap = 8, .state = (uint32_t)offsetof(sm_main_view, processes_page)},
 	{.kind = UI_LABEL, .id = SM_ID_PROCESS_NETWORK_STATUS, .state = (uint32_t)offsetof(sm_main_view, process_network_status.label),
 	 .buffer = (uint32_t)offsetof(sm_main_view, process_network_status.text), .capacity = (uint32_t)sizeof(((sm_empty*)0)->text),
 	 .style = UI_TEXT_MUTED, .flags = UI_HIDDEN | UI_WRAP},
@@ -137,11 +158,11 @@ static const ui_def main_def[] = {
 	{.kind = UI_LABEL, .id = SM_ID_MODULES_EMPTY, .grow = 1, .state = (uint32_t)offsetof(sm_main_view, modules_empty.label),
 	 .buffer = (uint32_t)offsetof(sm_main_view, modules_empty.text), .capacity = (uint32_t)sizeof(((sm_empty*)0)->text),
 	 .style = UI_TEXT_MUTED, .align = UI_JUSTIFY_CENTRE | UI_ALIGN_CENTRE, .flags = UI_HIDDEN | UI_WRAP},
-	{.kind = UI_ROW, .children = 6, .gap = 8, .state = (uint32_t)offsetof(sm_main_view, processes_bar.row)},
+	{.kind = UI_ROW, .children = 2, .gap = 8, .state = (uint32_t)offsetof(sm_main_view, processes_bar.row)},
 	{.kind = UI_EDIT, .id = SM_ID_PROCESSES_FILTER, .width = FILTER_WIDTH, .state = (uint32_t)offsetof(sm_main_view, processes_bar.filter),
 	 .buffer = (uint32_t)offsetof(sm_main_view, processes_bar.filter_text), .capacity = (uint32_t)sizeof(((sm_bar*)0)->filter_text),
 	 .text = DD_STR("Filter"), .style = UI_EDIT_SEARCH},
-	{.kind = UI_SPACER, .grow = 1, .state = (uint32_t)offsetof(sm_main_view, processes_bar.spacer)},
+	{.kind = UI_ROW, .children = 4, .grow = 1, .gap = 8, .align = UI_JUSTIFY_END, .flags = UI_WRAP},
 	{.kind = UI_BUTTON, .id = SM_ID_PROCESSES_REFRESH, .width = BUTTON_WIDTH, .state = (uint32_t)offsetof(sm_main_view, processes_bar.buttons[0]),
 	 .text = DD_STR("Refresh"), .command = SM_CMD_REFRESH, .flags = UI_NO_FOCUS},
 	{.kind = UI_BUTTON, .id = SM_ID_PROCESSES_WINDOW, .width = BUTTON_WIDTH, .state = (uint32_t)offsetof(sm_main_view, processes_bar.buttons[1]),
@@ -153,21 +174,22 @@ static const ui_def main_def[] = {
 	 .text = DD_STR("Kill Process"), .command = SM_CMD_KILL, .flags = UI_NO_FOCUS},
 
 	/* Network: the connections, over the filter and Refresh. */
-	{.kind = UI_COLUMN, .children = 3, .pad = 8, .gap = 8, .state = (uint32_t)offsetof(sm_main_view, network_page)},
+	{.kind = UI_COLUMN, .children = 3, .pad = 12, .gap = 8, .state = (uint32_t)offsetof(sm_main_view, network_page)},
 	{.kind = UI_TABLE, .id = SM_ID_NETWORK, .grow = 1, .state = (uint32_t)offsetof(sm_main_view, network), .text = DD_STR("Connections")},
 	{.kind = UI_LABEL, .id = SM_ID_NETWORK_EMPTY, .grow = 1, .state = (uint32_t)offsetof(sm_main_view, network_empty.label),
 	 .buffer = (uint32_t)offsetof(sm_main_view, network_empty.text), .capacity = (uint32_t)sizeof(((sm_empty*)0)->text),
 	 .style = UI_TEXT_MUTED, .align = UI_JUSTIFY_CENTRE | UI_ALIGN_CENTRE, .flags = UI_HIDDEN | UI_WRAP},
 	{.kind = UI_ROW, .children = 3, .gap = 8, .state = (uint32_t)offsetof(sm_main_view, network_bar.row)},
-	{.kind = UI_EDIT, .id = SM_ID_NETWORK_FILTER, .width = FILTER_WIDTH, .state = (uint32_t)offsetof(sm_main_view, network_bar.filter),
+	{.kind = UI_EDIT, .id = SM_ID_NETWORK_FILTER, .grow = 1, .state = (uint32_t)offsetof(sm_main_view, network_bar.filter),
 	 .buffer = (uint32_t)offsetof(sm_main_view, network_bar.filter_text), .capacity = (uint32_t)sizeof(((sm_bar*)0)->filter_text),
 	 .text = DD_STR("Filter"), .style = UI_EDIT_SEARCH},
-	{.kind = UI_SPACER, .grow = 1, .state = (uint32_t)offsetof(sm_main_view, network_bar.spacer)},
+	{.kind = UI_CHECK, .id = SM_ID_NETWORK_RESOLVE, .state = (uint32_t)offsetof(sm_main_view, network_resolve),
+	 .text = DD_STR("Resolve names")},
 	{.kind = UI_BUTTON, .id = SM_ID_NETWORK_REFRESH, .width = BUTTON_WIDTH, .state = (uint32_t)offsetof(sm_main_view, network_bar.buttons[0]),
 	 .text = DD_STR("Refresh"), .command = SM_CMD_REFRESH, .flags = UI_NO_FOCUS},
 
 	/* Windows: the window tree and the selected window's properties side by side, over the filter and buttons. */
-	{.kind = UI_COLUMN, .children = 2, .pad = 8, .gap = 8, .state = (uint32_t)offsetof(sm_main_view, windows_page)},
+	{.kind = UI_COLUMN, .children = 3, .pad = 12, .gap = 8, .state = (uint32_t)offsetof(sm_main_view, windows_page)},
 	{.kind = UI_ROW, .children = 2, .gap = 8, .grow = 1, .align = UI_ALIGN_STRETCH, .state = (uint32_t)offsetof(sm_main_view, windows_lists)},
 	{.kind = UI_COLUMN, .children = 2, .grow = 1, .state = (uint32_t)offsetof(sm_main_view, windows_box)},
 	{.kind = UI_TABLE, .id = SM_ID_WINDOWS, .grow = 1, .state = (uint32_t)offsetof(sm_main_view, windows), .text = DD_STR("Windows")},
@@ -179,15 +201,17 @@ static const ui_def main_def[] = {
 	{.kind = UI_LABEL, .id = SM_ID_PROPERTIES_EMPTY, .grow = 1, .state = (uint32_t)offsetof(sm_main_view, properties_empty.label),
 	 .buffer = (uint32_t)offsetof(sm_main_view, properties_empty.text), .capacity = (uint32_t)sizeof(((sm_empty*)0)->text),
 	 .style = UI_TEXT_MUTED, .align = UI_JUSTIFY_CENTRE | UI_ALIGN_CENTRE, .flags = UI_HIDDEN | UI_WRAP},
-	{.kind = UI_ROW, .children = 7, .gap = 8, .state = (uint32_t)offsetof(sm_main_view, windows_bar.row)},
+	{.kind = UI_LABEL, .id = SM_ID_WINDOWS_FOUND, .state = (uint32_t)offsetof(sm_main_view, found),
+	 .buffer = (uint32_t)offsetof(sm_main_view, found_text), .capacity = (uint32_t)sizeof(((sm_main_view*)0)->found_text),
+	 .style = UI_TEXT_MUTED, .flags = UI_HIDDEN},
+	{.kind = UI_ROW, .children = 2, .gap = 8, .state = (uint32_t)offsetof(sm_main_view, windows_bar.row)},
+	{.kind = UI_ROW, .children = 2, .width = FILTER_WIDTH, .gap = 8},
 	{.kind = UI_CANVAS, .id = SM_ID_WINDOWS_FINDER, .width = 28, .height = 28, .state = (uint32_t)offsetof(sm_main_view, windows_finder),
 	 .text = DD_STR("Find Window"), .flags = UI_NO_FOCUS | UI_TOOLTIP},
-	{.kind = UI_EDIT, .id = SM_ID_WINDOWS_FILTER, .width = FILTER_WIDTH - 36, .state = (uint32_t)offsetof(sm_main_view, windows_bar.filter),
+	{.kind = UI_EDIT, .id = SM_ID_WINDOWS_FILTER, .grow = 1, .state = (uint32_t)offsetof(sm_main_view, windows_bar.filter),
 	 .buffer = (uint32_t)offsetof(sm_main_view, windows_bar.filter_text), .capacity = (uint32_t)sizeof(((sm_bar*)0)->filter_text),
 	 .text = DD_STR("Filter"), .style = UI_EDIT_SEARCH},
-	{.kind = UI_LABEL, .id = SM_ID_WINDOWS_FOUND, .grow = 1, .state = (uint32_t)offsetof(sm_main_view, found),
-	 .buffer = (uint32_t)offsetof(sm_main_view, found_text), .capacity = (uint32_t)sizeof(((sm_main_view*)0)->found_text),
-	 .style = UI_TEXT_MUTED},
+	{.kind = UI_ROW, .children = 4, .grow = 1, .gap = 8, .align = UI_JUSTIFY_END, .flags = UI_WRAP},
 	{.kind = UI_BUTTON, .id = SM_ID_WINDOWS_REFRESH, .width = BUTTON_WIDTH, .state = (uint32_t)offsetof(sm_main_view, windows_bar.buttons[0]),
 	 .text = DD_STR("Refresh"), .command = SM_CMD_REFRESH, .flags = UI_NO_FOCUS},
 	{.kind = UI_BUTTON, .id = SM_ID_WINDOWS_PROCESS, .width = BUTTON_WIDTH, .state = (uint32_t)offsetof(sm_main_view, windows_bar.buttons[1]),
@@ -198,11 +222,11 @@ static const ui_def main_def[] = {
 	{.kind = UI_BUTTON, .id = SM_ID_WINDOWS_CLOSE, .width = BUTTON_WIDTH, .state = (uint32_t)offsetof(sm_main_view, windows_bar.buttons[3]),
 	 .text = DD_STR("Close Window"), .command = SM_CMD_CLOSE_WINDOW, .flags = UI_NO_FOCUS},
 
-	/* Lighting: detected USB HID RGB peripherals on the left, live studio controls on the right. */
-	{.kind = UI_COLUMN, .children = 2, .pad = 12, .gap = 8, .state = (uint32_t)offsetof(sm_main_view, lighting_page)},
+	/* Lighting: detected devices on the left, studio controls on the right. */
+	{.kind = UI_COLUMN, .children = 1, .pad = 12, .state = (uint32_t)offsetof(sm_main_view, lighting_page)},
 	{.kind = UI_ROW, .children = 2, .grow = 1, .gap = 12, .align = UI_ALIGN_STRETCH,
 	 .state = (uint32_t)offsetof(sm_main_view, lighting_body)},
-	{.kind = UI_COLUMN, .children = 2, .width = 330, .min_width = 240,
+	{.kind = UI_COLUMN, .children = 3, .grow = 1, .gap = 8,
 	 .state = (uint32_t)offsetof(sm_main_view, lighting_list_box)},
 	{.kind = UI_TABLE, .id = SM_ID_LIGHTING_DEVICES, .grow = 1, .state = (uint32_t)offsetof(sm_main_view, lighting_devices),
 	 .text = DD_STR("RGB Lighting Devices")},
@@ -210,7 +234,10 @@ static const ui_def main_def[] = {
 	 .state = (uint32_t)offsetof(sm_main_view, lighting_empty.label),
 	 .buffer = (uint32_t)offsetof(sm_main_view, lighting_empty.text), .capacity = (uint32_t)sizeof(((sm_empty*)0)->text),
 	 .style = UI_TEXT_MUTED, .flags = UI_HIDDEN},
-	{.kind = UI_COLUMN, .children = 10, .grow = 1, .pad = 10, .gap = 5, .align = UI_ALIGN_STRETCH,
+	{.kind = UI_BUTTON, .id = SM_ID_LIGHTING_RESCAN, .width = BUTTON_WIDTH,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_rescan), .text = DD_STR("Rescan"),
+	 .command = SM_CMD_REFRESH, .flags = UI_NO_FOCUS},
+	{.kind = UI_COLUMN, .children = 11, .grow = 1, .pad = 10, .gap = 5, .align = UI_ALIGN_STRETCH,
 	 .state = (uint32_t)offsetof(sm_main_view, lighting_studio), .flags = UI_PANEL | UI_BORDER},
 	{.kind = UI_LABEL, .id = SM_ID_LIGHTING_TITLE, .state = (uint32_t)offsetof(sm_main_view, lighting_title),
 	 .buffer = (uint32_t)offsetof(sm_main_view, lighting_title_text),
@@ -248,7 +275,7 @@ static const ui_def main_def[] = {
 	 .state = (uint32_t)offsetof(sm_main_view, lighting_brightness_value),
 	 .buffer = (uint32_t)offsetof(sm_main_view, lighting_brightness_text),
 	 .capacity = (uint32_t)sizeof(((sm_main_view*)0)->lighting_brightness_text), .style = UI_TEXT_MUTED},
-	{.kind = UI_ROW, .children = 3, .gap = 8, .align = UI_ALIGN_CENTRE,
+	{.kind = UI_ROW, .id = SM_ID_LIGHTING_SPEED_ROW, .children = 3, .gap = 8, .align = UI_ALIGN_CENTRE,
 	 .state = (uint32_t)offsetof(sm_main_view, lighting_speed_row)},
 	{.kind = UI_LABEL, .width = 96, .state = (uint32_t)offsetof(sm_main_view, lighting_speed_label),
 	 .text = DD_STR("Speed"), .style = UI_TEXT_STRONG},
@@ -259,7 +286,7 @@ static const ui_def main_def[] = {
 	 .state = (uint32_t)offsetof(sm_main_view, lighting_speed_value),
 	 .buffer = (uint32_t)offsetof(sm_main_view, lighting_speed_text),
 	 .capacity = (uint32_t)sizeof(((sm_main_view*)0)->lighting_speed_text), .style = UI_TEXT_MUTED},
-	{.kind = UI_ROW, .children = 2, .gap = 16, .align = UI_ALIGN_CENTRE,
+	{.kind = UI_ROW, .id = SM_ID_LIGHTING_FLAGS_ROW, .children = 2, .gap = 16, .align = UI_ALIGN_CENTRE,
 	 .state = (uint32_t)offsetof(sm_main_view, lighting_flags_row)},
 	{.kind = UI_CHECK, .id = SM_ID_LIGHTING_RANDOM, .state = (uint32_t)offsetof(sm_main_view, lighting_random),
 	 .text = DD_STR("Random Colors")},
@@ -277,19 +304,12 @@ static const ui_def main_def[] = {
 	{.kind = UI_LABEL, .id = SM_ID_LIGHTING_STATUS, .state = (uint32_t)offsetof(sm_main_view, lighting_status),
 	 .buffer = (uint32_t)offsetof(sm_main_view, lighting_status_text),
 	 .capacity = (uint32_t)sizeof(((sm_main_view*)0)->lighting_status_text), .style = UI_TEXT_MUTED},
-	{.kind = UI_ROW, .children = 5, .gap = 8, .state = (uint32_t)offsetof(sm_main_view, lighting_bar.row)},
-	{.kind = UI_SPACER, .grow = 1, .state = (uint32_t)offsetof(sm_main_view, lighting_bar.spacer)},
-	{.kind = UI_BUTTON, .id = SM_ID_LIGHTING_RESCAN, .width = BUTTON_WIDTH,
-	 .state = (uint32_t)offsetof(sm_main_view, lighting_bar.buttons[0]), .text = DD_STR("Rescan"),
-	 .command = SM_CMD_REFRESH, .flags = UI_NO_FOCUS},
-	{.kind = UI_BUTTON, .id = SM_ID_LIGHTING_OFF, .width = BUTTON_WIDTH,
-	 .state = (uint32_t)offsetof(sm_main_view, lighting_bar.buttons[1]), .text = DD_STR("Turn Off"),
-	 .command = SM_CMD_LIGHTING_OFF, .flags = UI_NO_FOCUS},
+	{.kind = UI_ROW, .children = 2, .gap = 8, .flags = UI_WRAP, .align = UI_JUSTIFY_END, .state = (uint32_t)offsetof(sm_main_view, lighting_actions)},
 	{.kind = UI_BUTTON, .id = SM_ID_LIGHTING_SYNC, .width = BUTTON_WIDTH,
-	 .state = (uint32_t)offsetof(sm_main_view, lighting_bar.buttons[2]), .text = DD_STR("Sync All"),
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_sync), .text = DD_STR("Apply to All"),
 	 .command = SM_CMD_LIGHTING_SYNC_ALL, .flags = UI_NO_FOCUS},
-	{.kind = UI_BUTTON, .id = SM_ID_LIGHTING_APPLY, .width = BUTTON_WIDTH,
-	 .state = (uint32_t)offsetof(sm_main_view, lighting_bar.buttons[3]), .text = DD_STR("Apply"),
+	{.kind = UI_BUTTON, .id = SM_ID_LIGHTING_APPLY, .width = 116,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_apply), .text = DD_STR("Apply to Device"),
 	 .command = SM_CMD_LIGHTING_APPLY, .flags = UI_NO_FOCUS | UI_PRIMARY},
 
 	/* About: the product's lines, a rule, the summary, and the page's buttons. */
@@ -299,16 +319,17 @@ static const ui_def main_def[] = {
 	 .style = UI_TEXT_MEGA},
 	{.kind = UI_LABEL, .id = SM_ID_ABOUT_VERSION, .state = (uint32_t)offsetof(sm_main_view, about_version),
 	 .text = DD_STR("Version 2.1 - System Information Utility"), .style = UI_TEXT_HEADING},
-	{.kind = UI_LABEL, .id = SM_ID_ABOUT_COPYRIGHT, .state = (uint32_t)offsetof(sm_main_view, about_copyright),
-	 .text = DD_STR("Copyright (C) 2002 Zac Walker"), .style = UI_TEXT_MUTED},
+	{.kind = UI_BUTTON, .id = SM_ID_ABOUT_COPYRIGHT, .state = (uint32_t)offsetof(sm_main_view, about_copyright),
+	 .text = DD_STR("Copyright (C) 2002 Zac Walker"), .style = UI_BUTTON_LINK, .align = UI_ALIGN_START, .command = SM_CMD_AUTHOR},
 	{.kind = UI_SEPARATOR, .state = (uint32_t)offsetof(sm_main_view, about_rule)},
 	{.kind = UI_TABLE, .id = SM_ID_SUMMARY, .grow = 1, .state = (uint32_t)offsetof(sm_main_view, summary), .text = DD_STR("System summary")},
-	{.kind = UI_ROW, .children = 4, .gap = 8, .state = (uint32_t)offsetof(sm_main_view, about_bar.row)},
-	{.kind = UI_SPACER, .grow = 1, .state = (uint32_t)offsetof(sm_main_view, about_bar.spacer)},
+	{.kind = UI_ROW, .children = 4, .gap = 8, .flags = UI_WRAP, .align = UI_JUSTIFY_END, .state = (uint32_t)offsetof(sm_main_view, about_bar.row)},
 	{.kind = UI_BUTTON, .id = SM_ID_ABOUT_REFRESH, .width = BUTTON_WIDTH, .state = (uint32_t)offsetof(sm_main_view, about_bar.buttons[0]),
 	 .text = DD_STR("Refresh"), .command = SM_CMD_REFRESH, .flags = UI_NO_FOCUS},
 	{.kind = UI_BUTTON, .id = SM_ID_ABOUT_COPY, .width = BUTTON_WIDTH, .state = (uint32_t)offsetof(sm_main_view, about_bar.buttons[1]),
 	 .text = DD_STR("Copy to Clipboard"), .command = SM_CMD_COPY_ABOUT, .flags = UI_NO_FOCUS},
+	{.kind = UI_BUTTON, .id = SM_ID_ABOUT_SUPPORT, .width = BUTTON_WIDTH, .state = (uint32_t)offsetof(sm_main_view, about_bar.buttons[3]),
+	 .text = DD_STR("Support"), .command = SM_CMD_SUPPORT, .flags = UI_NO_FOCUS},
 	{.kind = UI_BUTTON, .id = SM_ID_ABOUT_REPORT, .width = BUTTON_WIDTH, .state = (uint32_t)offsetof(sm_main_view, about_bar.buttons[2]),
 	 .text = DD_STR("Report an Issue"), .command = SM_CMD_REPORT_ISSUE, .flags = UI_NO_FOCUS},
 };
@@ -449,8 +470,8 @@ static const ui_field connection_fields[] = {
 	{.use = UI_USE_COLUMN,
      .type = UI_TYPE_STRING,
      .at = (uint32_t)offsetof(sm_row, cells[0]),
-     .text = DD_STR("Protocol"),
-     .width = 70,
+     .text = DD_STR("Process / Protocol"),
+     .width = 180,
      .flags = UI_FIELD_SORT},
 	{.use = UI_USE_COLUMN,
      .type = UI_TYPE_STRING,
@@ -479,9 +500,10 @@ static const ui_field connection_fields[] = {
 	{.use = UI_USE_COLUMN,
      .type = UI_TYPE_STRING,
      .at = (uint32_t)offsetof(sm_row, cells[5]),
-     .text = DD_STR("Process"),
+     .text = DD_STR("Remote Name"),
      .width = 160,
      .flags = UI_FIELD_SORT},
+	{.use = UI_USE_DEPTH, .type = UI_TYPE_U8, .at = (uint32_t)offsetof(sm_row, depth)},
 };
 
 static const ui_field window_fields[] = {
@@ -551,17 +573,16 @@ static const ui_field summary_fields[] = {
 static const ui_field lighting_fields[] = {
 	{.use = UI_USE_KEY, .type = UI_TYPE_U64, .at = (uint32_t)offsetof(sm_row, id)},
 	{.use = UI_USE_STATE, .type = UI_TYPE_U8, .at = (uint32_t)offsetof(sm_row, state)},
-	{.use = UI_USE_COLUMN,
+	{.use = UI_USE_TITLE,
      .type = UI_TYPE_STRING,
      .at = (uint32_t)offsetof(sm_row, cells[0]),
      .text = DD_STR("Device"),
-     .width = 148,
      .flags = UI_FIELD_SORT},
 	{.use = UI_USE_COLUMN,
      .type = UI_TYPE_STRING,
      .at = (uint32_t)offsetof(sm_row, cells[1]),
      .text = DD_STR("Type"),
-     .width = 64,
+     .width = 84,
      .flags = UI_FIELD_SORT},
 	{.use = UI_USE_COLUMN,
      .type = UI_TYPE_STRING,
@@ -573,8 +594,9 @@ static const ui_field lighting_fields[] = {
      .type = UI_TYPE_STRING,
      .at = (uint32_t)offsetof(sm_row, cells[3]),
      .text = DD_STR("Color"),
-     .width = 72,
+     .width = 94,
      .flags = UI_FIELD_SORT},
+	{.use = UI_USE_ICON, .type = UI_TYPE_U32, .at = (uint32_t)offsetof(sm_row, icon)},
 };
 
 static const ui_field lighting_mode_fields[] = {
@@ -623,7 +645,7 @@ static const ui_field chart_fields[SM_CHARTS][2] = {
      {.use = UI_USE_VALUE,
       .type = UI_TYPE_F64,
       .at = (uint32_t)offsetof(sm_chart_record, value),
-      .text = DD_STR("Handles"),
+      .text = DD_STR("GPU Temp"),
       .digits = 1,
       .color = 0xFFDCDC64}},
 };
@@ -899,8 +921,7 @@ void sm_views_sync_lighting(sm_app* a)
 		ui_binding empty_bind;
 		memset(&empty_bind, 0, sizeof empty_bind);
 		(void)ui_set_text(&v->view, SM_ID_LIGHTING_TITLE, cstr("No RGB Device Selected"));
-		(void)ui_set_text(&v->view, SM_ID_LIGHTING_META,
-		                  cstr("Connect a compatible EVision keyboard or Xenta mouse and click Rescan."));
+		(void)ui_set_text(&v->view, SM_ID_LIGHTING_META, cstr("Connect a compatible RGB device and click Rescan."));
 		if (v->lighting_modes_bound != 0)
 		{
 			(void)ui_bind(&v->view, SM_ID_LIGHTING_MODE, empty_bind);
@@ -913,6 +934,8 @@ void sm_views_sync_lighting(sm_app* a)
 		ui_enable(&v->view, SM_ID_LIGHTING_SPEED, false);
 		ui_enable(&v->view, SM_ID_LIGHTING_RANDOM, false);
 		ui_enable(&v->view, SM_ID_LIGHTING_DIRECTION, false);
+		ui_show(&v->view, SM_ID_LIGHTING_SPEED_ROW, false);
+		ui_show(&v->view, SM_ID_LIGHTING_FLAGS_ROW, false);
 		(void)ui_set_text(&v->view, SM_ID_LIGHTING_HEX, cstr(""));
 		(void)ui_set_text(&v->view, SM_ID_LIGHTING_BRIGHTNESS_VALUE, cstr("n/a"));
 		(void)ui_set_text(&v->view, SM_ID_LIGHTING_SPEED_VALUE, cstr("n/a"));
@@ -938,9 +961,8 @@ void sm_views_sync_lighting(sm_app* a)
 		const bool supports_dir = dev->supports_direction && cur != NULL && cur->supports_direction;
 
 		(void)ui_set_text(&v->view, SM_ID_LIGHTING_TITLE, dev->name);
-		n = snprintf(buf, sizeof buf, "%.*s  |  %.*s  |  VID %04X PID %04X", (int)dev->vendor_label.len,
-		             (const char*)dev->vendor_label.p, (int)proto.len, (const char*)proto.p, (unsigned)dev->vendor_id,
-		             (unsigned)dev->product_id);
+		n = snprintf(buf, sizeof buf, "%.*s  |  %.*s", (int)proto.len, (const char*)proto.p, (int)dev->status_text.len,
+		             (const char*)dev->status_text.p);
 		(void)ui_set_text(&v->view, SM_ID_LIGHTING_META,
 		                  dd_string_make((const uint8_t*)buf, n > 0 && (size_t)n < sizeof buf ? (size_t)n : 0));
 
@@ -980,14 +1002,15 @@ void sm_views_sync_lighting(sm_app* a)
 
 		v->lighting_brightness.value = pct;
 		ui_update(&v->view, SM_ID_LIGHTING_BRIGHTNESS);
-		ui_enable(&v->view, SM_ID_LIGHTING_BRIGHTNESS, true);
-		n = snprintf(buf, sizeof buf, "%u / %u", (unsigned)st->brightness, (unsigned)dev->max_brightness);
+		ui_enable(&v->view, SM_ID_LIGHTING_BRIGHTNESS, dev->max_brightness > dev->min_brightness);
+		n = snprintf(buf, sizeof buf, "%.0f%%", pct);
 		(void)ui_set_text(&v->view, SM_ID_LIGHTING_BRIGHTNESS_VALUE,
 		                  dd_string_make((const uint8_t*)buf, n > 0 && (size_t)n < sizeof buf ? (size_t)n : 0));
 
 		v->lighting_speed.value = (double)st->speed;
 		ui_update(&v->view, SM_ID_LIGHTING_SPEED);
 		ui_enable(&v->view, SM_ID_LIGHTING_SPEED, uses_speed);
+		ui_show(&v->view, SM_ID_LIGHTING_SPEED_ROW, dev->max_speed != 0);
 		n = snprintf(buf, sizeof buf, "%u / %u", (unsigned)st->speed, (unsigned)dev->max_speed);
 		(void)ui_set_text(&v->view, SM_ID_LIGHTING_SPEED_VALUE,
 		                  dd_string_make((const uint8_t*)buf, n > 0 && (size_t)n < sizeof buf ? (size_t)n : 0));
@@ -999,6 +1022,7 @@ void sm_views_sync_lighting(sm_app* a)
 		v->lighting_direction.value = st->direction != 0 ? (uint8_t)UI_CHECK_ON : (uint8_t)UI_CHECK_OFF;
 		ui_update(&v->view, SM_ID_LIGHTING_DIRECTION);
 		ui_enable(&v->view, SM_ID_LIGHTING_DIRECTION, supports_dir);
+		ui_show(&v->view, SM_ID_LIGHTING_FLAGS_ROW, dev->supports_random_color || dev->supports_direction);
 
 		ui_update(&v->view, SM_ID_LIGHTING_PALETTE);
 	}
@@ -1090,6 +1114,11 @@ void sm_views_sampled(sm_app* a)
 		b.count = a->history_count;
 		b.stride = (uint32_t)sizeof(sm_chart_record);
 		b.ring_first = a->history_count < SM_HISTORY ? 0 : a->history_first;
+		if (c == SM_CHART_GPU_TEMP && a->sample.gpu_temperature_c == 0.0)
+		{
+			b.count = 0;
+			b.ring_first = 0;
+		}
 		(void)ui_bind(&v->view, SM_ID_CARD_CHART + c, b);
 		(void)ui_set_text(&v->view, SM_ID_CARD_VALUE + c, sm_chart_value(a, (sm_chart)c, true, &a->scratch));
 		(void)ui_set_text(&v->view, SM_ID_CARD_DETAIL + c, sm_chart_detail(a, (sm_chart)c, &a->scratch));
@@ -1162,6 +1191,7 @@ void sm_views_show_tab(sm_app* a)
 		return;
 	}
 	ui_update(&v->view, SM_ID_TABS);
+	ui_update(&v->view, SM_ID_APP_ICON);
 	ui_update(&v->view, SM_ID_PAGES);
 	if (a->tab == SM_TAB_PERFORMANCE)
 	{
@@ -1312,6 +1342,7 @@ void sm_views_ask(sm_app* a, dd_string title, dd_string text)
 static void main_opened(sm_app* a, sm_main_view* v)
 {
 	size_t i;
+	ui_show(&v->view, SM_ID_WINDOW_BUTTONS, (pf_capabilities() & PF_CAP_DRAWN_CAPTION) != 0);
 	/* Windows and Lighting are hidden on platforms that do not support them unless -fixtures is set. */
 	v->tabs.hidden = (sm_shows_windows(a) ? 0u : (1u << SM_TAB_WINDOWS)) |
 	                 (sm_shows_lighting(a) ? 0u : (1u << SM_TAB_LIGHTING));
@@ -1348,6 +1379,7 @@ static void selected(sm_app* a, uint32_t id, const ui_selection* s)
 		if (t != NULL)
 		{
 			(void)sm_table_select(t, key);
+			reveal_selected(a, id);
 			sm_update_commands(a);
 		}
 		break;
@@ -1379,7 +1411,7 @@ static void sorted(sm_app* a, sm_main_view* v, uint32_t id, const ui_sort* s)
 	sm_table* t = table_of(a, id);
 	ui_table_state* state = table_state_of(v, id);
 	if (lv == NULL || t == NULL || state == NULL || s->field < FIRST_CELL_FIELD || s->field >= lv->field_count ||
-	    lv->fields[s->field].use != UI_USE_COLUMN)
+	    (lv->fields[s->field].use != UI_USE_COLUMN && lv->fields[s->field].use != UI_USE_TITLE))
 	{
 		return;
 	}
@@ -1388,7 +1420,7 @@ static void sorted(sm_app* a, sm_main_view* v, uint32_t id, const ui_sort* s)
 	                            ? true
 	                            : s->descending != 0;
 	sm_table_sort(t, lv->filtered != 0 ? sm_filter_of(a, lv->tab) : dd_string_make(NULL, 0), column, !descending);
-	state->sort = s->field + 1;
+	state->sorted_by = lv->fields[s->field].at + 1u;
 	state->descending = (uint8_t)descending;
 	bind_list(a, id);
 	ui_update(&v->view, id);
@@ -1441,28 +1473,42 @@ static bool copy_focused_row(sm_app* a, sm_main_view* v)
 
 static uint32_t picture(sm_app* a, ui_reply* reply)
 {
-	if (a->icon_texture.generation == 0)
+	static const dd_string names[SM_TAB_COUNT] = {[SM_TAB_PERFORMANCE] = DD_STR("sys-mate.png"),
+	                                              [SM_TAB_PROCESSES] = DD_STR("processes.png"),
+	                                              [SM_TAB_NETWORK] = DD_STR("network.png"),
+	                                              [SM_TAB_WINDOWS] = DD_STR("windows.png"),
+	                                              [SM_TAB_LIGHTING] = DD_STR("lighting.png"),
+	                                              [SM_TAB_ABOUT] = DD_STR("about.png")};
+	const sm_tab tab = a->tab;
+	draw_texture_ref* texture = &a->tab_texture[tab];
+	ld_size* size = &a->tab_image_size[tab];
+	if (texture->generation == 0 && size->width == 0)
 	{
 		dd_pack pack = dd_pack_alloc(a->alloc);
 		const dd_arena_mark mark = dd_arena_save(&a->scratch);
 		const pf_image_block* image = NULL;
-		if (pf_image_app_icon(&pack, &a->scratch, &image) == DD_OK && image != NULL)
+		const dd_view_u8 data = sys_resource_bytes(names[tab]);
+		if (pf_image_load_memory(data, NULL, &pack, &a->scratch, &image) == DD_OK && image != NULL)
 		{
-			if (pf_image_success(image) &&
-			    draw_textures_put(pf_textures(), pf_image_view(image), &a->icon_texture) == DD_OK)
+			if (pf_image_success(image) && draw_textures_put(pf_textures(), pf_image_view(image), texture) == DD_OK)
 			{
-				a->icon_size.width = (int32_t)image->width;
-				a->icon_size.height = (int32_t)image->height;
+				size->width = (int32_t)image->width;
+				size->height = (int32_t)image->height;
 			}
 			dd_block_free(&image->header, a->alloc);
 		}
 		dd_arena_restore(&a->scratch, mark);
+		if (texture->generation == 0)
+		{
+			size->width = -1; /* Don't retry a failed resource on every paint. */
+			sys_log_write(pf_log(), SYS_LOG_MESSAGE, cstr("Cannot load tab artwork"), names[tab]);
+		}
 	}
-	if (a->icon_texture.generation == 0)
+	if (texture->generation == 0)
 	{
 		return UI_DEFAULT;
 	}
-	ui_reply_picture(reply, a->icon_texture, a->icon_size);
+	ui_reply_picture(reply, *texture, *size);
 	return UI_ANSWERED;
 }
 
@@ -1472,11 +1518,15 @@ static void main_closed(sm_app* a)
 	sm_finder_stop();
 	a->main_view.finding = false;
 	a->main_view.found_id = 0;
-	if (a->icon_texture.generation != 0)
+	for (size_t i = 0; i < SM_TAB_COUNT; ++i)
 	{
-		draw_textures_remove(pf_textures(), a->icon_texture);
-		memset(&a->icon_texture, 0, sizeof a->icon_texture);
+		if (a->tab_texture[i].generation != 0)
+		{
+			draw_textures_remove(pf_textures(), a->tab_texture[i]);
+		}
 	}
+	memset(a->tab_texture, 0, sizeof a->tab_texture);
+	memset(a->tab_image_size, 0, sizeof a->tab_image_size);
 }
 
 /* ---- The window finder ------------------------------------------------------------------------------------------- */
@@ -1529,6 +1579,7 @@ static void finder_track(sm_main_view* v)
 		}
 	}
 	(void)ui_set_text(&v->view, SM_ID_WINDOWS_FOUND, dd_string_make((const uint8_t*)line, len));
+	ui_show(&v->view, SM_ID_WINDOWS_FOUND, len != 0);
 }
 
 static void finder_end(sm_main_view* v)
@@ -1537,6 +1588,7 @@ static void finder_end(sm_main_view* v)
 	v->finding = false;
 	v->found_id = 0;
 	(void)ui_set_text(&v->view, SM_ID_WINDOWS_FOUND, dd_string_make(NULL, 0));
+	ui_show(&v->view, SM_ID_WINDOWS_FOUND, false);
 	ui_update(&v->view, SM_ID_WINDOWS_FINDER);
 }
 
@@ -1649,11 +1701,11 @@ static void palette_paint(const sm_app* a, const ui_paint_event* p)
 static uint32_t palette_pointer(sm_app* a, const sm_main_view* v, const ui_input* in)
 {
 	const ld_rectf b = v->lighting_palette.control.bounds;
+	const sm_row* selected = sm_table_selected_row(&a->lighting);
 	size_t count = 0;
 	const sm_rgb_color* palette = sm_lighting_palette(&count);
 	size_t i;
-	if (in->kind != UI_IN_POINTER_DOWN || in->button != UI_POINTER_LEFT || !a->lighting_has_draft ||
-	    sm_table_selected_row(&a->lighting) == NULL)
+	if (in->kind != UI_IN_POINTER_DOWN || in->button != UI_POINTER_LEFT || !a->lighting_has_draft || selected == NULL)
 	{
 		return UI_DEFAULT;
 	}
@@ -1682,6 +1734,11 @@ static uint32_t main_heard(void* ctx, ui_view* view, const ui_event* e, ui_reply
 	switch (e->type)
 	{
 	case UI_EV_OPENED: main_opened(a, v); return UI_DONE;
+	case UI_EV_RESIZED:
+		/* The caption buttons are optional on platforms with a native title bar. */
+		ui_show(view, SM_ID_APP_NAME,
+		        v->menu.control.bounds.x - v->caption.control.bounds.x >= TITLE_WIDTH + DRAG_WIDTH + 2 * CAPTION_GAP);
+		return UI_DONE;
 	case UI_EV_CLOSED: main_closed(a); return UI_DONE;
 	case UI_EV_PRESS:
 		if (e->id == SM_ID_MENU)
@@ -1741,6 +1798,13 @@ static uint32_t main_heard(void* ctx, ui_view* view, const ui_event* e, ui_reply
 		}
 		return UI_DEFAULT;
 	case UI_EV_TOGGLE:
+		if (e->id == SM_ID_NETWORK_RESOLVE)
+		{
+			sm_resolve_names(a, e->in.value != 0);
+			v->network_resolve.value = a->dns.enabled ? UI_CHECK_ON : UI_CHECK_OFF;
+			ui_update(&v->view, SM_ID_NETWORK_RESOLVE);
+			return UI_DONE;
+		}
 		if (e->id == SM_ID_LIGHTING_RANDOM && a->lighting_has_draft)
 		{
 			a->lighting_draft.random_color = e->in.value != 0;
