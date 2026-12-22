@@ -131,7 +131,7 @@ static dd_status act(uint32_t view, uint32_t id, uint32_t kind, uint64_t key, do
 
 static dd_status select_tab(sm_app* a, sm_tab tab)
 {
-	return act(a->main_view.view.index, SM_ID_TABS, UI_DO_SELECT, 0, (double)(SM_ID_TAB_PERFORMANCE + (uint32_t)tab),
+	return act(a->main_view.view.index, SM_ID_TABS, UI_DO_SELECT, 0, (double)sm_tab_control(tab),
 	           dd_string_make(NULL, 0));
 }
 
@@ -214,6 +214,42 @@ static bool sample_advanced(sm_app* a, const void* ctx)
 {
 	const uint64_t* before = ctx;
 	return a->samples > *before;
+}
+
+/* Clicks the lighting palette's swatch index with the pointer, as a person does: the swatch's centre worked out as
+   views.c lays the canvas out - a 12-dip preview bar and a 6-dip gap, then 8 x 2 swatches 5 dips apart - in the
+   window's pixels. False where the palette has not been laid out. */
+static bool click_swatch(dd_test* t, sm_app* a, size_t index)
+{
+	pf_window_info info = {0};
+	uint64_t frames = 0;
+	if (pf_window_get(SM_WINDOW, &info) == DD_OK)
+	{
+		frames = info.frames;
+	}
+	(void)pump_until(frame_drawn, &frames);
+	if (!DD_EXPECT_OK(t, pf_window_get(SM_WINDOW, &info)))
+	{
+		return false;
+	}
+	{
+		const ld_rectf b = a->main_view.lighting_palette.control.bounds;
+		const float gap = 5.0f;
+		const float grid_y = 18.0f;
+		const float cell_w = (b.width - gap * 7.0f) / 8.0f;
+		const float cell_h = (b.height - grid_y - gap) / 2.0f;
+		const float col = (float)(index % 8);
+		const float row = (float)(index / 8);
+		const float x = b.x + col * (cell_w + gap) + cell_w * 0.5f;
+		const float y = b.y + grid_y + row * (cell_h + gap) + cell_h * 0.5f;
+		const double scale = info.scale > 0.0f ? (double)info.scale : 1.0;
+		if (b.width <= 0.0f || b.height <= 0.0f || cell_w <= 0.0f || cell_h <= 0.0f)
+		{
+			return false;
+		}
+		click((int32_t)((double)x * scale), (int32_t)((double)y * scale));
+	}
+	return true;
 }
 
 /* ---- Cases ------------------------------------------------------------------------------------------------------- */
@@ -1196,6 +1232,9 @@ static void test_lighting_tab_and_sync(dd_test* t)
 		const uint32_t view = a->main_view.view.index;
 		dd_pack pack = dd_pack_alloc(t->alloc);
 		const ui_snapshot* snap = NULL;
+		size_t palette_count = 0;
+		const sm_rgb_color* palette = sm_lighting_palette(&palette_count);
+		const sm_row* keyboard;
 		DD_EXPECT(t, pump_until(frame_drawn, NULL));
 
 		DD_EXPECT_OK(t, select_tab(a, SM_TAB_LIGHTING));
@@ -1206,14 +1245,28 @@ static void test_lighting_tab_and_sync(dd_test* t)
 
 		if (DD_EXPECT_OK(t, ui_window_snapshot(w, &pack, &snap)) && snap != NULL)
 		{
-			const ui_snapshot_node* palette = find_node(snap, view, SM_ID_LIGHTING_PALETTE);
+			const ui_snapshot_node* palette_node = find_node(snap, view, SM_ID_LIGHTING_PALETTE);
 			const ui_snapshot_node* mode = find_node(snap, view, SM_ID_LIGHTING_MODE);
 			const ui_snapshot_node* color = find_node(snap, view, SM_ID_LIGHTING_COLOR);
 			const ui_snapshot_node* hex = find_node(snap, view, SM_ID_LIGHTING_HEX);
 			const ui_snapshot_node* reactive = find_node(snap, view, SM_ID_LIGHTING_REACTIVE);
-			DD_EXPECT(t, palette != NULL && palette->width > 0 && palette->height > 0);
+			DD_EXPECT(t, palette_node != NULL && palette_node->width > 0 && palette_node->height > 0);
 			DD_EXPECT(t, mode != NULL && color != NULL && hex != NULL && reactive != NULL);
 			dd_block_free(&snap->block, t->alloc);
+		}
+
+		/* A real pointer click on a quick-pick swatch applies its colour to the selected device at once. */
+		DD_EXPECT(t, palette_count == SM_LIGHTING_PALETTE_COUNT);
+		if (DD_EXPECT(t, click_swatch(t, a, 10)))
+		{
+			keyboard = sm_table_selected_row(&a->lighting);
+			if (DD_EXPECT(t, keyboard != NULL))
+			{
+				DD_EXPECT_EQ_U64(t, palette[10].r, keyboard->data.lighting.state.color.r);
+				DD_EXPECT_EQ_U64(t, palette[10].g, keyboard->data.lighting.state.color.g);
+				DD_EXPECT_EQ_U64(t, palette[10].b, keyboard->data.lighting.state.color.b);
+				DD_EXPECT_EQ_U64(t, palette[10].r, a->lighting_draft.color.r);
+			}
 		}
 
 		/* Typing a hex color updates the draft and Sync All propagates across both fixture devices. */
@@ -1236,6 +1289,25 @@ static void test_lighting_tab_and_sync(dd_test* t)
 		DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_LIGHTING_OFF, 0, UI_VIA_TEST));
 		DD_EXPECT_EQ_U64(t, SM_EVISION_MODE_OFF, sm_table_selected_row(&a->lighting)->data.lighting.state.mode);
 		DD_EXPECT_EQ_U64(t, 0, sm_table_selected_row(&a->lighting)->data.lighting.state.brightness);
+
+		/* Picking a swatch on a device that is off lights it again: Static, at full brightness. */
+		if (DD_EXPECT(t, click_swatch(t, a, 0)))
+		{
+			keyboard = sm_table_selected_row(&a->lighting);
+			if (DD_EXPECT(t, keyboard != NULL))
+			{
+				DD_EXPECT_EQ_U64(t, SM_EVISION_MODE_STATIC, keyboard->data.lighting.state.mode);
+				DD_EXPECT_EQ_U64(t, keyboard->data.lighting.max_brightness, keyboard->data.lighting.state.brightness);
+				DD_EXPECT_EQ_U64(t, palette[0].r, keyboard->data.lighting.state.color.r);
+			}
+		}
+
+		/* Choosing a mode away from Off restores brightness, so Apply lights the keyboard again. */
+		DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_LIGHTING_OFF, 0, UI_VIA_TEST));
+		sm_lighting_set_draft_mode(a, SM_EVISION_MODE_BREATHING);
+		DD_EXPECT_OK(t, ui_command_run(w, SM_CMD_LIGHTING_APPLY, 0, UI_VIA_TEST));
+		DD_EXPECT_EQ_U64(t, SM_EVISION_MODE_BREATHING, sm_table_selected_row(&a->lighting)->data.lighting.state.mode);
+		DD_EXPECT(t, sm_table_selected_row(&a->lighting)->data.lighting.state.brightness > 0);
 
 		DD_EXPECT_EQ_I64(t, 0, end(t));
 	}
