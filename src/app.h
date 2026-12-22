@@ -104,7 +104,6 @@ enum
 	SM_ID_TAB_PROCESSES,
 	SM_ID_TAB_NETWORK,
 	SM_ID_TAB_WINDOWS,
-	SM_ID_TAB_LIGHTING,
 	SM_ID_TAB_ABOUT,
 	SM_ID_PAGES,
 	SM_ID_CARD_VALUE, /* + the chart: each card's value, detail and chart */
@@ -144,7 +143,8 @@ enum
 	SM_ID_ABOUT_COPY,
 	SM_ID_ABOUT_REPORT,
 	SM_ID_MENU,
-	/* Lighting */
+	/* Lighting: appended after the upstream controls so their snapshot IDs stay unchanged. */
+	SM_ID_TAB_LIGHTING,
 	SM_ID_LIGHTING_DEVICES,
 	SM_ID_LIGHTING_EMPTY,
 	SM_ID_LIGHTING_TITLE,
@@ -293,6 +293,7 @@ typedef struct sm_main_view
 	ui_label_state lighting_status;
 	char lighting_status_text[SM_TEXT_BYTES];
 	sm_lighting_mode_info lighting_modes[24];
+	uint32_t lighting_modes_bound; /* the protocol the mode dropdown lists + 1; 0: none */
 	sm_bar lighting_bar;
 	/* About */
 	ui_box_state about_page;
@@ -450,6 +451,10 @@ void sm_select_window(sm_app* a, uint64_t id);
 void sm_select_lighting(sm_app* a, uint64_t id);
 void sm_lighting_set_reactive(sm_app* a, sm_reactive_source source);
 void sm_lighting_apply_selected(sm_app* a);
+/* A quick-pick swatch: the colour applied to the selected device at once, an Off or colourless mode made Static. */
+void sm_lighting_pick_color(sm_app* a, sm_rgb_color color);
+/* A mode chosen for the draft; leaving Off with no brightness restores the device's full brightness. */
+void sm_lighting_set_draft_mode(sm_app* a, uint8_t mode);
 void sm_lighting_sync_all(sm_app* a);
 void sm_lighting_turn_off(sm_app* a);
 /* Applies state to device (fixture-safe in -fixtures mode); returns null on success or literal error string. */
@@ -509,6 +514,8 @@ void sm_views_sync_lighting(sm_app* a);
 void sm_views_sampled(sm_app* a);
 /* The tab strip and pages to a->tab. */
 void sm_views_show_tab(sm_app* a);
+/* A tab's control in the strip: what tabs.selected holds and a tab's select names. */
+uint32_t sm_tab_control(sm_tab tab);
 /* The summary's list, bound again after the summary was made again. */
 void sm_views_rebind_summary(sm_app* a);
 /* The filter of the tab shown takes the keyboard. */

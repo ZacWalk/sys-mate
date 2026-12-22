@@ -717,7 +717,7 @@ sm_lighting_state sm_lighting_map_synced(const sm_lighting_device* source, const
 		else
 		{
 			result.mode = SM_XENTA_MODE_OFF;
-			result.brightness = target->min_brightness > 1 ? target->min_brightness : 1;
+			result.brightness = target->min_brightness > 1 ? target->min_brightness : (uint8_t)1;
 		}
 		return result;
 	}
@@ -843,8 +843,8 @@ void sm_evision_encode_config(const sm_lighting_state* state, uint8_t out[SM_EVI
 	out[0] = is_off ? (uint8_t)SM_EVISION_MODE_STATIC : state->mode;
 	out[1] = is_off ? 0 : clamp_u8(state->brightness, 0, 5);
 	out[2] = (uint8_t)(5 - ui_speed); /* EVision speed: 0 = fastest, 5 = slowest */
-	out[3] = state->direction != 0 ? 1 : 0;
-	out[4] = state->random_color ? 1 : 0;
+	out[3] = (uint8_t)(state->direction != 0 ? 1 : 0);
+	out[4] = (uint8_t)(state->random_color ? 1 : 0);
 	out[5] = state->color.r;
 	out[6] = state->color.g;
 	out[7] = state->color.b;
@@ -868,7 +868,7 @@ sm_lighting_state sm_evision_decode_config(const uint8_t* config_bytes, const si
 	wire_speed = clamp_u8(config_bytes[2], 0, 5);
 	ui_speed = 5 - (int)wire_speed;
 	state.speed = (uint8_t)(ui_speed < 1 ? 1 : ui_speed > 5 ? 5 : ui_speed);
-	state.direction = config_bytes[3] != 0 ? 1 : 0;
+	state.direction = (uint8_t)(config_bytes[3] != 0 ? 1 : 0);
 	state.random_color = config_bytes[4] != 0;
 	state.color = (sm_rgb_color){config_bytes[5], config_bytes[6], config_bytes[7], 0};
 	return state;

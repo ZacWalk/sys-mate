@@ -857,6 +857,9 @@ dd_status sm_lighting_read(const sm_app* a, dd_arena* arena, sm_lighting_slice* 
 	return sm_lighting_snapshot(arena, out);
 }
 
+static sm_row* mutable_lighting_row(sm_table* t, uint64_t id);
+static void update_lighting_row_cells(dd_arena* arena, sm_row* row);
+
 const char* sm_lighting_apply_device(sm_app* a, sm_lighting_device* device, const sm_lighting_state* state)
 {
 	if (device == NULL || state == NULL)
@@ -865,8 +868,16 @@ const char* sm_lighting_apply_device(sm_app* a, sm_lighting_device* device, cons
 	}
 	if (a->fixtures)
 	{
+		/* Fixtures never touch hardware; a device the agent read afresh keeps its state in the table's row too. */
+		sm_row* row = mutable_lighting_row(&a->lighting, sm_identity(device->id));
 		device->state = *state;
 		device->status_text = cstr("Applied (fixture)");
+		if (row != NULL && &row->data.lighting != device)
+		{
+			row->data.lighting.state = *state;
+			row->data.lighting.status_text = cstr("Applied (fixture)");
+			update_lighting_row_cells(&a->lighting.arena, row);
+		}
 		return NULL;
 	}
 	return sm_lighting_apply(device, state);
@@ -1063,17 +1074,73 @@ void sm_lighting_turn_off(sm_app* a)
 	{
 		return;
 	}
+	if (!a->lighting_has_draft)
+	{
+		a->lighting_draft = row->data.lighting.state;
+		a->lighting_has_draft = true;
+	}
 	if (row->data.lighting.protocol == SM_LIGHTING_EVISION_V1)
 	{
+		/* EVision has no Off mode of its own: Off is Static at brightness 0. */
 		a->lighting_draft.mode = SM_EVISION_MODE_OFF;
 		a->lighting_draft.brightness = 0;
 	}
 	else
 	{
+		/* Xenta's Off is a mode: its brightness is kept, so turning a mode back on restores it. */
 		a->lighting_draft.mode = SM_XENTA_MODE_OFF;
-		a->lighting_draft.brightness = row->data.lighting.min_brightness > 1 ? row->data.lighting.min_brightness : 1;
 	}
-	a->lighting_has_draft = true;
+	sm_lighting_apply_selected(a);
+}
+
+/* The brightness a device lights at once it leaves Off: what it had, or its full brightness where that was none. */
+static void restore_brightness(sm_app* a, const sm_lighting_device* dev)
+{
+	const uint8_t min_on = dev->min_brightness > 1 ? dev->min_brightness : (uint8_t)1;
+	if (a->lighting_draft.brightness < min_on)
+	{
+		a->lighting_draft.brightness = dev->max_brightness;
+	}
+}
+
+static bool is_off_mode(const sm_lighting_device* dev, uint8_t mode)
+{
+	return dev->protocol == SM_LIGHTING_EVISION_V1 ? mode == SM_EVISION_MODE_OFF : mode == SM_XENTA_MODE_OFF;
+}
+
+void sm_lighting_set_draft_mode(sm_app* a, uint8_t mode)
+{
+	const sm_row* row = sm_table_selected_row(&a->lighting);
+	if (row == NULL || !a->lighting_has_draft)
+	{
+		return;
+	}
+	a->lighting_draft.mode = mode;
+	if (!is_off_mode(&row->data.lighting, mode))
+	{
+		restore_brightness(a, &row->data.lighting);
+	}
+	sm_views_sync_lighting(a);
+}
+
+void sm_lighting_pick_color(sm_app* a, sm_rgb_color color)
+{
+	const sm_row* row = sm_table_selected_row(&a->lighting);
+	const sm_lighting_mode_info* mode;
+	if (row == NULL || !a->lighting_has_draft)
+	{
+		return;
+	}
+	a->lighting_draft.color = color;
+	a->lighting_draft.random_color = false;
+	mode = sm_lighting_find_mode_code(row->data.lighting.protocol, a->lighting_draft.mode);
+	/* A colour picked on a device that is off, or in a mode that ignores colour, would change nothing visible. */
+	if (mode == NULL || !mode->uses_color || is_off_mode(&row->data.lighting, a->lighting_draft.mode))
+	{
+		a->lighting_draft.mode = row->data.lighting.protocol == SM_LIGHTING_EVISION_V1 ? (uint8_t)SM_EVISION_MODE_STATIC
+		                                                                              : (uint8_t)SM_XENTA_MODE_STATIC;
+	}
+	restore_brightness(a, &row->data.lighting);
 	sm_lighting_apply_selected(a);
 }
 
