@@ -9,6 +9,7 @@ int main(int argc, char** argv)
 	static const dd_test_suite* const suites[] = {
 		&sm_model_suite,
 		&sm_monitoring_suite,
+		&sm_lighting_suite,
 		&sm_ui_suite,
 	};
 	return dd_test_main(argc, argv, suites, sizeof suites / sizeof suites[0]);

@@ -2,6 +2,7 @@
 
 #include "libdesktop/sys/launch.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -351,4 +352,623 @@ const char* sm_open_issue(void)
 		return "The requested action could not be started.";
 	}
 	return NULL;
+}
+
+/* ---- Peripheral RGB lighting codecs and helpers ------------------------------------------------------------------ */
+
+/* clang-format off */
+static const sm_lighting_mode_info evision_modes[] = {
+	{SM_EVISION_MODE_STATIC + 1,           SM_EVISION_MODE_STATIC,           true,  false, false, false, DD_STR("static"),           DD_STR("Static")},
+	{SM_EVISION_MODE_BREATHING + 1,        SM_EVISION_MODE_BREATHING,        true,  true,  true,  false, DD_STR("breathing"),        DD_STR("Breathing")},
+	{SM_EVISION_MODE_SPECTRUM + 1,         SM_EVISION_MODE_SPECTRUM,         false, true,  false, false, DD_STR("spectrum"),         DD_STR("Spectrum Cycle")},
+	{SM_EVISION_MODE_WAVE_LONG + 1,        SM_EVISION_MODE_WAVE_LONG,        true,  true,  true,  true,  DD_STR("wave"),             DD_STR("Color Wave")},
+	{SM_EVISION_MODE_WAVE_SHORT + 1,       SM_EVISION_MODE_WAVE_SHORT,       true,  true,  true,  true,  DD_STR("wave_short"),       DD_STR("Wave Short")},
+	{SM_EVISION_MODE_COLOR_WHEEL + 1,      SM_EVISION_MODE_COLOR_WHEEL,      true,  true,  true,  true,  DD_STR("wheel"),            DD_STR("Color Wheel")},
+	{SM_EVISION_MODE_REACTIVE + 1,         SM_EVISION_MODE_REACTIVE,         true,  true,  true,  false, DD_STR("reactive"),         DD_STR("Reactive")},
+	{SM_EVISION_MODE_RIPPLE + 1,           SM_EVISION_MODE_RIPPLE,           true,  true,  true,  false, DD_STR("ripple"),           DD_STR("Ripple")},
+	{SM_EVISION_MODE_REACTIVE_LINE + 1,    SM_EVISION_MODE_REACTIVE_LINE,    true,  true,  true,  false, DD_STR("reactive_line"),    DD_STR("Reactive Line")},
+	{SM_EVISION_MODE_STARLIGHT + 1,        SM_EVISION_MODE_STARLIGHT,        true,  true,  true,  false, DD_STR("starlight"),        DD_STR("Starlight")},
+	{SM_EVISION_MODE_BLOOMING + 1,         SM_EVISION_MODE_BLOOMING,         false, true,  false, false, DD_STR("blooming"),         DD_STR("Blooming")},
+	{SM_EVISION_MODE_RAINBOW_VERTICAL + 1, SM_EVISION_MODE_RAINBOW_VERTICAL, false, true,  false, true,  DD_STR("rainbow_vertical"), DD_STR("Rainbow Vertical")},
+	{SM_EVISION_MODE_HURRICANE + 1,        SM_EVISION_MODE_HURRICANE,        true,  true,  true,  false, DD_STR("hurricane"),        DD_STR("Hurricane")},
+	{SM_EVISION_MODE_ACCUMULATE + 1,       SM_EVISION_MODE_ACCUMULATE,       true,  true,  true,  false, DD_STR("accumulate"),       DD_STR("Accumulate")},
+	{SM_EVISION_MODE_DIGITAL_RAIN + 1,     SM_EVISION_MODE_DIGITAL_RAIN,     true,  true,  true,  false, DD_STR("digital_rain"),     DD_STR("Digital Rain")},
+	{SM_EVISION_MODE_VISOR + 1,            SM_EVISION_MODE_VISOR,            true,  true,  true,  false, DD_STR("visor"),            DD_STR("Visor")},
+	{SM_EVISION_MODE_SURMOUNT + 1,         SM_EVISION_MODE_SURMOUNT,         false, true,  false, false, DD_STR("surmount"),         DD_STR("Surmount")},
+	{SM_EVISION_MODE_RAINBOW_CIRCLE + 1,   SM_EVISION_MODE_RAINBOW_CIRCLE,   false, true,  false, true,  DD_STR("rainbow_circle"),   DD_STR("Rainbow Circle")},
+	{SM_EVISION_MODE_CUSTOM + 1,           SM_EVISION_MODE_CUSTOM,           true,  false, false, false, DD_STR("custom"),           DD_STR("Custom Fill")},
+	{SM_EVISION_MODE_OFF + 1,              SM_EVISION_MODE_OFF,              false, false, false, false, DD_STR("off"),              DD_STR("Off")},
+};
+
+static const sm_lighting_mode_info xenta_modes[] = {
+	{SM_XENTA_MODE_STATIC + 1,        SM_XENTA_MODE_STATIC,        true,  false, false, false, DD_STR("static"),        DD_STR("Static")},
+	{SM_XENTA_MODE_BREATHING + 1,     SM_XENTA_MODE_BREATHING,     true,  true,  false, false, DD_STR("breathing"),     DD_STR("Breathing")},
+	{SM_XENTA_MODE_NEON + 1,          SM_XENTA_MODE_NEON,          false, true,  false, false, DD_STR("neon"),          DD_STR("Neon")},
+	{SM_XENTA_MODE_COLOR_CYCLE + 1,   SM_XENTA_MODE_COLOR_CYCLE,   false, true,  false, false, DD_STR("color_cycle"),   DD_STR("Color Cycle")},
+	{SM_XENTA_MODE_STATIC_DPI + 1,    SM_XENTA_MODE_STATIC_DPI,    false, false, false, false, DD_STR("static_dpi"),    DD_STR("Static DPI")},
+	{SM_XENTA_MODE_BREATHING_DPI + 1, SM_XENTA_MODE_BREATHING_DPI, false, true,  false, false, DD_STR("breathing_dpi"), DD_STR("Breathing DPI")},
+	{SM_XENTA_MODE_OFF + 1,           SM_XENTA_MODE_OFF,           false, false, false, false, DD_STR("off"),           DD_STR("Off")},
+};
+
+static const sm_rgb_color lighting_palette[SM_LIGHTING_PALETTE_COUNT] = {
+	{255, 32,  48,  0}, /* Crimson Red */
+	{255, 96,  0,   0}, /* Vivid Orange */
+	{255, 180, 0,   0}, /* Amber Gold */
+	{255, 240, 48,  0}, /* Bright Yellow */
+	{128, 255, 0,   0}, /* Lime */
+	{0,   216, 104, 0}, /* Emerald */
+	{0,   224, 184, 0}, /* Mint */
+	{0,   204, 255, 0}, /* Cyan */
+	{0,   140, 255, 0}, /* Sky Blue */
+	{32,  80,  255, 0}, /* Cobalt Blue */
+	{112, 48,  255, 0}, /* Indigo */
+	{180, 0,   255, 0}, /* Electric Purple */
+	{255, 0,   200, 0}, /* Magenta */
+	{255, 72,  144, 0}, /* Hot Pink */
+	{255, 232, 200, 0}, /* Warm White */
+	{245, 248, 255, 0}, /* Cool White */
+};
+/* clang-format on */
+
+static uint8_t clamp_u8(const uint8_t value, const uint8_t lo, const uint8_t hi)
+{
+	return value < lo ? lo : value > hi ? hi : value;
+}
+
+static double clamp_f64(const double value, const double lo, const double hi)
+{
+	return value < lo ? lo : value > hi ? hi : value;
+}
+
+static int lighting_hex_digit(const uint8_t ch)
+{
+	if (ch >= '0' && ch <= '9')
+	{
+		return (int)(ch - '0');
+	}
+	if (ch >= 'a' && ch <= 'f')
+	{
+		return (int)(ch - 'a') + 10;
+	}
+	if (ch >= 'A' && ch <= 'F')
+	{
+		return (int)(ch - 'A') + 10;
+	}
+	return -1;
+}
+
+static uint8_t channel_byte(const double value)
+{
+	const long rounded = lround(value * 255.0);
+	return (uint8_t)(rounded < 0 ? 0 : rounded > 255 ? 255 : rounded);
+}
+
+size_t sm_rgb_format_hex(const sm_rgb_color color, char out[8])
+{
+	const int n = snprintf(out, 8, "#%02X%02X%02X", (unsigned)color.r, (unsigned)color.g, (unsigned)color.b);
+	return n > 0 && n < 8 ? (size_t)n : 0;
+}
+
+bool sm_rgb_parse_hex(dd_string text, sm_rgb_color* out)
+{
+	size_t start = 0;
+	size_t end = text.len;
+	int digits[6];
+	size_t i;
+	while (start < end && (text.p[start] == ' ' || text.p[start] == '\t'))
+	{
+		++start;
+	}
+	while (end > start && (text.p[end - 1] == ' ' || text.p[end - 1] == '\t'))
+	{
+		--end;
+	}
+	if (start < end && text.p[start] == '#')
+	{
+		++start;
+	}
+	if (end - start != 6)
+	{
+		return false;
+	}
+	for (i = 0; i < 6; ++i)
+	{
+		digits[i] = lighting_hex_digit(text.p[start + i]);
+		if (digits[i] < 0)
+		{
+			return false;
+		}
+	}
+	out->r = (uint8_t)((digits[0] << 4) | digits[1]);
+	out->g = (uint8_t)((digits[2] << 4) | digits[3]);
+	out->b = (uint8_t)((digits[4] << 4) | digits[5]);
+	out->reserved = 0;
+	return true;
+}
+
+sm_rgb_color sm_hsv_to_rgb(double hue_degrees, const double saturation, const double value)
+{
+	const double s = clamp_f64(saturation, 0.0, 1.0);
+	const double v = clamp_f64(value, 0.0, 1.0);
+	double r = 0.0;
+	double g = 0.0;
+	double b = 0.0;
+	double c;
+	double sector;
+	double x;
+	double m;
+	hue_degrees = fmod(hue_degrees, 360.0);
+	if (hue_degrees < 0.0)
+	{
+		hue_degrees += 360.0;
+	}
+	c = v * s;
+	sector = hue_degrees / 60.0;
+	x = c * (1.0 - fabs(fmod(sector, 2.0) - 1.0));
+	m = v - c;
+	if (sector < 1.0)
+	{
+		r = c;
+		g = x;
+	}
+	else if (sector < 2.0)
+	{
+		r = x;
+		g = c;
+	}
+	else if (sector < 3.0)
+	{
+		g = c;
+		b = x;
+	}
+	else if (sector < 4.0)
+	{
+		g = x;
+		b = c;
+	}
+	else if (sector < 5.0)
+	{
+		r = x;
+		b = c;
+	}
+	else
+	{
+		r = c;
+		b = x;
+	}
+	return (sm_rgb_color){channel_byte(r + m), channel_byte(g + m), channel_byte(b + m), 0};
+}
+
+void sm_rgb_to_hsv(const sm_rgb_color color, double* hue_degrees, double* saturation, double* value)
+{
+	const double r = (double)color.r / 255.0;
+	const double g = (double)color.g / 255.0;
+	const double b = (double)color.b / 255.0;
+	const double hi = r > g ? (r > b ? r : b) : (g > b ? g : b);
+	const double lo = r < g ? (r < b ? r : b) : (g < b ? g : b);
+	const double delta = hi - lo;
+	double h = 0.0;
+	*value = hi;
+	*saturation = hi > 0.0 ? delta / hi : 0.0;
+	if (delta <= 1e-6)
+	{
+		*hue_degrees = 0.0;
+		return;
+	}
+	if (hi == r)
+	{
+		h = 60.0 * fmod((g - b) / delta, 6.0);
+	}
+	else if (hi == g)
+	{
+		h = 60.0 * (((b - r) / delta) + 2.0);
+	}
+	else
+	{
+		h = 60.0 * (((r - g) / delta) + 4.0);
+	}
+	if (h < 0.0)
+	{
+		h += 360.0;
+	}
+	*hue_degrees = h;
+}
+
+dd_string sm_lighting_kind_label(const sm_lighting_kind kind)
+{
+	switch (kind)
+	{
+	case SM_LIGHTING_KEYBOARD: return dd_string_cstr("Keyboard");
+	case SM_LIGHTING_MOUSE: return dd_string_cstr("Mouse");
+	}
+	return dd_string_cstr("Peripheral");
+}
+
+dd_string sm_lighting_protocol_label(const sm_lighting_protocol protocol)
+{
+	switch (protocol)
+	{
+	case SM_LIGHTING_EVISION_V1: return dd_string_cstr("EVision HID");
+	case SM_LIGHTING_XENTA_1D57: return dd_string_cstr("Xenta 1D57 HID");
+	}
+	return dd_string_cstr("HID");
+}
+
+dd_string sm_reactive_source_label(const sm_reactive_source source)
+{
+	switch (source)
+	{
+	case SM_REACTIVE_MANUAL: return dd_string_cstr("Manual");
+	case SM_REACTIVE_CPU_LOAD: return dd_string_cstr("CPU Load");
+	case SM_REACTIVE_GPU_LOAD: return dd_string_cstr("GPU Load");
+	}
+	return dd_string_cstr("Manual");
+}
+
+const sm_lighting_mode_info* sm_lighting_modes(const sm_lighting_protocol protocol, size_t* count)
+{
+	switch (protocol)
+	{
+	case SM_LIGHTING_EVISION_V1:
+		if (count != NULL)
+		{
+			*count = sizeof evision_modes / sizeof evision_modes[0];
+		}
+		return evision_modes;
+	case SM_LIGHTING_XENTA_1D57:
+		if (count != NULL)
+		{
+			*count = sizeof xenta_modes / sizeof xenta_modes[0];
+		}
+		return xenta_modes;
+	}
+	if (count != NULL)
+	{
+		*count = 0;
+	}
+	return NULL;
+}
+
+const sm_lighting_mode_info* sm_lighting_find_mode_code(const sm_lighting_protocol protocol, const uint8_t code)
+{
+	size_t count = 0;
+	const sm_lighting_mode_info* modes = sm_lighting_modes(protocol, &count);
+	size_t i;
+	for (i = 0; i < count; ++i)
+	{
+		if (modes[i].code == code)
+		{
+			return &modes[i];
+		}
+	}
+	return NULL;
+}
+
+const sm_lighting_mode_info* sm_lighting_find_mode_id(const sm_lighting_protocol protocol, const dd_string id)
+{
+	size_t count = 0;
+	const sm_lighting_mode_info* modes = sm_lighting_modes(protocol, &count);
+	size_t i;
+	for (i = 0; i < count; ++i)
+	{
+		if (sm_compare_folded(modes[i].id, id) == 0 || sm_compare_folded(modes[i].label, id) == 0)
+		{
+			return &modes[i];
+		}
+	}
+	return NULL;
+}
+
+dd_string sm_lighting_mode_label(const sm_lighting_protocol protocol, const uint8_t code)
+{
+	const sm_lighting_mode_info* info = sm_lighting_find_mode_code(protocol, code);
+	return info != NULL ? info->label : dd_string_cstr("Unknown");
+}
+
+const sm_rgb_color* sm_lighting_palette(size_t* count)
+{
+	if (count != NULL)
+	{
+		*count = SM_LIGHTING_PALETTE_COUNT;
+	}
+	return lighting_palette;
+}
+
+sm_lighting_state sm_lighting_map_synced(const sm_lighting_device* source, const sm_lighting_state* source_state,
+                                         const sm_lighting_device* target)
+{
+	sm_lighting_state result = target->state;
+	const double source_max = source->max_brightness > 0 ? (double)source->max_brightness : 1.0;
+	const double ratio = clamp_f64((double)source_state->brightness / source_max, 0.0, 1.0);
+	const bool source_is_off =
+	    (source->protocol == SM_LIGHTING_EVISION_V1 &&
+	     (source_state->mode == SM_EVISION_MODE_OFF || source_state->brightness == 0)) ||
+	    (source->protocol == SM_LIGHTING_XENTA_1D57 && source_state->mode == SM_XENTA_MODE_OFF);
+	long scaled;
+
+	result.color = source_state->color;
+	result.speed = clamp_u8(source_state->speed, target->min_speed, target->max_speed);
+	result.direction = source_state->direction;
+	result.random_color = source_state->random_color;
+
+	if (source->protocol == target->protocol)
+	{
+		result.mode = source_state->mode;
+		scaled = lround(ratio * (double)target->max_brightness);
+		if (scaled < (long)target->min_brightness)
+		{
+			scaled = (long)target->min_brightness;
+		}
+		if (scaled > (long)target->max_brightness)
+		{
+			scaled = (long)target->max_brightness;
+		}
+		result.brightness = (uint8_t)scaled;
+		return result;
+	}
+
+	if (source_is_off)
+	{
+		if (target->protocol == SM_LIGHTING_EVISION_V1)
+		{
+			result.mode = SM_EVISION_MODE_OFF;
+			result.brightness = 0;
+		}
+		else
+		{
+			result.mode = SM_XENTA_MODE_OFF;
+			result.brightness = target->min_brightness > 1 ? target->min_brightness : 1;
+		}
+		return result;
+	}
+
+	{
+		const long min_on = target->min_brightness > 1 ? (long)target->min_brightness : 1;
+		scaled = lround(ratio * (double)target->max_brightness);
+		if (scaled < min_on)
+		{
+			scaled = min_on;
+		}
+		if (scaled > (long)target->max_brightness)
+		{
+			scaled = (long)target->max_brightness;
+		}
+		result.brightness = (uint8_t)scaled;
+	}
+
+	if (target->protocol == SM_LIGHTING_XENTA_1D57)
+	{
+		switch (source_state->mode)
+		{
+		case SM_EVISION_MODE_STATIC:
+		case SM_EVISION_MODE_CUSTOM:
+		case SM_EVISION_MODE_REACTIVE:
+		case SM_EVISION_MODE_RIPPLE:
+		case SM_EVISION_MODE_REACTIVE_LINE: result.mode = SM_XENTA_MODE_STATIC; break;
+		case SM_EVISION_MODE_BREATHING:
+		case SM_EVISION_MODE_STARLIGHT: result.mode = SM_XENTA_MODE_BREATHING; break;
+		case SM_EVISION_MODE_SPECTRUM:
+		case SM_EVISION_MODE_BLOOMING: result.mode = SM_XENTA_MODE_COLOR_CYCLE; break;
+		default: result.mode = SM_XENTA_MODE_NEON; break;
+		}
+	}
+	else
+	{
+		switch (source_state->mode)
+		{
+		case SM_XENTA_MODE_STATIC:
+		case SM_XENTA_MODE_STATIC_DPI: result.mode = SM_EVISION_MODE_STATIC; break;
+		case SM_XENTA_MODE_BREATHING:
+		case SM_XENTA_MODE_BREATHING_DPI: result.mode = SM_EVISION_MODE_BREATHING; break;
+		case SM_XENTA_MODE_COLOR_CYCLE: result.mode = SM_EVISION_MODE_SPECTRUM; break;
+		default: result.mode = SM_EVISION_MODE_WAVE_LONG; break;
+		}
+	}
+	return result;
+}
+
+int sm_lighting_load_band(const double percent, const int previous_band)
+{
+	static const double thresholds[3] = {30.0, 60.0, 82.0};
+	static const double hysteresis = 3.0;
+	const double clamped = clamp_f64(percent, 0.0, 100.0);
+	int band;
+	if (previous_band < 0 || previous_band > 3)
+	{
+		if (clamped < thresholds[0])
+		{
+			return 0;
+		}
+		if (clamped < thresholds[1])
+		{
+			return 1;
+		}
+		if (clamped < thresholds[2])
+		{
+			return 2;
+		}
+		return 3;
+	}
+	band = previous_band;
+	while (band < 3 && clamped >= thresholds[band] + hysteresis)
+	{
+		++band;
+	}
+	while (band > 0 && clamped < thresholds[band - 1] - hysteresis)
+	{
+		--band;
+	}
+	return band;
+}
+
+sm_rgb_color sm_lighting_load_color(const int band)
+{
+	switch (band < 0 ? 0 : band > 3 ? 3 : band)
+	{
+	case 0: return (sm_rgb_color){0, 216, 150, 0};  /* Idle / low load: cool cyan-green */
+	case 1: return (sm_rgb_color){0, 150, 255, 0};  /* Moderate load: electric blue */
+	case 2: return (sm_rgb_color){255, 150, 0, 0};  /* High load: warm amber */
+	default: return (sm_rgb_color){255, 32, 64, 0}; /* Peak load: crimson red */
+	}
+}
+
+void sm_evision_build_packet(const uint8_t command, const uint16_t offset, const uint8_t length, const uint8_t* payload,
+                             const size_t payload_len, uint8_t out[SM_EVISION_PACKET_SIZE])
+{
+	size_t copy_count = payload_len < (SM_EVISION_PACKET_SIZE - 8) ? payload_len : (SM_EVISION_PACKET_SIZE - 8);
+	uint16_t sum = 0;
+	size_t i;
+	memset(out, 0, SM_EVISION_PACKET_SIZE);
+	out[0] = 0x04;
+	out[3] = command;
+	out[4] = length;
+	out[5] = (uint8_t)(offset & 0xFFu);
+	out[6] = (uint8_t)((offset >> 8) & 0xFFu);
+	if (payload != NULL && copy_count != 0)
+	{
+		memcpy(out + 8, payload, copy_count);
+	}
+	for (i = 3; i < SM_EVISION_PACKET_SIZE; ++i)
+	{
+		sum = (uint16_t)(sum + out[i]);
+	}
+	out[1] = (uint8_t)(sum & 0xFFu);
+	out[2] = (uint8_t)((sum >> 8) & 0xFFu);
+}
+
+void sm_evision_encode_config(const sm_lighting_state* state, uint8_t out[SM_EVISION_CONFIG_SIZE])
+{
+	const bool is_off = state->mode == SM_EVISION_MODE_OFF || state->brightness == 0;
+	const uint8_t ui_speed = clamp_u8(state->speed, 1, 5);
+	out[0] = is_off ? (uint8_t)SM_EVISION_MODE_STATIC : state->mode;
+	out[1] = is_off ? 0 : clamp_u8(state->brightness, 0, 5);
+	out[2] = (uint8_t)(5 - ui_speed); /* EVision speed: 0 = fastest, 5 = slowest */
+	out[3] = state->direction != 0 ? 1 : 0;
+	out[4] = state->random_color ? 1 : 0;
+	out[5] = state->color.r;
+	out[6] = state->color.g;
+	out[7] = state->color.b;
+}
+
+sm_lighting_state sm_evision_decode_config(const uint8_t* config_bytes, const size_t len)
+{
+	sm_lighting_state state;
+	uint8_t wire_speed;
+	int ui_speed;
+	memset(&state, 0, sizeof state);
+	state.color = (sm_rgb_color){0, 180, 255, 0};
+	state.brightness = 5;
+	state.speed = 3;
+	if (config_bytes == NULL || len < SM_EVISION_CONFIG_SIZE)
+	{
+		return state;
+	}
+	state.brightness = clamp_u8(config_bytes[1], 0, 5);
+	state.mode = state.brightness == 0 ? (uint8_t)SM_EVISION_MODE_OFF : config_bytes[0];
+	wire_speed = clamp_u8(config_bytes[2], 0, 5);
+	ui_speed = 5 - (int)wire_speed;
+	state.speed = (uint8_t)(ui_speed < 1 ? 1 : ui_speed > 5 ? 5 : ui_speed);
+	state.direction = config_bytes[3] != 0 ? 1 : 0;
+	state.random_color = config_bytes[4] != 0;
+	state.color = (sm_rgb_color){config_bytes[5], config_bytes[6], config_bytes[7], 0};
+	return state;
+}
+
+void sm_evision_build_custom_fill_packet(const sm_rgb_color color, const size_t chunk_index,
+                                         uint8_t out[SM_EVISION_PACKET_SIZE])
+{
+	uint8_t chunk[SM_EVISION_CUSTOM_CHUNK_SIZE];
+	const size_t offset = chunk_index * SM_EVISION_CUSTOM_CHUNK_SIZE;
+	size_t i;
+	for (i = 0; i < SM_EVISION_CUSTOM_CHUNK_SIZE; i += 3)
+	{
+		chunk[i + 0] = color.r;
+		chunk[i + 1] = color.g;
+		chunk[i + 2] = color.b;
+	}
+	sm_evision_build_packet(0x11, (uint16_t)offset, (uint8_t)SM_EVISION_CUSTOM_CHUNK_SIZE, chunk, sizeof chunk, out);
+}
+
+void sm_xenta_build_read_grant(const uint8_t report_id, const uint8_t declared_length,
+                               uint8_t out[SM_XENTA_GRANT_REPORT_SIZE])
+{
+	memset(out, 0, SM_XENTA_GRANT_REPORT_SIZE);
+	out[0] = 0xA0;
+	out[1] = report_id;
+	out[2] = declared_length;
+	out[4] = 0x01;
+}
+
+void sm_xenta_build_lighting_report(const sm_lighting_state* state, const uint8_t* base_report, const size_t base_len,
+                                    const bool high_nibble_mode, uint8_t out[SM_XENTA_LIGHT_REPORT_SIZE])
+{
+	const uint8_t mode_code = clamp_u8(state->mode, 0, 6);
+	const uint8_t speed_val = clamp_u8(state->speed, 1, 5);
+	const uint8_t bright_val = clamp_u8(state->brightness, 1, 8);
+	uint16_t sum = 0;
+	size_t i;
+
+	memset(out, 0, SM_XENTA_LIGHT_REPORT_SIZE);
+	/* Safe defaults matching factory timers when no base read was supplied. */
+	out[0] = 0x05;
+	out[1] = (uint8_t)SM_XENTA_LIGHT_REPORT_SIZE;
+	out[2] = 0x01;
+	out[4] = 0x03;
+	out[5] = 0x08;
+	out[9] = 0x05;
+	out[10] = 0x04;
+
+	if (base_report != NULL && base_len >= 11 && base_report[0] == 0x05)
+	{
+		memcpy(out, base_report, 11);
+		out[1] = (uint8_t)SM_XENTA_LIGHT_REPORT_SIZE;
+	}
+
+	out[3] = high_nibble_mode ? (uint8_t)((mode_code << 4) & 0xF0u) : (uint8_t)(mode_code & 0x0Fu);
+	/* Preserve deep-sleep nibbles in the upper halves of bytes 4 and 5. */
+	out[4] = (uint8_t)((out[4] & 0xF0u) | (speed_val & 0x0Fu));
+	out[5] = (uint8_t)((out[5] & 0xF0u) | (bright_val & 0x0Fu));
+	out[6] = state->color.r;
+	out[7] = state->color.g;
+	out[8] = state->color.b;
+
+	for (i = 3; i <= 10; ++i)
+	{
+		sum = (uint16_t)(sum + out[i]);
+	}
+	out[11] = (uint8_t)((sum >> 8) & 0xFFu);
+	out[12] = (uint8_t)(sum & 0xFFu);
+	out[13] = 0;
+	out[14] = 0;
+}
+
+bool sm_xenta_decode_lighting_report(const uint8_t* report, const size_t len, const bool high_nibble_mode,
+                                     sm_lighting_state* out)
+{
+	uint8_t raw_mode;
+	uint8_t decoded_mode;
+	if (report == NULL || len < 11 || report[0] != 0x05)
+	{
+		return false;
+	}
+	raw_mode = report[3];
+	if (high_nibble_mode)
+	{
+		decoded_mode = (uint8_t)((raw_mode >> 4) & 0x0Fu);
+	}
+	else if (raw_mode > 0x0Fu && (raw_mode & 0x0Fu) == 0)
+	{
+		decoded_mode = (uint8_t)((raw_mode >> 4) & 0x0Fu);
+	}
+	else
+	{
+		decoded_mode = (uint8_t)(raw_mode & 0x0Fu);
+	}
+	out->mode = decoded_mode <= 6 ? decoded_mode : (uint8_t)SM_XENTA_MODE_STATIC;
+	out->speed = clamp_u8((uint8_t)(report[4] & 0x0Fu), 1, 5);
+	out->brightness = clamp_u8((uint8_t)(report[5] & 0x0Fu), 1, 8);
+	out->color = (sm_rgb_color){report[6], report[7], report[8], 0};
+	out->direction = 0;
+	out->random_color = false;
+	return true;
 }

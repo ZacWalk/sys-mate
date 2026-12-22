@@ -10,6 +10,7 @@
 #include "libdesktop/sys/log.h"
 
 #include <inttypes.h>
+#include <math.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
@@ -39,14 +40,15 @@ static const ui_def main_def[] = {
 	 .state = (uint32_t)offsetof(sm_main_view, app_header)},
 	{.kind = UI_PICTURE, .id = SM_ID_APP_ICON, .width = SM_APP_ICON_SIZE, .height = SM_APP_ICON_SIZE,
 	 .state = (uint32_t)offsetof(sm_main_view, app_icon), .flags = UI_DECORATIVE},
-	{.kind = UI_TABS, .id = SM_ID_TABS, .children = 5, .grow = 1, .state = (uint32_t)offsetof(sm_main_view, tabs), .flags = UI_NO_FOCUS},
+	{.kind = UI_TABS, .id = SM_ID_TABS, .children = 6, .grow = 1, .state = (uint32_t)offsetof(sm_main_view, tabs), .flags = UI_NO_FOCUS},
 	{.kind = UI_LABEL, .id = SM_ID_TAB_PERFORMANCE, .text = DD_STR("Performance")},
 	{.kind = UI_LABEL, .id = SM_ID_TAB_PROCESSES, .text = DD_STR("Processes")},
 	{.kind = UI_LABEL, .id = SM_ID_TAB_NETWORK, .text = DD_STR("Network")},
 	{.kind = UI_LABEL, .id = SM_ID_TAB_WINDOWS, .text = DD_STR("Windows")},
+	{.kind = UI_LABEL, .id = SM_ID_TAB_LIGHTING, .text = DD_STR("Lighting")},
 	{.kind = UI_LABEL, .id = SM_ID_TAB_ABOUT, .text = DD_STR("About")},
 	{.kind = UI_BUTTON, .id = SM_ID_MENU, .width = 44, .state = (uint32_t)offsetof(sm_main_view, menu), .text = DD_STR("...")},
-	{.kind = UI_SWITCH, .id = SM_ID_PAGES, .children = 5, .grow = 1, .state = (uint32_t)offsetof(sm_main_view, pages)},
+	{.kind = UI_SWITCH, .id = SM_ID_PAGES, .children = 6, .grow = 1, .state = (uint32_t)offsetof(sm_main_view, pages)},
 
 	/* Performance: three cards across, two down. */
 	{.kind = UI_COLUMN, .children = 2, .pad = 12, .gap = 12, .state = (uint32_t)offsetof(sm_main_view, performance)},
@@ -195,6 +197,100 @@ static const ui_def main_def[] = {
 	 .command = SM_CMD_SHOW, .flags = UI_NO_FOCUS},
 	{.kind = UI_BUTTON, .id = SM_ID_WINDOWS_CLOSE, .width = BUTTON_WIDTH, .state = (uint32_t)offsetof(sm_main_view, windows_bar.buttons[3]),
 	 .text = DD_STR("Close Window"), .command = SM_CMD_CLOSE_WINDOW, .flags = UI_NO_FOCUS},
+
+	/* Lighting: detected USB HID RGB peripherals on the left, live studio controls on the right. */
+	{.kind = UI_COLUMN, .children = 2, .pad = 12, .gap = 8, .state = (uint32_t)offsetof(sm_main_view, lighting_page)},
+	{.kind = UI_ROW, .children = 2, .grow = 1, .gap = 12, .align = UI_ALIGN_STRETCH,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_body)},
+	{.kind = UI_COLUMN, .children = 2, .width = 330, .min_width = 240,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_list_box)},
+	{.kind = UI_TABLE, .id = SM_ID_LIGHTING_DEVICES, .grow = 1, .state = (uint32_t)offsetof(sm_main_view, lighting_devices),
+	 .text = DD_STR("RGB Lighting Devices")},
+	{.kind = UI_LABEL, .id = SM_ID_LIGHTING_EMPTY, .grow = 1, .align = UI_ALIGN_CENTRE | UI_JUSTIFY_CENTRE,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_empty.label),
+	 .buffer = (uint32_t)offsetof(sm_main_view, lighting_empty.text), .capacity = (uint32_t)sizeof(((sm_empty*)0)->text),
+	 .style = UI_TEXT_MUTED, .flags = UI_HIDDEN},
+	{.kind = UI_COLUMN, .children = 10, .grow = 1, .pad = 10, .gap = 5, .align = UI_ALIGN_STRETCH,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_studio), .flags = UI_PANEL | UI_BORDER},
+	{.kind = UI_LABEL, .id = SM_ID_LIGHTING_TITLE, .state = (uint32_t)offsetof(sm_main_view, lighting_title),
+	 .buffer = (uint32_t)offsetof(sm_main_view, lighting_title_text),
+	 .capacity = (uint32_t)sizeof(((sm_main_view*)0)->lighting_title_text), .style = UI_TEXT_HEADING},
+	{.kind = UI_LABEL, .id = SM_ID_LIGHTING_META, .state = (uint32_t)offsetof(sm_main_view, lighting_meta),
+	 .buffer = (uint32_t)offsetof(sm_main_view, lighting_meta_text),
+	 .capacity = (uint32_t)sizeof(((sm_main_view*)0)->lighting_meta_text), .style = UI_TEXT_MUTED},
+	{.kind = UI_CANVAS, .id = SM_ID_LIGHTING_PALETTE, .height = 60,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_palette), .text = DD_STR("Quick Color Palette"),
+	 .flags = UI_NO_FOCUS},
+	{.kind = UI_ROW, .children = 2, .gap = 8, .align = UI_ALIGN_CENTRE,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_mode_row)},
+	{.kind = UI_LABEL, .width = 96, .state = (uint32_t)offsetof(sm_main_view, lighting_mode_label),
+	 .text = DD_STR("Effect Mode"), .style = UI_TEXT_STRONG},
+	{.kind = UI_DROPDOWN, .id = SM_ID_LIGHTING_MODE, .grow = 1,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_mode), .text = DD_STR("Effect Mode")},
+	{.kind = UI_ROW, .children = 3, .gap = 8, .align = UI_ALIGN_CENTRE,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_color_row)},
+	{.kind = UI_LABEL, .width = 96, .state = (uint32_t)offsetof(sm_main_view, lighting_color_label),
+	 .text = DD_STR("Color"), .style = UI_TEXT_STRONG},
+	{.kind = UI_COLOR, .id = SM_ID_LIGHTING_COLOR, .width = 140,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_color), .text = DD_STR("Color Picker")},
+	{.kind = UI_EDIT, .id = SM_ID_LIGHTING_HEX, .width = 104,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_hex),
+	 .buffer = (uint32_t)offsetof(sm_main_view, lighting_hex_text),
+	 .capacity = (uint32_t)sizeof(((sm_main_view*)0)->lighting_hex_text), .text = DD_STR("#00B4FF")},
+	{.kind = UI_ROW, .children = 3, .gap = 8, .align = UI_ALIGN_CENTRE,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_brightness_row)},
+	{.kind = UI_LABEL, .width = 96, .state = (uint32_t)offsetof(sm_main_view, lighting_brightness_label),
+	 .text = DD_STR("Brightness"), .style = UI_TEXT_STRONG},
+	{.kind = UI_SLIDER, .id = SM_ID_LIGHTING_BRIGHTNESS, .grow = 1,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_brightness), .text = DD_STR("Brightness"),
+	 .min = 0.0, .max = 100.0, .step = 1.0},
+	{.kind = UI_LABEL, .id = SM_ID_LIGHTING_BRIGHTNESS_VALUE, .width = 64,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_brightness_value),
+	 .buffer = (uint32_t)offsetof(sm_main_view, lighting_brightness_text),
+	 .capacity = (uint32_t)sizeof(((sm_main_view*)0)->lighting_brightness_text), .style = UI_TEXT_MUTED},
+	{.kind = UI_ROW, .children = 3, .gap = 8, .align = UI_ALIGN_CENTRE,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_speed_row)},
+	{.kind = UI_LABEL, .width = 96, .state = (uint32_t)offsetof(sm_main_view, lighting_speed_label),
+	 .text = DD_STR("Speed"), .style = UI_TEXT_STRONG},
+	{.kind = UI_SLIDER, .id = SM_ID_LIGHTING_SPEED, .grow = 1,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_speed), .text = DD_STR("Speed"),
+	 .min = 1.0, .max = 5.0, .step = 1.0},
+	{.kind = UI_LABEL, .id = SM_ID_LIGHTING_SPEED_VALUE, .width = 64,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_speed_value),
+	 .buffer = (uint32_t)offsetof(sm_main_view, lighting_speed_text),
+	 .capacity = (uint32_t)sizeof(((sm_main_view*)0)->lighting_speed_text), .style = UI_TEXT_MUTED},
+	{.kind = UI_ROW, .children = 2, .gap = 16, .align = UI_ALIGN_CENTRE,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_flags_row)},
+	{.kind = UI_CHECK, .id = SM_ID_LIGHTING_RANDOM, .state = (uint32_t)offsetof(sm_main_view, lighting_random),
+	 .text = DD_STR("Random Colors")},
+	{.kind = UI_CHECK, .id = SM_ID_LIGHTING_DIRECTION, .state = (uint32_t)offsetof(sm_main_view, lighting_direction),
+	 .text = DD_STR("Reverse Direction")},
+	{.kind = UI_ROW, .children = 2, .gap = 8, .align = UI_ALIGN_CENTRE,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_reactive_row)},
+	{.kind = UI_LABEL, .width = 96, .state = (uint32_t)offsetof(sm_main_view, lighting_reactive_label),
+	 .text = DD_STR("Telemetry Sync"), .style = UI_TEXT_STRONG},
+	{.kind = UI_DROPDOWN, .id = SM_ID_LIGHTING_REACTIVE, .children = 3, .grow = 1,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_reactive), .text = DD_STR("Telemetry Sync")},
+	{.kind = UI_LABEL, .id = SM_ID_LIGHTING_REACTIVE_MANUAL, .text = DD_STR("Manual")},
+	{.kind = UI_LABEL, .id = SM_ID_LIGHTING_REACTIVE_CPU, .text = DD_STR("CPU Load")},
+	{.kind = UI_LABEL, .id = SM_ID_LIGHTING_REACTIVE_GPU, .text = DD_STR("GPU Load")},
+	{.kind = UI_LABEL, .id = SM_ID_LIGHTING_STATUS, .state = (uint32_t)offsetof(sm_main_view, lighting_status),
+	 .buffer = (uint32_t)offsetof(sm_main_view, lighting_status_text),
+	 .capacity = (uint32_t)sizeof(((sm_main_view*)0)->lighting_status_text), .style = UI_TEXT_MUTED},
+	{.kind = UI_ROW, .children = 5, .gap = 8, .state = (uint32_t)offsetof(sm_main_view, lighting_bar.row)},
+	{.kind = UI_SPACER, .grow = 1, .state = (uint32_t)offsetof(sm_main_view, lighting_bar.spacer)},
+	{.kind = UI_BUTTON, .id = SM_ID_LIGHTING_RESCAN, .width = BUTTON_WIDTH,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_bar.buttons[0]), .text = DD_STR("Rescan"),
+	 .command = SM_CMD_REFRESH, .flags = UI_NO_FOCUS},
+	{.kind = UI_BUTTON, .id = SM_ID_LIGHTING_OFF, .width = BUTTON_WIDTH,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_bar.buttons[1]), .text = DD_STR("Turn Off"),
+	 .command = SM_CMD_LIGHTING_OFF, .flags = UI_NO_FOCUS},
+	{.kind = UI_BUTTON, .id = SM_ID_LIGHTING_SYNC, .width = BUTTON_WIDTH,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_bar.buttons[2]), .text = DD_STR("Sync All"),
+	 .command = SM_CMD_LIGHTING_SYNC_ALL, .flags = UI_NO_FOCUS},
+	{.kind = UI_BUTTON, .id = SM_ID_LIGHTING_APPLY, .width = BUTTON_WIDTH,
+	 .state = (uint32_t)offsetof(sm_main_view, lighting_bar.buttons[3]), .text = DD_STR("Apply"),
+	 .command = SM_CMD_LIGHTING_APPLY, .flags = UI_NO_FOCUS | UI_PRIMARY},
 
 	/* About: the product's lines, a rule, the summary, and the page's buttons. */
 	{.kind = UI_COLUMN, .children = 4, .pad = 28, .gap = 12, .state = (uint32_t)offsetof(sm_main_view, about_page)},
@@ -452,6 +548,40 @@ static const ui_field summary_fields[] = {
      .flags = UI_FIELD_SORT},
 };
 
+static const ui_field lighting_fields[] = {
+	{.use = UI_USE_KEY, .type = UI_TYPE_U64, .at = (uint32_t)offsetof(sm_row, id)},
+	{.use = UI_USE_STATE, .type = UI_TYPE_U8, .at = (uint32_t)offsetof(sm_row, state)},
+	{.use = UI_USE_COLUMN,
+     .type = UI_TYPE_STRING,
+     .at = (uint32_t)offsetof(sm_row, cells[0]),
+     .text = DD_STR("Device"),
+     .width = 148,
+     .flags = UI_FIELD_SORT},
+	{.use = UI_USE_COLUMN,
+     .type = UI_TYPE_STRING,
+     .at = (uint32_t)offsetof(sm_row, cells[1]),
+     .text = DD_STR("Type"),
+     .width = 64,
+     .flags = UI_FIELD_SORT},
+	{.use = UI_USE_COLUMN,
+     .type = UI_TYPE_STRING,
+     .at = (uint32_t)offsetof(sm_row, cells[2]),
+     .text = DD_STR("Mode"),
+     .width = 82,
+     .flags = UI_FIELD_SORT},
+	{.use = UI_USE_COLUMN,
+     .type = UI_TYPE_STRING,
+     .at = (uint32_t)offsetof(sm_row, cells[3]),
+     .text = DD_STR("Color"),
+     .width = 72,
+     .flags = UI_FIELD_SORT},
+};
+
+static const ui_field lighting_mode_fields[] = {
+	{.use = UI_USE_KEY, .type = UI_TYPE_U64, .at = (uint32_t)offsetof(sm_lighting_mode_info, key)},
+	{.use = UI_USE_TITLE, .type = UI_TYPE_STRING, .at = (uint32_t)offsetof(sm_lighting_mode_info, label)},
+};
+
 /* Each chart is one series, in its own colour. */
 static const ui_field chart_fields[SM_CHARTS][2] = {
 	{{.use = UI_USE_KEY, .type = UI_TYPE_U64, .at = (uint32_t)offsetof(sm_chart_record, key)},
@@ -523,6 +653,8 @@ static const sm_list_view list_views[] = {
      window_fields, SM_TAB_WINDOWS, 1},
 	{SM_ID_PROPERTIES, SM_ID_PROPERTIES_EMPTY, SM_MENU_PLAIN_ROW, sizeof property_fields / sizeof property_fields[0],
      property_fields, SM_TAB_WINDOWS, 0},
+	{SM_ID_LIGHTING_DEVICES, SM_ID_LIGHTING_EMPTY, SM_MENU_LIGHTING_ROW,
+     sizeof lighting_fields / sizeof lighting_fields[0], lighting_fields, SM_TAB_LIGHTING, 0},
 	{SM_ID_SUMMARY, 0, 0, sizeof summary_fields / sizeof summary_fields[0], summary_fields, SM_TAB_ABOUT, 0},
 };
 
@@ -553,6 +685,7 @@ static sm_table* table_of(sm_app* a, uint32_t id)
 	case SM_ID_NETWORK: return &a->network;
 	case SM_ID_WINDOWS: return &a->windows;
 	case SM_ID_PROPERTIES: return &a->properties;
+	case SM_ID_LIGHTING_DEVICES: return &a->lighting;
 	case SM_ID_SUMMARY: return &a->summary_table;
 	default: return NULL;
 	}
@@ -567,6 +700,7 @@ static ui_table_state* table_state_of(sm_main_view* v, uint32_t id)
 	case SM_ID_NETWORK: return &v->network;
 	case SM_ID_WINDOWS: return &v->windows;
 	case SM_ID_PROPERTIES: return &v->properties;
+	case SM_ID_LIGHTING_DEVICES: return &v->lighting_devices;
 	case SM_ID_SUMMARY: return &v->summary;
 	default: return NULL;
 	}
@@ -607,6 +741,7 @@ static dd_string empty_text(sm_app* a, uint32_t id)
 		}
 		return a->modules_unavailable ? cstr("Modules unavailable") : cstr("Empty");
 	case SM_ID_PROPERTIES: return cstr("Select a window to see its properties");
+	case SM_ID_LIGHTING_DEVICES: return cstr("No compatible RGB devices detected");
 	default: break;
 	}
 	{
@@ -681,6 +816,7 @@ void sm_views_rebind(sm_app* a, sm_tab tab)
 		bind_list(a, SM_ID_WINDOWS);
 		bind_list(a, SM_ID_PROPERTIES);
 		break;
+	case SM_TAB_LIGHTING: bind_list(a, SM_ID_LIGHTING_DEVICES); break;
 	case SM_TAB_ABOUT: sm_views_rebind_summary(a); break;
 	}
 }
@@ -726,6 +862,132 @@ void sm_views_rebind_windows(sm_app* a)
 void sm_views_rebind_properties(sm_app* a)
 {
 	bind_list(a, SM_ID_PROPERTIES);
+}
+
+void sm_views_rebind_lighting(sm_app* a)
+{
+	bind_list(a, SM_ID_LIGHTING_DEVICES);
+}
+
+static ui_color pack_rgb(const sm_rgb_color color)
+{
+	return (ui_color)(UINT32_C(0xFF000000) | ((uint32_t)color.b << 16) | ((uint32_t)color.g << 8) | (uint32_t)color.r);
+}
+
+static sm_rgb_color unpack_rgb(const ui_color color)
+{
+	return (sm_rgb_color){(uint8_t)(color & 0xFFu), (uint8_t)((color >> 8) & 0xFFu), (uint8_t)((color >> 16) & 0xFFu),
+	                      0};
+}
+
+void sm_views_sync_lighting(sm_app* a)
+{
+	sm_main_view* v = &a->main_view;
+	const sm_row* selected = sm_table_selected_row(&a->lighting);
+	char buf[SM_TEXT_BYTES];
+	int n;
+	if (!main_shown(a))
+	{
+		return;
+	}
+	v->lighting_reactive.value = SM_ID_LIGHTING_REACTIVE_MANUAL + (uint32_t)a->lighting_reactive;
+	ui_update(&v->view, SM_ID_LIGHTING_REACTIVE);
+	(void)ui_set_text(&v->view, SM_ID_LIGHTING_STATUS, cstr(a->lighting_status));
+
+	if (selected == NULL || !a->lighting_has_draft)
+	{
+		ui_binding empty_bind;
+		memset(&empty_bind, 0, sizeof empty_bind);
+		(void)ui_set_text(&v->view, SM_ID_LIGHTING_TITLE, cstr("No RGB Device Selected"));
+		(void)ui_set_text(&v->view, SM_ID_LIGHTING_META,
+		                  cstr("Connect a compatible EVision keyboard or Xenta mouse and click Rescan."));
+		(void)ui_bind(&v->view, SM_ID_LIGHTING_MODE, empty_bind);
+		ui_enable(&v->view, SM_ID_LIGHTING_MODE, false);
+		ui_enable(&v->view, SM_ID_LIGHTING_COLOR, false);
+		ui_enable(&v->view, SM_ID_LIGHTING_HEX, false);
+		ui_enable(&v->view, SM_ID_LIGHTING_BRIGHTNESS, false);
+		ui_enable(&v->view, SM_ID_LIGHTING_SPEED, false);
+		ui_enable(&v->view, SM_ID_LIGHTING_RANDOM, false);
+		ui_enable(&v->view, SM_ID_LIGHTING_DIRECTION, false);
+		(void)ui_set_text(&v->view, SM_ID_LIGHTING_HEX, cstr(""));
+		(void)ui_set_text(&v->view, SM_ID_LIGHTING_BRIGHTNESS_VALUE, cstr("n/a"));
+		(void)ui_set_text(&v->view, SM_ID_LIGHTING_SPEED_VALUE, cstr("n/a"));
+		ui_update(&v->view, SM_ID_LIGHTING_PALETTE);
+		return;
+	}
+
+	{
+		const sm_lighting_device* dev = &selected->data.lighting;
+		const sm_lighting_state* st = &a->lighting_draft;
+		size_t mode_count = 0;
+		const sm_lighting_mode_info* modes = sm_lighting_modes(dev->protocol, &mode_count);
+		const sm_lighting_mode_info* cur = sm_lighting_find_mode_code(dev->protocol, st->mode);
+		const dd_string proto = sm_lighting_protocol_label(dev->protocol);
+		ui_binding mb;
+		char hex[8];
+		const size_t hex_len = sm_rgb_format_hex(st->color, hex);
+		const double max_b = dev->max_brightness > 0 ? (double)dev->max_brightness : 1.0;
+		const double pct = (double)st->brightness / max_b * 100.0;
+		const bool uses_color = cur == NULL || cur->uses_color;
+		const bool uses_speed = cur != NULL && cur->uses_speed;
+		const bool supports_random = dev->supports_random_color && cur != NULL && cur->supports_random;
+		const bool supports_dir = dev->supports_direction && cur != NULL && cur->supports_direction;
+
+		(void)ui_set_text(&v->view, SM_ID_LIGHTING_TITLE, dev->name);
+		n = snprintf(buf, sizeof buf, "%.*s  |  %.*s  |  VID %04X PID %04X", (int)dev->vendor_label.len,
+		             (const char*)dev->vendor_label.p, (int)proto.len, (const char*)proto.p, (unsigned)dev->vendor_id,
+		             (unsigned)dev->product_id);
+		(void)ui_set_text(&v->view, SM_ID_LIGHTING_META,
+		                  dd_string_make((const uint8_t*)buf, n > 0 && (size_t)n < sizeof buf ? (size_t)n : 0));
+
+		memset(&mb, 0, sizeof mb);
+		if (mode_count > sizeof v->lighting_modes / sizeof v->lighting_modes[0])
+		{
+			mode_count = sizeof v->lighting_modes / sizeof v->lighting_modes[0];
+		}
+		if (modes != NULL && mode_count != 0)
+		{
+			memcpy(v->lighting_modes, modes, mode_count * sizeof(sm_lighting_mode_info));
+		}
+		mb.fields = lighting_mode_fields;
+		mb.field_count = sizeof lighting_mode_fields / sizeof lighting_mode_fields[0];
+		mb.records = v->lighting_modes;
+		mb.count = (uint32_t)mode_count;
+		mb.stride = (uint32_t)sizeof(sm_lighting_mode_info);
+		v->lighting_mode.key = (uint64_t)st->mode + 1u;
+		(void)ui_bind(&v->view, SM_ID_LIGHTING_MODE, mb);
+		ui_enable(&v->view, SM_ID_LIGHTING_MODE, true);
+
+		v->lighting_color.value = pack_rgb(st->color);
+		ui_update(&v->view, SM_ID_LIGHTING_COLOR);
+		ui_enable(&v->view, SM_ID_LIGHTING_COLOR, uses_color);
+		(void)ui_set_text(&v->view, SM_ID_LIGHTING_HEX, dd_string_make((const uint8_t*)hex, hex_len));
+		ui_enable(&v->view, SM_ID_LIGHTING_HEX, uses_color);
+
+		v->lighting_brightness.value = pct;
+		ui_update(&v->view, SM_ID_LIGHTING_BRIGHTNESS);
+		ui_enable(&v->view, SM_ID_LIGHTING_BRIGHTNESS, true);
+		n = snprintf(buf, sizeof buf, "%u / %u", (unsigned)st->brightness, (unsigned)dev->max_brightness);
+		(void)ui_set_text(&v->view, SM_ID_LIGHTING_BRIGHTNESS_VALUE,
+		                  dd_string_make((const uint8_t*)buf, n > 0 && (size_t)n < sizeof buf ? (size_t)n : 0));
+
+		v->lighting_speed.value = (double)st->speed;
+		ui_update(&v->view, SM_ID_LIGHTING_SPEED);
+		ui_enable(&v->view, SM_ID_LIGHTING_SPEED, uses_speed);
+		n = snprintf(buf, sizeof buf, "%u / %u", (unsigned)st->speed, (unsigned)dev->max_speed);
+		(void)ui_set_text(&v->view, SM_ID_LIGHTING_SPEED_VALUE,
+		                  dd_string_make((const uint8_t*)buf, n > 0 && (size_t)n < sizeof buf ? (size_t)n : 0));
+
+		v->lighting_random.value = st->random_color ? (uint8_t)UI_CHECK_ON : (uint8_t)UI_CHECK_OFF;
+		ui_update(&v->view, SM_ID_LIGHTING_RANDOM);
+		ui_enable(&v->view, SM_ID_LIGHTING_RANDOM, supports_random);
+
+		v->lighting_direction.value = st->direction != 0 ? (uint8_t)UI_CHECK_ON : (uint8_t)UI_CHECK_OFF;
+		ui_update(&v->view, SM_ID_LIGHTING_DIRECTION);
+		ui_enable(&v->view, SM_ID_LIGHTING_DIRECTION, supports_dir);
+
+		ui_update(&v->view, SM_ID_LIGHTING_PALETTE);
+	}
 }
 
 void sm_views_rebind_summary(sm_app* a)
@@ -831,6 +1093,7 @@ static uint32_t filter_of_tab(sm_tab tab)
 	case SM_TAB_NETWORK: return SM_ID_NETWORK_FILTER;
 	case SM_TAB_WINDOWS: return SM_ID_WINDOWS_FILTER;
 	case SM_TAB_PERFORMANCE:
+	case SM_TAB_LIGHTING:
 	case SM_TAB_ABOUT: break;
 	}
 	return 0;
@@ -1007,8 +1270,9 @@ void sm_views_ask(sm_app* a, dd_string title, dd_string text)
 static void main_opened(sm_app* a, sm_main_view* v)
 {
 	size_t i;
-	/* Windows's alone: the strip's rows are the tabs in order. */
-	v->tabs.hidden = sm_shows_windows(a) ? 0 : 1u << SM_TAB_WINDOWS;
+	/* Windows and Lighting are hidden on platforms that do not support them unless -fixtures is set. */
+	v->tabs.hidden = (sm_shows_windows(a) ? 0u : (1u << SM_TAB_WINDOWS)) |
+	                 (sm_shows_lighting(a) ? 0u : (1u << SM_TAB_LIGHTING));
 	ui_update(&v->view, SM_ID_TABS);
 	ui_show(&v->view, SM_ID_WINDOWS_CLOSE, sm_can_close_windows());
 	ui_show(&v->view, SM_ID_WINDOWS_FINDER, sm_can_find_windows());
@@ -1017,6 +1281,7 @@ static void main_opened(sm_app* a, sm_main_view* v)
 	{
 		bind_list(a, list_views[i].id);
 	}
+	sm_views_sync_lighting(a);
 	sm_views_sampled(a);
 	(void)ui_view_timer(&v->view, SM_TIMER_SAMPLE, SM_SAMPLE_MS);
 }
@@ -1036,6 +1301,7 @@ static void selected(sm_app* a, uint32_t id, const ui_selection* s)
 		sm_select_window(a, key);
 		reveal_selected(a, id);
 		break;
+	case SM_ID_LIGHTING_DEVICES: sm_select_lighting(a, key); break;
 	default:
 		if (t != NULL)
 		{
@@ -1282,6 +1548,92 @@ static uint32_t finder_pointer(sm_app* a, sm_main_view* v, const ui_input* in)
 	}
 }
 
+/* ---- The lighting palette canvas --------------------------------------------------------------------------------- */
+
+static void palette_swatch_rect(float width, float height, size_t index, ld_rectf* out)
+{
+	const float preview_h = 12.0f;
+	const float top_gap = 6.0f;
+	const float gap = 5.0f;
+	const float cols = 8.0f;
+	const float rows = 2.0f;
+	const float grid_y = preview_h + top_gap;
+	const float grid_h = height > grid_y ? height - grid_y : 0.0f;
+	const float cell_w = width > gap * (cols - 1.0f) ? (width - gap * (cols - 1.0f)) / cols : 0.0f;
+	const float cell_h = grid_h > gap * (rows - 1.0f) ? (grid_h - gap * (rows - 1.0f)) / rows : 0.0f;
+	const float col = (float)(index % 8);
+	const float row = (float)(index / 8);
+	out->x = col * (cell_w + gap);
+	out->y = grid_y + row * (cell_h + gap);
+	out->width = cell_w;
+	out->height = cell_h;
+}
+
+static void palette_paint(const sm_app* a, const ui_paint_event* p)
+{
+	const float scale = p->scale;
+	const float x0 = (float)p->pixels.left;
+	const float y0 = (float)p->pixels.top;
+	const float w_dip = (float)(p->pixels.right - p->pixels.left) / scale;
+	const float h_dip = (float)(p->pixels.bottom - p->pixels.top) / scale;
+	size_t count = 0;
+	const sm_rgb_color* palette = sm_lighting_palette(&count);
+	const bool active = a->lighting_has_draft && sm_table_selected_row(&a->lighting) != NULL;
+	const sm_rgb_color draft = active ? a->lighting_draft.color : (sm_rgb_color){60, 60, 68, 0};
+	const int32_t radius = (int32_t)(4.0f * scale + 0.5f);
+	const ld_rect bar = {(int32_t)x0, (int32_t)y0, p->pixels.right, (int32_t)(y0 + 12.0f * scale)};
+	size_t i;
+
+	draw_list_fill_rounded_rect(p->rec, bar, radius, ui_color_draw(pack_rgb(draft)));
+	draw_list_stroke_rounded_rect(p->rec, bar, radius, 1.0f * scale, ui_color_draw(a->theme.border));
+
+	for (i = 0; i < count; ++i)
+	{
+		ld_rectf r;
+		ld_rect px;
+		bool selected_swatch;
+		palette_swatch_rect(w_dip, h_dip, i, &r);
+		px.left = (int32_t)(x0 + r.x * scale);
+		px.top = (int32_t)(y0 + r.y * scale);
+		px.right = (int32_t)(x0 + (r.x + r.width) * scale);
+		px.bottom = (int32_t)(y0 + (r.y + r.height) * scale);
+		draw_list_fill_rounded_rect(p->rec, px, radius, ui_color_draw(pack_rgb(palette[i])));
+		selected_swatch = active && palette[i].r == draft.r && palette[i].g == draft.g && palette[i].b == draft.b;
+		draw_list_stroke_rounded_rect(p->rec, px, radius, (selected_swatch ? 2.0f : 1.0f) * scale,
+		                              ui_color_draw(selected_swatch ? UINT32_C(0xFFFFFFFF) : a->theme.border));
+	}
+}
+
+static uint32_t palette_pointer(sm_app* a, const sm_main_view* v, const ui_input* in)
+{
+	const ld_rectf b = v->lighting_palette.control.bounds;
+	size_t count = 0;
+	const sm_rgb_color* palette = sm_lighting_palette(&count);
+	size_t i;
+	if (in->kind != UI_IN_POINTER_DOWN || in->button != UI_POINTER_LEFT || !a->lighting_has_draft ||
+	    sm_table_selected_row(&a->lighting) == NULL)
+	{
+		return UI_DEFAULT;
+	}
+	{
+		const float lx = in->at.x - b.x;
+		const float ly = in->at.y - b.y;
+		for (i = 0; i < count; ++i)
+		{
+			ld_rectf r;
+			palette_swatch_rect(b.width, b.height, i, &r);
+			if (lx >= r.x && lx <= r.x + r.width && ly >= r.y && ly <= r.y + r.height)
+			{
+				a->lighting_draft.color = palette[i];
+				a->lighting_draft.random_color = false;
+				sm_views_sync_lighting(a);
+				return UI_DONE;
+			}
+		}
+	}
+	return UI_DEFAULT;
+}
+
 static uint32_t main_heard(void* ctx, ui_view* view, const ui_event* e, ui_reply* reply)
 {
 	sm_app* a = (sm_app*)ctx;
@@ -1330,10 +1682,36 @@ static uint32_t main_heard(void* ctx, ui_view* view, const ui_event* e, ui_reply
 			}
 			return UI_DONE;
 		}
+		if (e->id == SM_ID_LIGHTING_MODE && a->lighting_has_draft && e->item > 0)
+		{
+			a->lighting_draft.mode = (uint8_t)(e->item - 1u);
+			sm_views_sync_lighting(a);
+			return UI_DONE;
+		}
+		if (e->id == SM_ID_LIGHTING_REACTIVE && e->in.value >= SM_ID_LIGHTING_REACTIVE_MANUAL &&
+		    e->in.value <= SM_ID_LIGHTING_REACTIVE_GPU)
+		{
+			sm_lighting_set_reactive(a, (sm_reactive_source)(e->in.value - SM_ID_LIGHTING_REACTIVE_MANUAL));
+			return UI_DONE;
+		}
 		if (table_of(a, e->id) != NULL)
 		{
 			v->last_list = e->id;
 			selected(a, e->id, &e->in.selection);
+			return UI_DONE;
+		}
+		return UI_DEFAULT;
+	case UI_EV_TOGGLE:
+		if (e->id == SM_ID_LIGHTING_RANDOM && a->lighting_has_draft)
+		{
+			a->lighting_draft.random_color = e->in.value != 0;
+			sm_views_sync_lighting(a);
+			return UI_DONE;
+		}
+		if (e->id == SM_ID_LIGHTING_DIRECTION && a->lighting_has_draft)
+		{
+			a->lighting_draft.direction = e->in.value != 0 ? 1 : 0;
+			sm_views_sync_lighting(a);
 			return UI_DONE;
 		}
 		return UI_DEFAULT;
@@ -1353,6 +1731,66 @@ static uint32_t main_heard(void* ctx, ui_view* view, const ui_event* e, ui_reply
 		if (tab_of_filter(e->id, &tab))
 		{
 			sm_set_filter(a, tab, e->in.text);
+			return UI_DONE;
+		}
+		if (e->id == SM_ID_LIGHTING_COLOR && a->lighting_has_draft)
+		{
+			a->lighting_draft.color = unpack_rgb((ui_color)(uint32_t)e->in.value);
+			a->lighting_draft.random_color = false;
+			sm_views_sync_lighting(a);
+			return UI_DONE;
+		}
+		if (e->id == SM_ID_LIGHTING_HEX && a->lighting_has_draft)
+		{
+			sm_rgb_color parsed;
+			if (sm_rgb_parse_hex(e->in.text, &parsed))
+			{
+				a->lighting_draft.color = parsed;
+				a->lighting_draft.random_color = false;
+				v->lighting_color.value = pack_rgb(parsed);
+				ui_update(&v->view, SM_ID_LIGHTING_COLOR);
+				ui_update(&v->view, SM_ID_LIGHTING_PALETTE);
+			}
+			return UI_DONE;
+		}
+		if (e->id == SM_ID_LIGHTING_BRIGHTNESS && a->lighting_has_draft)
+		{
+			const sm_row* sel = sm_table_selected_row(&a->lighting);
+			if (sel != NULL)
+			{
+				const sm_lighting_device* dev = &sel->data.lighting;
+				long val = lround(e->in.number / 100.0 * (double)dev->max_brightness);
+				if (val < (long)dev->min_brightness)
+				{
+					val = (long)dev->min_brightness;
+				}
+				if (val > (long)dev->max_brightness)
+				{
+					val = (long)dev->max_brightness;
+				}
+				a->lighting_draft.brightness = (uint8_t)val;
+				sm_views_sync_lighting(a);
+			}
+			return UI_DONE;
+		}
+		if (e->id == SM_ID_LIGHTING_SPEED && a->lighting_has_draft)
+		{
+			long val = lround(e->in.number);
+			a->lighting_draft.speed = (uint8_t)(val < 1 ? 1 : val > 5 ? 5 : val);
+			sm_views_sync_lighting(a);
+			return UI_DONE;
+		}
+		return UI_DEFAULT;
+	case UI_EV_COMMIT:
+		if (e->id == SM_ID_LIGHTING_HEX && a->lighting_has_draft)
+		{
+			sm_rgb_color parsed;
+			if (sm_rgb_parse_hex(e->in.text, &parsed))
+			{
+				a->lighting_draft.color = parsed;
+				a->lighting_draft.random_color = false;
+			}
+			sm_views_sync_lighting(a);
 			return UI_DONE;
 		}
 		return UI_DEFAULT;
@@ -1378,11 +1816,25 @@ static uint32_t main_heard(void* ctx, ui_view* view, const ui_event* e, ui_reply
 		}
 		return sm_run_command(a, e->id, e->item, (uint32_t)e->in.value) ? UI_DONE : UI_DEFAULT;
 	case UI_Q_PICTURE: return e->id == SM_ID_APP_ICON ? picture(a, reply) : UI_DEFAULT;
-	case UI_EV_POINTER: return e->id == SM_ID_WINDOWS_FINDER ? finder_pointer(a, v, &e->in.input) : UI_DEFAULT;
+	case UI_EV_POINTER:
+		if (e->id == SM_ID_WINDOWS_FINDER)
+		{
+			return finder_pointer(a, v, &e->in.input);
+		}
+		if (e->id == SM_ID_LIGHTING_PALETTE)
+		{
+			return palette_pointer(a, v, &e->in.input);
+		}
+		return UI_DEFAULT;
 	case UI_EV_PAINT:
 		if (e->id == SM_ID_WINDOWS_FINDER)
 		{
 			finder_paint(a, v, &e->in.paint);
+			return UI_DONE;
+		}
+		if (e->id == SM_ID_LIGHTING_PALETTE)
+		{
+			palette_paint(a, &e->in.paint);
 			return UI_DONE;
 		}
 		return UI_DEFAULT;
@@ -1428,6 +1880,8 @@ dd_status sm_views_open(sm_app* a, ui_window* w)
 	}
 	v->windows_finder.wants = (uint32_t)UI_CANVAS_POINTER;
 	v->windows_finder.cursor = (uint32_t)UI_CURSOR_CROSS;
+	v->lighting_palette.wants = (uint32_t)UI_CANVAS_POINTER;
+	v->lighting_palette.cursor = (uint32_t)UI_CURSOR_LINK;
 	a->views_open = true;
 	status = show_view(a, w, SM_SLOT_MAIN, &v->view, main_def, (uint32_t)(sizeof main_def / sizeof main_def[0]),
 	                   (uint32_t)sizeof *v, "main", main_heard);

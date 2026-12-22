@@ -37,6 +37,7 @@ typedef enum sm_tab
 	SM_TAB_PROCESSES,
 	SM_TAB_NETWORK,
 	SM_TAB_WINDOWS,
+	SM_TAB_LIGHTING,
 	SM_TAB_ABOUT
 } sm_tab;
 
@@ -65,6 +66,7 @@ enum
 	SM_CMD_VIEW_PROCESSES,
 	SM_CMD_VIEW_NETWORK,
 	SM_CMD_VIEW_WINDOWS,
+	SM_CMD_VIEW_LIGHTING,
 	SM_CMD_VIEW_ABOUT,
 	SM_CMD_NEXT_TAB,
 	SM_CMD_PREVIOUS_TAB,
@@ -77,7 +79,10 @@ enum
 	SM_CMD_COPY_ABOUT,
 	SM_CMD_GO_TO_WINDOW,
 	SM_CMD_GO_TO_PROCESS,
-	SM_COMMANDS = SM_CMD_GO_TO_PROCESS
+	SM_CMD_LIGHTING_APPLY,
+	SM_CMD_LIGHTING_SYNC_ALL,
+	SM_CMD_LIGHTING_OFF,
+	SM_COMMANDS = SM_CMD_LIGHTING_OFF
 };
 
 /* The application popup and the lists' row menus. */
@@ -87,7 +92,8 @@ enum
 	SM_MENU_PROCESS_ROW,
 	SM_MENU_MODULE_ROW,
 	SM_MENU_WINDOW_ROW,
-	SM_MENU_PLAIN_ROW
+	SM_MENU_PLAIN_ROW,
+	SM_MENU_LIGHTING_ROW
 };
 
 /* The main view's controls. */
@@ -98,6 +104,7 @@ enum
 	SM_ID_TAB_PROCESSES,
 	SM_ID_TAB_NETWORK,
 	SM_ID_TAB_WINDOWS,
+	SM_ID_TAB_LIGHTING,
 	SM_ID_TAB_ABOUT,
 	SM_ID_PAGES,
 	SM_ID_CARD_VALUE, /* + the chart: each card's value, detail and chart */
@@ -136,7 +143,31 @@ enum
 	SM_ID_ABOUT_REFRESH,
 	SM_ID_ABOUT_COPY,
 	SM_ID_ABOUT_REPORT,
-	SM_ID_MENU
+	SM_ID_MENU,
+	/* Lighting */
+	SM_ID_LIGHTING_DEVICES,
+	SM_ID_LIGHTING_EMPTY,
+	SM_ID_LIGHTING_TITLE,
+	SM_ID_LIGHTING_META,
+	SM_ID_LIGHTING_PALETTE,
+	SM_ID_LIGHTING_MODE,
+	SM_ID_LIGHTING_COLOR,
+	SM_ID_LIGHTING_HEX,
+	SM_ID_LIGHTING_BRIGHTNESS,
+	SM_ID_LIGHTING_BRIGHTNESS_VALUE,
+	SM_ID_LIGHTING_SPEED,
+	SM_ID_LIGHTING_SPEED_VALUE,
+	SM_ID_LIGHTING_RANDOM,
+	SM_ID_LIGHTING_DIRECTION,
+	SM_ID_LIGHTING_REACTIVE,
+	SM_ID_LIGHTING_REACTIVE_MANUAL,
+	SM_ID_LIGHTING_REACTIVE_CPU,
+	SM_ID_LIGHTING_REACTIVE_GPU,
+	SM_ID_LIGHTING_STATUS,
+	SM_ID_LIGHTING_RESCAN,
+	SM_ID_LIGHTING_OFF,
+	SM_ID_LIGHTING_SYNC,
+	SM_ID_LIGHTING_APPLY
 };
 
 /* A chart's record: one sample of one series, keyed by the sample's number. */
@@ -223,6 +254,46 @@ typedef struct sm_main_view
 	char found_text[SM_TEXT_BYTES]; /* the window under the finder as it is dragged */
 	uint64_t found_id;
 	bool finding;
+	/* Lighting */
+	ui_box_state lighting_page;
+	ui_box_state lighting_body;
+	ui_box_state lighting_list_box;
+	ui_table_state lighting_devices;
+	sm_empty lighting_empty;
+	ui_box_state lighting_studio;
+	ui_label_state lighting_title;
+	char lighting_title_text[SM_TEXT_BYTES];
+	ui_label_state lighting_meta;
+	char lighting_meta_text[SM_TEXT_BYTES];
+	ui_canvas_state lighting_palette;
+	ui_box_state lighting_mode_row;
+	ui_label_state lighting_mode_label;
+	ui_dropdown_state lighting_mode;
+	ui_box_state lighting_color_row;
+	ui_label_state lighting_color_label;
+	ui_color_state lighting_color;
+	ui_edit_state lighting_hex;
+	char lighting_hex_text[16];
+	ui_box_state lighting_brightness_row;
+	ui_label_state lighting_brightness_label;
+	ui_slider_state lighting_brightness;
+	ui_label_state lighting_brightness_value;
+	char lighting_brightness_text[32];
+	ui_box_state lighting_speed_row;
+	ui_label_state lighting_speed_label;
+	ui_slider_state lighting_speed;
+	ui_label_state lighting_speed_value;
+	char lighting_speed_text[32];
+	ui_box_state lighting_flags_row;
+	ui_check_state lighting_random;
+	ui_check_state lighting_direction;
+	ui_box_state lighting_reactive_row;
+	ui_label_state lighting_reactive_label;
+	ui_dropdown_state lighting_reactive;
+	ui_label_state lighting_status;
+	char lighting_status_text[SM_TEXT_BYTES];
+	sm_lighting_mode_info lighting_modes[24];
+	sm_bar lighting_bar;
 	/* About */
 	ui_box_state about_page;
 	ui_box_state about_titles;
@@ -285,6 +356,7 @@ typedef struct sm_app
 	sm_table network;
 	sm_table windows;
 	sm_table properties;
+	sm_table lighting;
 	sm_table summary_table;
 	sm_expansion process_tree; /* the processes whose children are hidden: all open by default */
 	sm_expansion window_tree;  /* the windows whose children show: all closed by default */
@@ -294,6 +366,13 @@ typedef struct sm_app
 	bool network_failed; /* the connections could not be read */
 	bool windows_failed; /* the windows could not be read */
 	uint64_t process_sample_ns;
+
+	/* Lighting studio draft & telemetry-reactive state */
+	sm_lighting_state lighting_draft;
+	bool lighting_has_draft;
+	sm_reactive_source lighting_reactive;
+	int lighting_last_band;
+	char lighting_status[SM_TEXT_BYTES];
 
 	const sm_hardware* hardware;
 	sm_hardware fixture_hardware;
@@ -360,13 +439,23 @@ void sm_refresh_modules(sm_app* a);
 void sm_refresh_network(sm_app* a);
 void sm_refresh_windows(sm_app* a);
 void sm_refresh_properties(sm_app* a);
+void sm_refresh_lighting(sm_app* a);
 void sm_refresh_summary(sm_app* a);
 /* What Refresh does on the tab shown. */
 void sm_refresh_current(sm_app* a);
 
-/* The selection of a list moved to row id: a process's modules and a window's properties follow. */
+/* The selection of a list moved to row id: a process's modules, a window's properties, or the lighting studio follow. */
 void sm_select_process(sm_app* a, uint64_t id);
 void sm_select_window(sm_app* a, uint64_t id);
+void sm_select_lighting(sm_app* a, uint64_t id);
+void sm_lighting_set_reactive(sm_app* a, sm_reactive_source source);
+void sm_lighting_apply_selected(sm_app* a);
+void sm_lighting_sync_all(sm_app* a);
+void sm_lighting_turn_off(sm_app* a);
+/* Applies state to device (fixture-safe in -fixtures mode); returns null on success or literal error string. */
+const char* sm_lighting_apply_device(sm_app* a, sm_lighting_device* device, const sm_lighting_state* state);
+/* Snapshot of lighting devices (fixture-safe in -fixtures mode) into caller's arena. */
+dd_status sm_lighting_read(const sm_app* a, dd_arena* arena, sm_lighting_slice* out);
 /* The finder let go over window id: the windows listed again, and its row selected and shown on the Windows tab - its
    filter cleared where it hid the row - or the user told it is not there. */
 void sm_pick_window(sm_app* a, uint64_t id);
@@ -380,9 +469,10 @@ double sm_chart_last(const sm_app* a, sm_chart chart);
 /* A card's line of detail. */
 dd_string sm_chart_detail(const sm_app* a, sm_chart chart, dd_arena* arena);
 
-/* Whether the Windows tab is there: where the system lists other programs' windows - Windows alone - and with
-   -fixtures on every system, so the tests reach it. Elsewhere its tab, its command and its pages are gone. */
+/* Whether the Windows or Lighting tabs are shown: on Windows alone, and with -fixtures on every system so tests reach
+   them. Elsewhere their tabs, commands and pages are hidden. */
 bool sm_shows_windows(const sm_app* a);
+bool sm_shows_lighting(const sm_app* a);
 /* Shows tab, as its tab, its command and the agent do: nothing for a tab that is not there. */
 void sm_switch_tab(sm_app* a, sm_tab tab);
 
@@ -413,6 +503,8 @@ void sm_views_process_network_status(sm_app* a, const dd_error* error);
 void sm_views_rebind_modules(sm_app* a);
 void sm_views_rebind_windows(sm_app* a);
 void sm_views_rebind_properties(sm_app* a);
+void sm_views_rebind_lighting(sm_app* a);
+void sm_views_sync_lighting(sm_app* a);
 /* The cards and charts after a sample. */
 void sm_views_sampled(sm_app* a);
 /* The tab strip and pages to a->tab. */

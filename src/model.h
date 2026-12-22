@@ -40,7 +40,8 @@ typedef enum sm_kind
 	SM_KIND_MODULE,
 	SM_KIND_CONNECTION,
 	SM_KIND_WINDOW,
-	SM_KIND_PROPERTY
+	SM_KIND_PROPERTY,
+	SM_KIND_LIGHTING
 } sm_kind;
 
 typedef enum sm_process_column
@@ -81,6 +82,7 @@ typedef struct sm_row
 		sm_module module;
 		sm_connection connection;
 		sm_window window;
+		sm_lighting_device lighting;
 	} data;
 } sm_row;
 

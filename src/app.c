@@ -33,6 +33,8 @@ static dd_string none(void)
 	return dd_string_make(NULL, 0);
 }
 
+static void report(sm_app* a, const char* message);
+
 /* The bytes snprintf wrote into text, as a string in the arena; empty where it wrote none. */
 static dd_string printed(dd_arena* arena, const char* text, int n, size_t cap)
 {
@@ -97,6 +99,40 @@ static const sm_window fixture_windows[] = {
      .tid = 41003,
      .bounds = {20, 40, 220, 140},
      .style = 0x40000000},
+};
+
+static const sm_lighting_device fixture_lighting[] = {
+	{.id = DD_STR("0C45:8508:0"),
+     .name = DD_STR("SPC Gear GK530 Tournament"),
+     .vendor_label = DD_STR("SPC Gear / EVision"),
+     .transport_path = DD_STR("fixture://evision/0"),
+     .status_text = DD_STR("Connected (fixture)"),
+     .kind = SM_LIGHTING_KEYBOARD,
+     .protocol = SM_LIGHTING_EVISION_V1,
+     .vendor_id = 0x0C45,
+     .product_id = 0x8508,
+     .min_brightness = 0,
+     .max_brightness = 5,
+     .min_speed = 1,
+     .max_speed = 5,
+     .supports_custom_fill = true,
+     .supports_direction = true,
+     .supports_random_color = true,
+     .state = {.mode = SM_EVISION_MODE_STATIC, .color = {0, 180, 255, 0}, .brightness = 5, .speed = 3}},
+	{.id = DD_STR("1D57:FA61:0"),
+     .name = DD_STR("Rapture Cobra Wireless"),
+     .vendor_label = DD_STR("Rapture / Xenta"),
+     .transport_path = DD_STR("fixture://xenta/0"),
+     .status_text = DD_STR("Connected (fixture)"),
+     .kind = SM_LIGHTING_MOUSE,
+     .protocol = SM_LIGHTING_XENTA_1D57,
+     .vendor_id = 0x1D57,
+     .product_id = 0xFA61,
+     .min_brightness = 1,
+     .max_brightness = 8,
+     .min_speed = 1,
+     .max_speed = 5,
+     .state = {.mode = SM_XENTA_MODE_STATIC, .color = {255, 96, 0, 0}, .brightness = 8, .speed = 3}},
 };
 
 /* ---- The rows ------------------------------------------------------------------------------------------------------ */
@@ -230,6 +266,40 @@ static void add_property(sm_table* t, dd_string name, dd_string value)
 	row->cell_count = 2;
 	row->cells[0] = dd_arena_string(&t->arena, name);
 	row->cells[1] = dd_arena_string(&t->arena, value);
+}
+
+static void update_lighting_row_cells(dd_arena* arena, sm_row* row)
+{
+	const sm_lighting_device* dev = &row->data.lighting;
+	char hex[8];
+	const size_t hex_len = sm_rgb_format_hex(dev->state.color, hex);
+	const bool is_off = (dev->protocol == SM_LIGHTING_EVISION_V1 &&
+	                     (dev->state.mode == SM_EVISION_MODE_OFF || dev->state.brightness == 0)) ||
+	                    (dev->protocol == SM_LIGHTING_XENTA_1D57 && dev->state.mode == SM_XENTA_MODE_OFF);
+	row->cell_count = 4;
+	row->cells[0] = dev->name;
+	row->cells[1] = sm_lighting_kind_label(dev->kind);
+	row->cells[2] = sm_lighting_mode_label(dev->protocol, dev->state.mode);
+	row->cells[3] = is_off ? cstr("Off") : dd_arena_string(arena, dd_string_make((const uint8_t*)hex, hex_len));
+}
+
+static void add_lighting_device(sm_table* t, const sm_lighting_device* dev)
+{
+	sm_row* row = sm_table_add(t, SM_KIND_LIGHTING);
+	sm_lighting_device* d;
+	if (row == NULL)
+	{
+		return;
+	}
+	row->id = sm_identity(dev->id);
+	d = &row->data.lighting;
+	*d = *dev;
+	d->id = dd_arena_string(&t->arena, dev->id);
+	d->name = dd_arena_string(&t->arena, dev->name);
+	d->vendor_label = dd_arena_string(&t->arena, dev->vendor_label);
+	d->transport_path = dd_arena_string(&t->arena, dev->transport_path);
+	d->status_text = dd_arena_string(&t->arena, dev->status_text);
+	update_lighting_row_cells(&t->arena, row);
 }
 
 /* ---- Reading a cursor ---------------------------------------------------------------------------------------------- */
@@ -401,6 +471,7 @@ sm_table* sm_tab_table(sm_app* a, sm_tab tab)
 	case SM_TAB_PROCESSES: return &a->processes;
 	case SM_TAB_NETWORK: return &a->network;
 	case SM_TAB_WINDOWS: return &a->windows;
+	case SM_TAB_LIGHTING: return &a->lighting;
 	case SM_TAB_ABOUT: return NULL;
 	}
 	return NULL;
@@ -455,6 +526,7 @@ void sm_set_filter(sm_app* a, sm_tab tab, dd_string text)
 	case SM_TAB_PROCESSES: sm_refresh_modules(a); break;
 	case SM_TAB_NETWORK: break;
 	case SM_TAB_WINDOWS: sm_refresh_properties(a); break;
+	case SM_TAB_LIGHTING: break;
 	case SM_TAB_ABOUT: break;
 	}
 	sm_views_rebind(a, tab);
@@ -741,6 +813,337 @@ void sm_refresh_summary(sm_app* a)
 	sm_table_free(&old);
 }
 
+static void set_lighting_status(sm_app* a, const char* text)
+{
+	(void)snprintf(a->lighting_status, sizeof a->lighting_status, "%s", text != NULL ? text : "");
+}
+
+dd_status sm_lighting_read(const sm_app* a, dd_arena* arena, sm_lighting_slice* out)
+{
+	out->p = NULL;
+	out->len = 0;
+	if (a->fixtures)
+	{
+		const size_t count = sizeof fixture_lighting / sizeof fixture_lighting[0];
+		sm_lighting_device* items =
+		    (sm_lighting_device*)dd_arena_array(arena, count, sizeof *items, _Alignof(sm_lighting_device));
+		size_t i;
+		if (items == NULL)
+		{
+			return DD_NO_MEMORY;
+		}
+		for (i = 0; i < count; ++i)
+		{
+			items[i] = fixture_lighting[i];
+			/* Reflect any live fixture edits stored in the lighting table. */
+			if (a->lighting.rows.count > 0)
+			{
+				const sm_row* row = sm_table_find(&a->lighting, sm_identity(fixture_lighting[i].id));
+				if (row != NULL)
+				{
+					items[i].state = row->data.lighting.state;
+					items[i].status_text = dd_arena_string(arena, row->data.lighting.status_text);
+				}
+			}
+		}
+		out->p = items;
+		out->len = count;
+		return DD_OK;
+	}
+	if (!sm_lighting_supported())
+	{
+		return DD_OK;
+	}
+	return sm_lighting_snapshot(arena, out);
+}
+
+const char* sm_lighting_apply_device(sm_app* a, sm_lighting_device* device, const sm_lighting_state* state)
+{
+	if (device == NULL || state == NULL)
+	{
+		return "No lighting device selected.";
+	}
+	if (a->fixtures)
+	{
+		device->state = *state;
+		device->status_text = cstr("Applied (fixture)");
+		return NULL;
+	}
+	return sm_lighting_apply(device, state);
+}
+
+static void load_lighting_draft(sm_app* a)
+{
+	const sm_row* selected = sm_table_selected_row(&a->lighting);
+	if (selected != NULL)
+	{
+		a->lighting_draft = selected->data.lighting.state;
+		a->lighting_has_draft = true;
+	}
+	else
+	{
+		a->lighting_has_draft = false;
+	}
+}
+
+void sm_refresh_lighting(sm_app* a)
+{
+	sm_table* t = &a->lighting;
+	sm_table old = take_old_table(a, t);
+	const dd_arena_mark mark = dd_arena_save(&a->scratch);
+	sm_lighting_slice slice = {0};
+	size_t i;
+
+	if (a->fixtures)
+	{
+		for (i = 0; i < sizeof fixture_lighting / sizeof fixture_lighting[0]; ++i)
+		{
+			sm_lighting_device dev = fixture_lighting[i];
+			const sm_row* prior = sm_table_find(&old, sm_identity(dev.id));
+			if (prior != NULL)
+			{
+				dev.state = prior->data.lighting.state;
+				dev.status_text = prior->data.lighting.status_text;
+			}
+			add_lighting_device(t, &dev);
+		}
+	}
+	else if (sm_lighting_supported())
+	{
+		if (sm_lighting_snapshot(&a->scratch, &slice) == DD_OK)
+		{
+			for (i = 0; i < slice.len; ++i)
+			{
+				add_lighting_device(t, &slice.p[i]);
+			}
+		}
+	}
+
+	sm_table_finish(t, none());
+	if (t->selected == 0 && sm_table_shown_count(t) > 0)
+	{
+		(void)sm_table_select(t, sm_table_shown_row(t, 0)->id);
+	}
+	load_lighting_draft(a);
+	if (t->rows.count == 0)
+	{
+		set_lighting_status(a, sm_lighting_supported() ? "No compatible RGB keyboards or mice detected."
+		                                               : "USB HID RGB lighting control is supported on Windows alone.");
+	}
+	else
+	{
+		(void)snprintf(a->lighting_status, sizeof a->lighting_status, "Detected %zu compatible RGB device%s.",
+		               t->rows.count, t->rows.count == 1 ? "" : "s");
+	}
+	sm_views_rebind_lighting(a);
+	sm_views_sync_lighting(a);
+	sm_table_free(&old);
+	dd_arena_restore(&a->scratch, mark);
+	sm_update_commands(a);
+}
+
+void sm_select_lighting(sm_app* a, uint64_t id)
+{
+	if (id == a->lighting.selected)
+	{
+		return;
+	}
+	if (!sm_table_select(&a->lighting, id))
+	{
+		a->lighting.selected = 0;
+	}
+	load_lighting_draft(a);
+	sm_views_sync_lighting(a);
+	sm_update_commands(a);
+}
+
+void sm_lighting_set_reactive(sm_app* a, sm_reactive_source source)
+{
+	a->lighting_reactive = source;
+	a->lighting_last_band = -1;
+	switch (source)
+	{
+	case SM_REACTIVE_MANUAL: set_lighting_status(a, "Manual RGB control active."); break;
+	case SM_REACTIVE_CPU_LOAD: set_lighting_status(a, "Telemetry sync: tracking live CPU load."); break;
+	case SM_REACTIVE_GPU_LOAD: set_lighting_status(a, "Telemetry sync: tracking live GPU load."); break;
+	}
+	sm_views_sync_lighting(a);
+}
+
+static sm_row* mutable_lighting_row(sm_table* t, uint64_t id)
+{
+	size_t i;
+	for (i = 0; i < t->rows.count; ++i)
+	{
+		sm_row* row = (sm_row*)t->rows.items + i;
+		if (row->id == id)
+		{
+			return row;
+		}
+	}
+	return NULL;
+}
+
+void sm_lighting_apply_selected(sm_app* a)
+{
+	sm_row* row = mutable_lighting_row(&a->lighting, a->lighting.selected);
+	const char* err;
+	if (row == NULL || !a->lighting_has_draft)
+	{
+		return;
+	}
+	err = sm_lighting_apply_device(a, &row->data.lighting, &a->lighting_draft);
+	if (err != NULL)
+	{
+		set_lighting_status(a, err);
+		report(a, err);
+	}
+	else
+	{
+		a->lighting_draft = row->data.lighting.state;
+		update_lighting_row_cells(&a->lighting.arena, row);
+		(void)snprintf(a->lighting_status, sizeof a->lighting_status, "Applied to %.*s.",
+		               (int)row->data.lighting.name.len, (const char*)row->data.lighting.name.p);
+	}
+	sm_views_rebind_lighting(a);
+	sm_views_sync_lighting(a);
+}
+
+void sm_lighting_sync_all(sm_app* a)
+{
+	sm_row* source_row = mutable_lighting_row(&a->lighting, a->lighting.selected);
+	size_t i;
+	size_t ok = 0;
+	const char* last_err = NULL;
+	if (source_row == NULL || !a->lighting_has_draft)
+	{
+		return;
+	}
+	{
+		const sm_lighting_device source_copy = source_row->data.lighting;
+		const sm_lighting_state source_draft = a->lighting_draft;
+		for (i = 0; i < a->lighting.rows.count; ++i)
+		{
+			sm_row* row = (sm_row*)a->lighting.rows.items + i;
+			const sm_lighting_state mapped =
+			    row->id == source_row->id ? source_draft
+			                              : sm_lighting_map_synced(&source_copy, &source_draft, &row->data.lighting);
+			const char* err = sm_lighting_apply_device(a, &row->data.lighting, &mapped);
+			if (err == NULL)
+			{
+				++ok;
+				update_lighting_row_cells(&a->lighting.arena, row);
+				if (row->id == source_row->id)
+				{
+					a->lighting_draft = row->data.lighting.state;
+				}
+			}
+			else
+			{
+				last_err = err;
+			}
+		}
+	}
+	if (ok == a->lighting.rows.count)
+	{
+		(void)snprintf(a->lighting_status, sizeof a->lighting_status, "Synced lighting across all %zu devices.", ok);
+	}
+	else if (last_err != NULL)
+	{
+		set_lighting_status(a, last_err);
+	}
+	sm_views_rebind_lighting(a);
+	sm_views_sync_lighting(a);
+}
+
+void sm_lighting_turn_off(sm_app* a)
+{
+	sm_row* row = mutable_lighting_row(&a->lighting, a->lighting.selected);
+	if (row == NULL)
+	{
+		return;
+	}
+	if (row->data.lighting.protocol == SM_LIGHTING_EVISION_V1)
+	{
+		a->lighting_draft.mode = SM_EVISION_MODE_OFF;
+		a->lighting_draft.brightness = 0;
+	}
+	else
+	{
+		a->lighting_draft.mode = SM_XENTA_MODE_OFF;
+		a->lighting_draft.brightness = row->data.lighting.min_brightness > 1 ? row->data.lighting.min_brightness : 1;
+	}
+	a->lighting_has_draft = true;
+	sm_lighting_apply_selected(a);
+}
+
+static void update_reactive_lighting(sm_app* a)
+{
+	double load = 0.0;
+	int band;
+	sm_rgb_color color;
+	size_t i;
+	if (a->lighting_reactive == SM_REACTIVE_MANUAL || a->fixtures || a->lighting.rows.count == 0)
+	{
+		return;
+	}
+	if (a->lighting_reactive == SM_REACTIVE_GPU_LOAD)
+	{
+		if (!a->sample.gpu_available)
+		{
+			return;
+		}
+		load = a->sample.gpu_percent;
+	}
+	else
+	{
+		load = a->sample.cpu_percent;
+	}
+	band = sm_lighting_load_band(load, a->lighting_last_band);
+	if (band == a->lighting_last_band)
+	{
+		return;
+	}
+	a->lighting_last_band = band;
+	color = sm_lighting_load_color(band);
+	for (i = 0; i < a->lighting.rows.count; ++i)
+	{
+		sm_row* row = (sm_row*)a->lighting.rows.items + i;
+		sm_lighting_state next = row->data.lighting.state;
+		next.color = color;
+		if (row->data.lighting.protocol == SM_LIGHTING_EVISION_V1)
+		{
+			next.mode = SM_EVISION_MODE_STATIC;
+			if (next.brightness == 0)
+			{
+				next.brightness = row->data.lighting.max_brightness;
+			}
+			next.random_color = false;
+		}
+		else
+		{
+			next.mode = SM_XENTA_MODE_STATIC;
+			if (next.brightness < row->data.lighting.min_brightness)
+			{
+				next.brightness = row->data.lighting.max_brightness;
+			}
+		}
+		if (sm_lighting_apply_device(a, &row->data.lighting, &next) == NULL)
+		{
+			update_lighting_row_cells(&a->lighting.arena, row);
+			if (row->id == a->lighting.selected)
+			{
+				a->lighting_draft = row->data.lighting.state;
+			}
+		}
+	}
+	if (a->tab == SM_TAB_LIGHTING)
+	{
+		sm_views_rebind_lighting(a);
+		sm_views_sync_lighting(a);
+	}
+}
+
 void sm_refresh_current(sm_app* a)
 {
 	switch (a->tab)
@@ -749,6 +1152,7 @@ void sm_refresh_current(sm_app* a)
 	case SM_TAB_PROCESSES: sm_refresh_processes(a); break;
 	case SM_TAB_NETWORK: sm_refresh_network(a); break;
 	case SM_TAB_WINDOWS: sm_refresh_windows(a); break;
+	case SM_TAB_LIGHTING: sm_refresh_lighting(a); break;
 	case SM_TAB_ABOUT: sm_refresh_summary(a); break;
 	}
 }
@@ -786,6 +1190,11 @@ bool sm_shows_windows(const sm_app* a)
 	return sm_lists_windows() || a->fixtures;
 }
 
+bool sm_shows_lighting(const sm_app* a)
+{
+	return sm_lighting_supported() || a->fixtures;
+}
+
 /* Shows tab, its list taken afresh; listed says the caller has just taken it, and the moment it was sampled is kept, so
    the next refresh measures its rates from there. */
 static void show_tab(sm_app* a, sm_tab tab, bool listed)
@@ -809,7 +1218,8 @@ static void show_tab(sm_app* a, sm_tab tab, bool listed)
 
 void sm_switch_tab(sm_app* a, sm_tab tab)
 {
-	if (tab == a->tab || (tab == SM_TAB_WINDOWS && !sm_shows_windows(a)))
+	if (tab == a->tab || (tab == SM_TAB_WINDOWS && !sm_shows_windows(a)) ||
+	    (tab == SM_TAB_LIGHTING && !sm_shows_lighting(a)))
 	{
 		return;
 	}
@@ -883,6 +1293,7 @@ void sm_take_sample(sm_app* a)
 			refresh_processes(a, false);
 		}
 	}
+	update_reactive_lighting(a);
 }
 
 double sm_chart_last(const sm_app* a, sm_chart chart)
@@ -1117,6 +1528,7 @@ static sm_table* table_of_control(sm_app* a, uint32_t control)
 	case SM_ID_NETWORK: return &a->network;
 	case SM_ID_WINDOWS: return &a->windows;
 	case SM_ID_PROPERTIES: return &a->properties;
+	case SM_ID_LIGHTING_DEVICES: return &a->lighting;
 	default: return NULL;
 	}
 }
@@ -1136,7 +1548,8 @@ static sm_table* command_table(sm_app* a, uint64_t item, uint32_t control)
 		sm_table* last = table_of_control(a, v->last_list);
 		const bool on_tab = (a->tab == SM_TAB_PROCESSES && (last == &a->processes || last == &a->modules)) ||
 		                    (a->tab == SM_TAB_NETWORK && last == &a->network) ||
-		                    (a->tab == SM_TAB_WINDOWS && (last == &a->windows || last == &a->properties));
+		                    (a->tab == SM_TAB_WINDOWS && (last == &a->windows || last == &a->properties)) ||
+		                    (a->tab == SM_TAB_LIGHTING && last == &a->lighting);
 		t = on_tab ? last : sm_tab_table(a, a->tab);
 	}
 	return t;
@@ -1169,7 +1582,8 @@ static const sm_row* row_of(sm_app* a, uint64_t item, uint32_t control, sm_kind 
 	case SM_KIND_NONE:
 	case SM_KIND_MODULE:
 	case SM_KIND_CONNECTION:
-	case SM_KIND_PROPERTY: break;
+	case SM_KIND_PROPERTY:
+	case SM_KIND_LIGHTING: break;
 	}
 	return NULL;
 }
@@ -1188,6 +1602,7 @@ static const sm_row* show_target(sm_app* a, uint64_t item, uint32_t control)
 	case SM_TAB_WINDOWS: return sm_table_selected_row(&a->windows);
 	case SM_TAB_PERFORMANCE:
 	case SM_TAB_NETWORK:
+	case SM_TAB_LIGHTING:
 	case SM_TAB_ABOUT: break;
 	}
 	return NULL;
@@ -1202,7 +1617,8 @@ static void show_row(sm_app* a, const sm_row* row)
 	case SM_KIND_WINDOW: report(a, sm_show_window_process(&row->data.window, a->alloc)); break;
 	case SM_KIND_NONE:
 	case SM_KIND_CONNECTION:
-	case SM_KIND_PROPERTY: break;
+	case SM_KIND_PROPERTY:
+	case SM_KIND_LIGHTING: break;
 	}
 }
 
@@ -1414,14 +1830,14 @@ void sm_answered(sm_app* a)
 	}
 }
 
-/* The tab step tabs on from the one shown, round the strip, past a tab that is not there. */
+/* The tab step tabs on from the one shown, round the strip, past tabs that are not there. */
 static sm_tab tab_after(const sm_app* a, uint32_t step)
 {
 	uint32_t tab = (uint32_t)a->tab;
 	do
 	{
 		tab = (tab + step) % SM_TAB_COUNT;
-	} while (tab == SM_TAB_WINDOWS && !sm_shows_windows(a));
+	} while ((tab == SM_TAB_WINDOWS && !sm_shows_windows(a)) || (tab == SM_TAB_LIGHTING && !sm_shows_lighting(a)));
 	return (sm_tab)tab;
 }
 
@@ -1439,6 +1855,10 @@ bool sm_run_command(sm_app* a, uint32_t id, uint64_t item, uint32_t control)
 	case SM_CMD_VIEW_WINDOWS:
 		ran = sm_shows_windows(a);
 		sm_switch_tab(a, SM_TAB_WINDOWS);
+		break;
+	case SM_CMD_VIEW_LIGHTING:
+		ran = sm_shows_lighting(a);
+		sm_switch_tab(a, SM_TAB_LIGHTING);
 		break;
 	case SM_CMD_VIEW_ABOUT: sm_switch_tab(a, SM_TAB_ABOUT); break;
 	case SM_CMD_NEXT_TAB: sm_switch_tab(a, tab_after(a, 1)); break;
@@ -1513,6 +1933,27 @@ bool sm_run_command(sm_app* a, uint32_t id, uint64_t item, uint32_t control)
 		}
 		break;
 	}
+	case SM_CMD_LIGHTING_APPLY:
+		ran = a->tab == SM_TAB_LIGHTING && sm_shows_lighting(a);
+		if (ran)
+		{
+			sm_lighting_apply_selected(a);
+		}
+		break;
+	case SM_CMD_LIGHTING_SYNC_ALL:
+		ran = a->tab == SM_TAB_LIGHTING && sm_shows_lighting(a);
+		if (ran)
+		{
+			sm_lighting_sync_all(a);
+		}
+		break;
+	case SM_CMD_LIGHTING_OFF:
+		ran = a->tab == SM_TAB_LIGHTING && sm_shows_lighting(a);
+		if (ran)
+		{
+			sm_lighting_turn_off(a);
+		}
+		break;
 	default: ran = false; break;
 	}
 	a->main_view.menu_item = 0;
@@ -1538,6 +1979,8 @@ void sm_update_commands(sm_app* a)
 	const bool top_window = window && window_row->data.window.parent_id == 0;
 	const bool on_processes = a->tab == SM_TAB_PROCESSES;
 	const bool on_windows = a->tab == SM_TAB_WINDOWS;
+	const bool on_lighting = a->tab == SM_TAB_LIGHTING;
+	const bool lighting_selected = sm_table_selected_row(&a->lighting) != NULL;
 	set_disabled(a, SM_CMD_COPY_ROW,
 	             t == NULL ||
 	                 (sm_table_selected_row(t) == NULL && !module && sm_table_selected_row(&a->properties) == NULL));
@@ -1546,6 +1989,10 @@ void sm_update_commands(sm_app* a)
 	set_disabled(a, SM_CMD_CLOSE_WINDOW, !(on_windows && top_window && sm_can_close_windows()));
 	set_disabled(a, SM_CMD_GO_TO_WINDOW, !(on_processes && process && sm_shows_windows(a)));
 	set_disabled(a, SM_CMD_GO_TO_PROCESS, !(on_windows && window));
+	set_disabled(a, SM_CMD_LIGHTING_APPLY, !(on_lighting && lighting_selected && sm_shows_lighting(a)));
+	set_disabled(a, SM_CMD_LIGHTING_SYNC_ALL,
+	             !(on_lighting && lighting_selected && a->lighting.rows.count >= 2 && sm_shows_lighting(a)));
+	set_disabled(a, SM_CMD_LIGHTING_OFF, !(on_lighting && lighting_selected && sm_shows_lighting(a)));
 	if (w != NULL)
 	{
 		ui_commands_changed(w);
@@ -1577,7 +2024,11 @@ static const ui_command command_table_init[SM_COMMANDS] = {
      .keys = {UI_MOD_CTRL | '2'}},
 	{.id = SM_CMD_VIEW_NETWORK, .text = DD_STR("Network"), .name = DD_STR("view_network"), .keys = {UI_MOD_CTRL | '3'}},
 	{.id = SM_CMD_VIEW_WINDOWS, .text = DD_STR("Windows"), .name = DD_STR("view_windows"), .keys = {UI_MOD_CTRL | '4'}},
-	{.id = SM_CMD_VIEW_ABOUT, .text = DD_STR("About"), .name = DD_STR("view_about"), .keys = {UI_MOD_CTRL | '5'}},
+	{.id = SM_CMD_VIEW_LIGHTING,
+     .text = DD_STR("Lighting"),
+     .name = DD_STR("view_lighting"),
+     .keys = {UI_MOD_CTRL | '5'}},
+	{.id = SM_CMD_VIEW_ABOUT, .text = DD_STR("About"), .name = DD_STR("view_about"), .keys = {UI_MOD_CTRL | '6'}},
 	{.id = SM_CMD_NEXT_TAB,
      .text = DD_STR("Next Tab"),
      .name = DD_STR("view_next_tab"),
@@ -1608,6 +2059,18 @@ static const ui_command command_table_init[SM_COMMANDS] = {
 	/* The links between a process and its windows only move the view, so any session may follow them. */
 	{.id = SM_CMD_GO_TO_WINDOW, .text = DD_STR("Go to Window"), .name = DD_STR("process_go_to_window")},
 	{.id = SM_CMD_GO_TO_PROCESS, .text = DD_STR("Go to Process"), .name = DD_STR("window_go_to_process")},
+	{.id = SM_CMD_LIGHTING_APPLY,
+     .text = DD_STR("Apply Lighting"),
+     .name = DD_STR("lighting_apply"),
+     .tier = UI_AGENT_TIER_WRITE},
+	{.id = SM_CMD_LIGHTING_SYNC_ALL,
+     .text = DD_STR("Sync All Devices"),
+     .name = DD_STR("lighting_sync_all"),
+     .tier = UI_AGENT_TIER_WRITE},
+	{.id = SM_CMD_LIGHTING_OFF,
+     .text = DD_STR("Turn Off"),
+     .name = DD_STR("lighting_off"),
+     .tier = UI_AGENT_TIER_WRITE},
 };
 
 static const ui_menu_entry main_entries[] = {
@@ -1617,6 +2080,7 @@ static const ui_menu_entry main_entries[] = {
 	{.kind = UI_MENU_COMMAND, .command = SM_CMD_VIEW_PROCESSES},
 	{.kind = UI_MENU_COMMAND, .command = SM_CMD_VIEW_NETWORK},
 	{.kind = UI_MENU_COMMAND, .command = SM_CMD_VIEW_WINDOWS},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_VIEW_LIGHTING},
 	{.kind = UI_MENU_COMMAND, .command = SM_CMD_VIEW_ABOUT},
 	{.kind = UI_MENU_SEPARATOR},
 	{.kind = UI_MENU_COMMAND, .command = SM_CMD_NEXT_TAB},
@@ -1652,6 +2116,14 @@ static const ui_menu_entry plain_row_entries[] = {
 	{.kind = UI_MENU_COMMAND, .command = SM_CMD_COPY_ROW},
 };
 
+static const ui_menu_entry lighting_row_entries[] = {
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_COPY_ROW},
+	{.kind = UI_MENU_SEPARATOR},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_LIGHTING_APPLY},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_LIGHTING_SYNC_ALL},
+	{.kind = UI_MENU_COMMAND, .command = SM_CMD_LIGHTING_OFF},
+};
+
 static const ui_menu menus[] = {
 	{.id = SM_MENU_MAIN, .entries = main_entries, .entry_count = sizeof main_entries / sizeof main_entries[0]},
 	{.id = SM_MENU_PROCESS_ROW,
@@ -1666,6 +2138,9 @@ static const ui_menu menus[] = {
 	{.id = SM_MENU_PLAIN_ROW,
      .entries = plain_row_entries,
      .entry_count = sizeof plain_row_entries / sizeof plain_row_entries[0]},
+	{.id = SM_MENU_LIGHTING_ROW,
+     .entries = lighting_row_entries,
+     .entry_count = sizeof lighting_row_entries / sizeof lighting_row_entries[0]},
 };
 
 static ui_color rgb(uint32_t r, uint32_t g, uint32_t b)
@@ -1768,12 +2243,21 @@ static dd_status app_start(void* ctx, const pf_start* start)
 		a->command_states[SM_CMD_GO_TO_WINDOW - 1] = UI_COMMAND_HIDDEN | UI_COMMAND_DISABLED;
 		a->command_states[SM_CMD_GO_TO_PROCESS - 1] = UI_COMMAND_HIDDEN | UI_COMMAND_DISABLED;
 	}
+	if (!sm_shows_lighting(a))
+	{
+		a->command_states[SM_CMD_VIEW_LIGHTING - 1] = UI_COMMAND_HIDDEN | UI_COMMAND_DISABLED;
+		a->command_states[SM_CMD_LIGHTING_APPLY - 1] = UI_COMMAND_HIDDEN | UI_COMMAND_DISABLED;
+		a->command_states[SM_CMD_LIGHTING_SYNC_ALL - 1] = UI_COMMAND_HIDDEN | UI_COMMAND_DISABLED;
+		a->command_states[SM_CMD_LIGHTING_OFF - 1] = UI_COMMAND_HIDDEN | UI_COMMAND_DISABLED;
+	}
 	a->processes.sort_column = -1;
 	a->modules.sort_column = -1;
 	a->network.sort_column = -1;
 	a->windows.sort_column = -1;
 	a->properties.sort_column = -1;
+	a->lighting.sort_column = -1;
 	a->summary_table.sort_column = -1;
+	a->lighting_last_band = -1;
 	/* Processes under the process that started them, open; child windows under their parents, closed. */
 	a->processes.tree = true;
 	a->windows.tree = true;
@@ -1819,6 +2303,7 @@ static void app_stop(void* ctx)
 	sm_table_free(&a->network);
 	sm_table_free(&a->windows);
 	sm_table_free(&a->properties);
+	sm_table_free(&a->lighting);
 	sm_table_free(&a->summary_table);
 	sm_expansion_free(&a->process_tree, a->alloc);
 	sm_expansion_free(&a->window_tree, a->alloc);
