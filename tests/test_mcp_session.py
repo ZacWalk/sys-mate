@@ -34,7 +34,14 @@ def main():
             check("system_processes" in session.server.get("instructions", ""), "instructions describe SysMate tools")
 
             tools = set(session.tools())
-            expected = {"system_performance", "system_processes", "system_network", "system_windows", "system_info"}
+            expected = {
+                "system_performance",
+                "system_processes",
+                "system_network",
+                "system_windows",
+                "system_lighting",
+                "system_info",
+            }
             check(expected.issubset(tools), f"SysMate tools offered ({sorted(expected & tools)})")
 
             perf = session.call("system_performance", {}, check=True)["structuredContent"]
@@ -68,6 +75,11 @@ def main():
             check(isinstance(wins.get("windows"), list), f"system_windows returns windows ({wins.get('total')})")
             check(wins.get("supported") is (sys.platform == "win32"),
                   f"system_windows is supported on Windows alone (supported={wins.get('supported')})")
+
+            lights = session.call("system_lighting", {}, check=True)["structuredContent"]
+            check(isinstance(lights.get("devices"), list), f"system_lighting returns devices ({lights.get('total')})")
+            check(lights.get("supported") is (sys.platform == "win32"),
+                  f"system_lighting is supported on Windows alone (supported={lights.get('supported')})")
 
             si = session.call("system_info", {}, check=True)["structuredContent"]
             summary = si.get("summary", {})

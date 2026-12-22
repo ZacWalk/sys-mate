@@ -12,7 +12,8 @@
 #include <stdio.h>
 #include <string.h>
 
-static const char* const tab_names[SM_TAB_COUNT] = {"Performance", "Processes", "Network", "Windows", "About"};
+static const char* const tab_names[SM_TAB_COUNT] = {"Performance", "Processes", "Network", "Windows", "Lighting",
+                                                    "About"};
 static const char* const chart_names[SM_CHARTS] = {"CPU", "Memory", "Disk", "Network", "GPU", "Handles"};
 
 static dd_string cstr(const char* s)
@@ -557,6 +558,319 @@ static void run_windows(void* ctx, ui_agent_call* call)
 	dd_arena_restore(&a->agent_arena, mark);
 }
 
+/* ---- RGB peripheral lighting ----------------------------------------------------------------------------------- */
+
+static void write_lighting_device_json(txt_json_writer* w, const sm_lighting_device* dev)
+{
+	char hex[8];
+	char id_hex[12];
+	size_t mode_count = 0;
+	const sm_lighting_mode_info* modes = sm_lighting_modes(dev->protocol, &mode_count);
+	size_t m;
+	int n;
+	const size_t hex_len = sm_rgb_format_hex(dev->state.color, hex);
+
+	txt_json_writer_object(w);
+	txt_json_writer_member_text(w, cstr("id"), dev->id);
+	txt_json_writer_member_text(w, cstr("name"), dev->name);
+	txt_json_writer_member_text(w, cstr("vendor"), dev->vendor_label);
+	txt_json_writer_member_text(w, cstr("kind"), sm_lighting_kind_label(dev->kind));
+	txt_json_writer_member_text(w, cstr("protocol"), sm_lighting_protocol_label(dev->protocol));
+	n = snprintf(id_hex, sizeof id_hex, "0x%04X", (unsigned)dev->vendor_id);
+	txt_json_writer_member_text(w, cstr("vendor_id"), dd_string_make((const uint8_t*)id_hex, n > 0 ? (size_t)n : 0));
+	n = snprintf(id_hex, sizeof id_hex, "0x%04X", (unsigned)dev->product_id);
+	txt_json_writer_member_text(w, cstr("product_id"), dd_string_make((const uint8_t*)id_hex, n > 0 ? (size_t)n : 0));
+	txt_json_writer_member_integer(w, cstr("mode_code"), dev->state.mode);
+	txt_json_writer_member_text(w, cstr("mode"), sm_lighting_mode_label(dev->protocol, dev->state.mode));
+	txt_json_writer_member_text(w, cstr("color"), dd_string_make((const uint8_t*)hex, hex_len));
+	txt_json_writer_member_integer(w, cstr("brightness"), dev->state.brightness);
+	txt_json_writer_member_integer(w, cstr("min_brightness"), dev->min_brightness);
+	txt_json_writer_member_integer(w, cstr("max_brightness"), dev->max_brightness);
+	txt_json_writer_member_integer(w, cstr("speed"), dev->state.speed);
+	txt_json_writer_member_integer(w, cstr("direction"), dev->state.direction);
+	txt_json_writer_member_boolean(w, cstr("random_color"), dev->state.random_color);
+	txt_json_writer_member_text(w, cstr("status"), dev->status_text);
+	txt_json_writer_key(w, cstr("modes"));
+	txt_json_writer_array(w);
+	for (m = 0; m < mode_count; ++m)
+	{
+		txt_json_writer_text(w, modes[m].id);
+	}
+	txt_json_writer_end_array(w);
+	txt_json_writer_end_object(w);
+}
+
+static bool lighting_device_matches(const sm_lighting_device* dev, dd_string query)
+{
+	if (query.len == 0 || sm_compare_folded(query, cstr("all")) == 0)
+	{
+		return true;
+	}
+	return sm_compare_folded(dev->id, query) == 0 || sm_contains_folded(dev->name, query) ||
+	       sm_compare_folded(sm_lighting_kind_label(dev->kind), query) == 0;
+}
+
+static void run_lighting(void* ctx, ui_agent_call* call)
+{
+	sm_app* a = sm_app_state();
+	const dd_arena_mark mark = dd_arena_save(&a->agent_arena);
+	const bool supported = sm_shows_lighting(a);
+	sm_lighting_slice slice = {0};
+	ui_agent_result* r = ui_agent_call_result(call);
+	txt_json_writer* w = ui_agent_result_json(r);
+	ld_string_buf text;
+	char line[256];
+	size_t i;
+	int n;
+	(void)ctx;
+
+	if (supported)
+	{
+		(void)sm_lighting_read(a, &a->agent_arena, &slice);
+	}
+	text = text_buffer(&a->agent_arena, 256 + slice.len * 192);
+
+	txt_json_writer_object(w);
+	txt_json_writer_member_boolean(w, cstr("supported"), supported);
+	txt_json_writer_member_text(w, cstr("reactive_source"), sm_reactive_source_label(a->lighting_reactive));
+	txt_json_writer_member_integer(w, cstr("total"), (int64_t)slice.len);
+	txt_json_writer_key(w, cstr("devices"));
+	txt_json_writer_array(w);
+	if (!supported)
+	{
+		ld_string_buf_add(&text, cstr("USB HID RGB lighting control is unavailable on this platform."));
+	}
+	else
+	{
+		n = snprintf(line, sizeof line, "%zu lighting device%s (reactive: ", slice.len, slice.len == 1 ? "" : "s");
+		add_printed(&text, line, n, sizeof line);
+		ld_string_buf_add(&text, sm_reactive_source_label(a->lighting_reactive));
+		ld_string_buf_add(&text, cstr("):"));
+	}
+	for (i = 0; i < slice.len; ++i)
+	{
+		const sm_lighting_device* dev = &slice.p[i];
+		char hex[8];
+		const size_t hex_len = sm_rgb_format_hex(dev->state.color, hex);
+		const dd_string mode_name = sm_lighting_mode_label(dev->protocol, dev->state.mode);
+		write_lighting_device_json(w, dev);
+		ld_string_buf_add(&text, cstr("\n  "));
+		ld_string_buf_add(&text, dev->name);
+		ld_string_buf_add(&text, cstr(" ["));
+		ld_string_buf_add(&text, dev->id);
+		ld_string_buf_add(&text, cstr("]: "));
+		ld_string_buf_add(&text, mode_name);
+		ld_string_buf_add(&text, cstr(" "));
+		ld_string_buf_add(&text, dd_string_make((const uint8_t*)hex, hex_len));
+		n = snprintf(line, sizeof line, " (brightness %u/%u, speed %u/5)", (unsigned)dev->state.brightness,
+		             (unsigned)dev->max_brightness, (unsigned)dev->state.speed);
+		add_printed(&text, line, n, sizeof line);
+	}
+	txt_json_writer_end_array(w);
+	txt_json_writer_end_object(w);
+	ui_agent_result_say(r, ld_string_buf_text(&text));
+	dd_arena_restore(&a->agent_arena, mark);
+}
+
+static void run_lighting_set(void* ctx, ui_agent_call* call)
+{
+	sm_app* a = sm_app_state();
+	const dd_arena_mark mark = dd_arena_save(&a->agent_arena);
+	ui_agent_result* r = ui_agent_call_result(call);
+	const dd_string query = ui_agent_arg_text(call, cstr("device"), cstr("all"));
+	const dd_string mode_arg = ui_agent_arg_text(call, cstr("mode"), none());
+	const dd_string color_arg = ui_agent_arg_text(call, cstr("color"), none());
+	const dd_string reactive_arg = ui_agent_arg_text(call, cstr("reactive_source"), none());
+	const bool sync_all = ui_agent_arg_flag(call, cstr("sync_all"), false);
+	const bool has_brightness = ui_agent_arg_has(call, cstr("brightness"));
+	const bool has_speed = ui_agent_arg_has(call, cstr("speed"));
+	const bool has_direction = ui_agent_arg_has(call, cstr("direction"));
+	const bool has_random = ui_agent_arg_has(call, cstr("random_color"));
+	double brightness_num = 0.0;
+	double speed_num = 0.0;
+	double direction_num = 0.0;
+	sm_rgb_color parsed_color = {0};
+	sm_lighting_slice slice = {0};
+	size_t applied = 0;
+	size_t matched = 0;
+	size_t i;
+	txt_json_writer* w;
+	ld_string_buf text;
+	char line[256];
+	int n;
+	(void)ctx;
+
+	if (!sm_shows_lighting(a))
+	{
+		ui_agent_result_fail(r, cstr("USB HID RGB lighting control is supported on Windows alone."));
+		dd_arena_restore(&a->agent_arena, mark);
+		return;
+	}
+	if (color_arg.len != 0 && !sm_rgb_parse_hex(color_arg, &parsed_color))
+	{
+		ui_agent_result_fail(r, cstr("Invalid hex color. Expected #RRGGBB (for example #00B4FF)."));
+		dd_arena_restore(&a->agent_arena, mark);
+		return;
+	}
+	if (reactive_arg.len != 0)
+	{
+		if (sm_compare_folded(reactive_arg, cstr("manual")) == 0)
+		{
+			sm_lighting_set_reactive(a, SM_REACTIVE_MANUAL);
+		}
+		else if (sm_compare_folded(reactive_arg, cstr("cpu")) == 0 ||
+		         sm_compare_folded(reactive_arg, cstr("cpu_load")) == 0)
+		{
+			sm_lighting_set_reactive(a, SM_REACTIVE_CPU_LOAD);
+		}
+		else if (sm_compare_folded(reactive_arg, cstr("gpu")) == 0 ||
+		         sm_compare_folded(reactive_arg, cstr("gpu_load")) == 0)
+		{
+			sm_lighting_set_reactive(a, SM_REACTIVE_GPU_LOAD);
+		}
+		else
+		{
+			ui_agent_result_fail(r, cstr("Invalid reactive_source. Use manual, cpu or gpu."));
+			dd_arena_restore(&a->agent_arena, mark);
+			return;
+		}
+	}
+	if (has_brightness)
+	{
+		(void)ui_agent_arg_number(call, cstr("brightness"), &brightness_num);
+	}
+	if (has_speed)
+	{
+		(void)ui_agent_arg_number(call, cstr("speed"), &speed_num);
+	}
+	if (has_direction)
+	{
+		(void)ui_agent_arg_number(call, cstr("direction"), &direction_num);
+	}
+
+	(void)sm_lighting_read(a, &a->agent_arena, &slice);
+	for (i = 0; i < slice.len; ++i)
+	{
+		sm_lighting_device* dev = &slice.p[i];
+		sm_lighting_state next;
+		const char* err;
+		if (!lighting_device_matches(dev, query))
+		{
+			continue;
+		}
+		++matched;
+		next = dev->state;
+		if (mode_arg.len != 0)
+		{
+			const sm_lighting_mode_info* info = sm_lighting_find_mode_id(dev->protocol, mode_arg);
+			if (info == NULL)
+			{
+				ui_agent_result_fail(r, cstr("Unknown lighting mode for the target device."));
+				dd_arena_restore(&a->agent_arena, mark);
+				return;
+			}
+			next.mode = info->code;
+		}
+		if (color_arg.len != 0)
+		{
+			next.color = parsed_color;
+		}
+		if (has_brightness)
+		{
+			int b = (int)brightness_num;
+			if (b < (int)dev->min_brightness)
+			{
+				b = (int)dev->min_brightness;
+			}
+			if (b > (int)dev->max_brightness)
+			{
+				b = (int)dev->max_brightness;
+			}
+			next.brightness = (uint8_t)b;
+		}
+		if (has_speed)
+		{
+			int sp = (int)speed_num;
+			if (sp < (int)dev->min_speed)
+			{
+				sp = (int)dev->min_speed;
+			}
+			if (sp > (int)dev->max_speed)
+			{
+				sp = (int)dev->max_speed;
+			}
+			next.speed = (uint8_t)sp;
+		}
+		if (has_direction)
+		{
+			next.direction = direction_num != 0.0 ? 1 : 0;
+		}
+		if (has_random)
+		{
+			next.random_color = ui_agent_arg_flag(call, cstr("random_color"), false);
+		}
+
+		err = sm_lighting_apply_device(a, dev, &next);
+		if (err != NULL)
+		{
+			ui_agent_result_fail(r, cstr(err));
+			dd_arena_restore(&a->agent_arena, mark);
+			return;
+		}
+		++applied;
+
+		if (sync_all)
+		{
+			size_t j;
+			for (j = 0; j < slice.len; ++j)
+			{
+				sm_lighting_state mapped;
+				if (j == i)
+				{
+					continue;
+				}
+				mapped = sm_lighting_map_synced(dev, &dev->state, &slice.p[j]);
+				err = sm_lighting_apply_device(a, &slice.p[j], &mapped);
+				if (err == NULL)
+				{
+					++applied;
+				}
+			}
+			break;
+		}
+	}
+
+	if (matched == 0 && reactive_arg.len == 0)
+	{
+		ui_agent_result_fail(r, cstr("No matching RGB lighting device found."));
+		dd_arena_restore(&a->agent_arena, mark);
+		return;
+	}
+
+	if (a->views_open && a->tab == SM_TAB_LIGHTING)
+	{
+		sm_refresh_lighting(a);
+	}
+
+	w = ui_agent_result_json(r);
+	text = text_buffer(&a->agent_arena, 256 + slice.len * 160);
+	txt_json_writer_object(w);
+	txt_json_writer_member_integer(w, cstr("updated"), (int64_t)applied);
+	txt_json_writer_member_text(w, cstr("reactive_source"), sm_reactive_source_label(a->lighting_reactive));
+	txt_json_writer_key(w, cstr("devices"));
+	txt_json_writer_array(w);
+	for (i = 0; i < slice.len; ++i)
+	{
+		write_lighting_device_json(w, &slice.p[i]);
+	}
+	txt_json_writer_end_array(w);
+	txt_json_writer_end_object(w);
+	n = snprintf(line, sizeof line, "Updated %zu lighting device%s.", applied, applied == 1 ? "" : "s");
+	add_printed(&text, line, n, sizeof line);
+	ui_agent_result_say(r, ld_string_buf_text(&text));
+	dd_arena_restore(&a->agent_arena, mark);
+}
+
 /* ---- What the window shows ------------------------------------------------------------------------------------- */
 
 /* Whether a tree's shown row is in view: no closed row above it. hide_below carries the walk through the rows in
@@ -617,6 +931,24 @@ static void view(void* ctx, ui_agent_out* out, size_t listed)
 			n = snprintf(line, sizeof line, "%s %s ", i == 0 ? ":" : ",", chart_names[i]);
 			add_printed(out->text, line, n, sizeof line);
 			ld_string_buf_add(out->text, sm_chart_value(a, (sm_chart)i, false, &a->agent_arena));
+		}
+	}
+	else if (a->tab == SM_TAB_LIGHTING)
+	{
+		const sm_table* t = &a->lighting;
+		const size_t count = sm_table_shown_count(t);
+		const sm_row* selected = sm_table_selected_row(t);
+		txt_json_writer_member_integer(out->json, cstr("devices"), (int64_t)count);
+		txt_json_writer_member_text(out->json, cstr("reactive_source"),
+		                            sm_reactive_source_label(a->lighting_reactive));
+		n = snprintf(line, sizeof line, ": %zu lighting devices", count);
+		add_printed(out->text, line, n, sizeof line);
+		if (selected != NULL)
+		{
+			const dd_string row = sm_row_text(selected, &a->agent_arena);
+			txt_json_writer_member_text(out->json, cstr("selected"), row);
+			ld_string_buf_add(out->text, cstr(", selected: "));
+			ld_string_buf_add(out->text, row);
 		}
 	}
 	else if (a->tab == SM_TAB_ABOUT)
@@ -748,11 +1080,37 @@ static const ui_agent_tool tools[] = {
 	 .tier = UI_AGENT_TIER_READ,
 	 .flags = UI_AGENT_TOOL_READ_ONLY,
 	 .run = run_windows},
+	{.name = DD_STR("system_lighting"),
+	 .title = DD_STR("List USB HID RGB lighting devices"),
+	 .description = DD_STR("Lists detected compatible USB HID RGB peripherals (EVision V1 keyboards and Xenta 1D57 "
+	                       "wireless mice) with their current mode, hex color, brightness, speed and supported modes "
+	                       "(Windows only: elsewhere it answers supported false)."),
+	 .input_schema = DD_STR("{\"type\":\"object\",\"additionalProperties\":false}"),
+	 .tier = UI_AGENT_TIER_READ,
+	 .flags = UI_AGENT_TOOL_READ_ONLY,
+	 .run = run_lighting},
+	{.name = DD_STR("system_lighting_set"),
+	 .title = DD_STR("Configure USB HID RGB peripheral lighting"),
+	 .description = DD_STR("Sets mode, hex color (#RRGGBB), brightness, speed, direction, random_color, sync_all or "
+	                       "telemetry reactive_source (manual/cpu/gpu) on compatible USB HID RGB peripherals."),
+	 .input_schema = DD_STR("{\"type\":\"object\",\"properties\":{\"device\":{\"type\":\"string\",\"description\":"
+	                        "\"Device id, name substring, keyboard, mouse or all (default all)\"},"
+	                        "\"mode\":{\"type\":\"string\",\"description\":\"Effect mode id or label (e.g. static, "
+	                        "breathing, wave, neon, off)\"},\"color\":{\"type\":\"string\",\"description\":"
+	                        "\"Hex color #RRGGBB (e.g. #00B4FF)\"},\"brightness\":{\"type\":\"integer\",\"minimum\":0,"
+	                        "\"maximum\":8},\"speed\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},"
+	                        "\"direction\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":1},"
+	                        "\"random_color\":{\"type\":\"boolean\"},\"sync_all\":{\"type\":\"boolean\"},"
+	                        "\"reactive_source\":{\"type\":\"string\",\"enum\":[\"manual\",\"cpu\",\"gpu\"]}},"
+	                        "\"additionalProperties\":false}"),
+	 .tier = UI_AGENT_TIER_WRITE,
+	 .flags = UI_AGENT_TOOL_IDEMPOTENT,
+	 .run = run_lighting_set},
 };
 
 static const ui_agent_topic topics[] = {
 	{DD_STR("overview"),
-	 DD_STR("System inspection in SysMate over MCP:\n"
+	 DD_STR("System inspection and peripheral lighting in SysMate over MCP:\n"
 	        "- system_performance returns CPU %, memory used/available/total, disk free/total, network throughput, "
 	        "GPU % and handle count.\n"
 	        "- system_processes lists running processes filtered by name/path/PID and sorted by memory, name or pid; "
@@ -761,9 +1119,11 @@ static const ui_agent_topic topics[] = {
 	        "address, state (e.g. LISTEN), process name or PID.\n"
 	        "- system_windows lists visible top-level windows with title, class, PID, TID, handle, rect and styles "
 	        "(Windows only, where the Windows tab is).\n"
+	        "- system_lighting lists compatible USB HID RGB keyboards and mice with current state and modes (Windows "
+	        "only); system_lighting_set (write tier) updates their color, mode, brightness, speed or reactive sync.\n"
 	        "- system_info returns OS, CPU, GPU, memory, disk and uptime summary.\n"
-	        "- run_command view_performance / view_processes / view_network / view_windows / view_about switches "
-	        "tabs before a screenshot; view_windows only on Windows.")},
+	        "- run_command view_performance / view_processes / view_network / view_windows / view_lighting / "
+	        "view_about switches tabs before a screenshot; view_windows and view_lighting only on Windows.")},
 };
 /* clang-format on */
 
@@ -774,8 +1134,9 @@ static const ui_agent_app agent = {
                            "CPU/memory/disk/network/GPU/handles readings, system_processes to list/sort/filter running "
                            "processes and inspect a process's loaded modules, system_network to inspect active TCP/UDP "
                            "sockets and listening ports, system_windows to list top-level desktop windows and their "
-                           "properties, and system_info for hardware and OS summary. All five tools are read-only and "
-                           "also work standalone with -tool:<name>."),
+                           "properties, system_lighting to inspect compatible USB HID RGB peripherals (and "
+                           "system_lighting_set with write tier to configure them), and system_info for hardware and "
+                           "OS summary. The read-only tools also work standalone with -tool:<name>."),
 	.topics = topics,
 	.topic_count = sizeof topics / sizeof topics[0],
 	.tools = tools,
