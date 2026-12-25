@@ -864,11 +864,12 @@ static void tree_order(sm_table* table)
 		while (top != 0 && count < m)
 		{
 			const uint32_t r = stack[--top];
-			const uint8_t depth = rows[r].depth;
+			const uint32_t depth = rows[r].depth;
 			out[count++] = r;
 			for (uint32_t c = first[r]; c != SM_NO_PARENT && top < m; c = next[c])
 			{
-				rows[c].depth = depth < UINT8_MAX ? (uint8_t)(depth + 1) : UINT8_MAX;
+				/* A row's depth is below the m rows shown, so it never wraps. */
+				rows[c].depth = depth + 1;
 				stack[top++] = c;
 			}
 		}

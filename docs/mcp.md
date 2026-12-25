@@ -75,8 +75,15 @@ under a closed row, and the text indents each row two spaces a level. Network gr
 alone, where the Windows tab also shows their child windows. The Windows tab's finder follows the system's pointer,
 so an agent's press on it does nothing; `system_windows` lists the top-level windows in the tab.
 On Windows, `system_processes` reports and sorts by the whole working set (`working_set_bytes`), where the Processes
-tab shows the private working set. When you pass `pid`, use a positive 32-bit unsigned integer. The result includes
-`modules_available`; `false` means the modules could not be read, rather than a successful empty list.
+tab shows the private working set. A process whose working set could not be read has `working_set_bytes` `null` and
+`memory` `"n/a"`, and sorts after every process with a reading. When you pass `pid`, use a positive 32-bit unsigned
+integer. The result includes `modules_available`; `false` means the modules could not be read, rather than a successful
+empty list.
+
+`system_processes`, `system_network` and `system_windows` return at most `limit` items, and fewer where more would not
+fit in one answer's 256 KiB of structured content. `total` counts every match, `returned` the items listed, and
+`truncated` is `true` where the list stopped short of `limit` for room; narrow `filter` or lower `limit` to see the rest.
+With `pid`, `modules_returned` and `modules_truncated` say the same of `modules`.
 
 Windows searches for LampArrays asynchronously; repeat `system_lighting` in the same session if the first call
 doesn't list them yet. Listing devices does not acquire lighting control. To change a LampArray, use a visible
@@ -85,6 +92,10 @@ session (`-mcp-ui:visible`) and let Windows grant the foreground window control.
 For LampArray and [RGB Fusion](monitoring.md#rgb-lighting), the returned color is a starting or last applied color,
 not device readback. The brightness input of 0–8 scales to 0–100, and `static` and `off` are the supported modes.
 When `sync_all` only succeeds on some devices, `updated` counts successful writes and `status` explains individual failures.
+`system_lighting_set` checks every argument and every named device's new state before writing anything, so a call
+rejected for a bad mode, color or device changes nothing. Where a named device then fails to take its state, the call
+is an error, the other devices still take theirs, `failed` counts the failed writes and `reactive_source` is left as it
+was.
 
 ## Example workflows
 

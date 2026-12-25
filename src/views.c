@@ -438,7 +438,7 @@ static const ui_field process_fields[] = {
      .text = DD_STR("Network"),
      .width = 105,
      .flags = UI_FIELD_RIGHT | UI_FIELD_SORT},
-	{.use = UI_USE_DEPTH, .type = UI_TYPE_U8, .at = (uint32_t)offsetof(sm_row, depth)},
+	{.use = UI_USE_DEPTH, .type = UI_TYPE_U32, .at = (uint32_t)offsetof(sm_row, depth)},
 };
 
 static const ui_field module_fields[] = {
@@ -503,7 +503,7 @@ static const ui_field connection_fields[] = {
      .text = DD_STR("Remote Name"),
      .width = 160,
      .flags = UI_FIELD_SORT},
-	{.use = UI_USE_DEPTH, .type = UI_TYPE_U8, .at = (uint32_t)offsetof(sm_row, depth)},
+	{.use = UI_USE_DEPTH, .type = UI_TYPE_U32, .at = (uint32_t)offsetof(sm_row, depth)},
 };
 
 static const ui_field window_fields[] = {
@@ -533,7 +533,7 @@ static const ui_field window_fields[] = {
      .text = DD_STR("Handle"),
      .width = 100,
      .flags = UI_FIELD_SORT},
-	{.use = UI_USE_DEPTH, .type = UI_TYPE_U8, .at = (uint32_t)offsetof(sm_row, depth)},
+	{.use = UI_USE_DEPTH, .type = UI_TYPE_U32, .at = (uint32_t)offsetof(sm_row, depth)},
 };
 
 static const ui_field property_fields[] = {

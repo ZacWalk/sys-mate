@@ -642,7 +642,7 @@ static void add_child_row(sm_table* table, uint64_t id, const char* name, uint32
 	}
 }
 
-static bool tree_shows(dd_test* t, const sm_table* table, const uint64_t* ids, const uint8_t* depths, size_t count)
+static bool tree_shows(dd_test* t, const sm_table* table, const uint64_t* ids, const uint32_t* depths, size_t count)
 {
 	bool same = DD_EXPECT_EQ_U64(t, count, sm_table_shown_count(table));
 	for (size_t i = 0; same && i < count; ++i)
@@ -657,9 +657,9 @@ static bool tree_shows(dd_test* t, const sm_table* table, const uint64_t* ids, c
 static void test_tree_depth_first_sorted(dd_test* t)
 {
 	static const uint64_t ascending[] = {5, 1, 3, 4, 2};
-	static const uint8_t ascending_depths[] = {0, 0, 1, 2, 1};
+	static const uint32_t ascending_depths[] = {0, 0, 1, 2, 1};
 	static const uint64_t descending[] = {1, 2, 3, 4, 5};
-	static const uint8_t descending_depths[] = {0, 1, 1, 2, 0};
+	static const uint32_t descending_depths[] = {0, 1, 1, 2, 0};
 	sm_table table;
 	memset(&table, 0, sizeof table);
 	table.sort_column = -1;
@@ -681,7 +681,7 @@ static void test_tree_depth_first_sorted(dd_test* t)
 static void test_tree_filter_shows_ancestors(dd_test* t)
 {
 	static const uint64_t vim[] = {1, 3, 4};
-	static const uint8_t vim_depths[] = {0, 1, 2};
+	static const uint32_t vim_depths[] = {0, 1, 2};
 	sm_table table;
 	memset(&table, 0, sizeof table);
 	table.sort_column = SM_PROCESS_NAME;
@@ -732,6 +732,37 @@ static void test_tree_reused_pid_and_loops(dd_test* t)
 		}
 		DD_EXPECT_EQ_U64(t, 0x3Eu, seen);
 		DD_EXPECT_EQ_U64(t, 1, deep); /* one of the loop's two rows under the other */
+	}
+	sm_table_free(&table);
+}
+
+/* A chain deeper than a byte can count keeps each row one level below its parent, so the deepest rows still nest. */
+static void test_tree_deep_chain(dd_test* t)
+{
+	enum
+	{
+		CHAIN = 300
+	};
+	sm_table table;
+	memset(&table, 0, sizeof table);
+	table.sort_column = -1;
+	table.tree = true;
+	sm_table_begin(&table, t->alloc);
+	for (uint32_t i = 0; i < CHAIN; ++i)
+	{
+		add_child_row(&table, i + 1, "link", i + 1, i, i + 1);
+	}
+	sm_table_finish(&table, dd_string_make(NULL, 0));
+	if (DD_EXPECT_EQ_U64(t, CHAIN, sm_table_shown_count(&table)))
+	{
+		for (uint32_t i = 0; i < CHAIN; ++i)
+		{
+			const sm_row* row = sm_table_shown_row(&table, i);
+			if (!DD_EXPECT_EQ_U64(t, i + 1, row->id) || !DD_EXPECT_EQ_U64(t, i, row->depth))
+			{
+				break;
+			}
+		}
 	}
 	sm_table_free(&table);
 }
@@ -856,6 +887,7 @@ static const dd_test_case model_cases[] = {
 	{"tree_depth_first_sorted", test_tree_depth_first_sorted},
 	{"tree_filter_shows_ancestors", test_tree_filter_shows_ancestors},
 	{"tree_reused_pid_and_loops", test_tree_reused_pid_and_loops},
+	{"tree_deep_chain", test_tree_deep_chain},
 	{"tree_expansion_set", test_tree_expansion_set},
 };
 

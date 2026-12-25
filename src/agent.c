@@ -78,6 +78,60 @@ static const sm_row* row_at(const sm_table* t, size_t i)
 	return (const sm_row*)(t->rows.items + i * sizeof(sm_row));
 }
 
+/* ---- The structured content's room ----------------------------------------------------------------------------- */
+
+/* A result's structure holds ui_agent_config.result_bytes, whose default SysMate keeps; a document that does not fit is
+   left out of the answer altogether. A list therefore stops at the item that would not fit, keeping JSON_TAIL bytes
+   for the members and brackets that close the document, and says that it stopped. */
+enum
+{
+	JSON_BYTES = 256 * 1024,
+	JSON_TAIL = 1024
+};
+
+typedef void sm_json_item(txt_json_writer* w, const void* item, dd_arena* arena);
+
+/* The bytes w's document may still take before the room kept to close it. */
+static size_t json_room(const txt_json_writer* w)
+{
+	const size_t used = txt_json_writer_length(w) + JSON_TAIL;
+	return used < JSON_BYTES ? JSON_BYTES - used : 0;
+}
+
+/* The bytes an item takes as an array's element, the comma before it included: written once to a writer with no
+   storage, which counts what it drops. */
+static size_t json_item_bytes(sm_json_item* write, const void* item, dd_arena* arena)
+{
+	txt_json_writer probe;
+	uint8_t storage = 0;
+	txt_json_writer_init(&probe, dd_slice_u8_make(&storage, 0));
+	write(&probe, item, arena);
+	return txt_json_writer_length(&probe) + 1;
+}
+
+/* Takes an item's bytes from room where they fit: false, room unchanged, where they do not. */
+static bool json_take(size_t* room, sm_json_item* write, const void* item, dd_arena* arena)
+{
+	const size_t bytes = json_item_bytes(write, item, arena);
+	if (bytes > *room)
+	{
+		return false;
+	}
+	*room -= bytes;
+	return true;
+}
+
+/* The members that say how much of a list was returned, and the words that say it was cut. */
+static void json_returned(txt_json_writer* w, ld_string_buf* text, size_t returned, bool truncated)
+{
+	txt_json_writer_member_integer(w, cstr("returned"), (int64_t)returned);
+	txt_json_writer_member_boolean(w, cstr("truncated"), truncated);
+	if (truncated)
+	{
+		ld_string_buf_add(text, cstr("\n(The rest do not fit in one answer: narrow the filter or lower the limit.)"));
+	}
+}
+
 /* ---- The order ------------------------------------------------------------------------------------------------- */
 
 typedef int32_t sm_row_order(const sm_row* left, const sm_row* right);
@@ -95,11 +149,21 @@ static int32_t by_name(const sm_row* left, const sm_row* right)
 	return order != 0 ? order : by_pid(left, right);
 }
 
-/* The most memory first. */
+/* The most memory first; a process whose working set could not be read last. */
 static int32_t by_memory(const sm_row* left, const sm_row* right)
 {
+	const bool l_known = (left->data.process.counters & SM_PROCESS_HAS_WORKING_SET) != 0;
+	const bool r_known = (right->data.process.counters & SM_PROCESS_HAS_WORKING_SET) != 0;
 	const uint64_t l = left->data.process.working_set;
 	const uint64_t r = right->data.process.working_set;
+	if (l_known != r_known)
+	{
+		return l_known ? -1 : 1;
+	}
+	if (!l_known)
+	{
+		return by_pid(left, right);
+	}
 	return l > r ? -1 : l < r ? 1 : by_pid(left, right);
 }
 
@@ -245,6 +309,43 @@ static void run_info(void* ctx, ui_agent_call* call)
 
 /* ---- Processes, with their modules ----------------------------------------------------------------------------- */
 
+/* A process's working set as the words say it: "n/a" where it could not be read. */
+static dd_string working_set_text(const sm_process* p, dd_arena* arena)
+{
+	return (p->counters & SM_PROCESS_HAS_WORKING_SET) != 0 ? sm_format_bytes(arena, p->working_set) : cstr("n/a");
+}
+
+static void write_process_json(txt_json_writer* w, const void* item, dd_arena* arena)
+{
+	const sm_process* p = (const sm_process*)item;
+	txt_json_writer_object(w);
+	txt_json_writer_member_text(w, cstr("name"), p->name);
+	txt_json_writer_member_integer(w, cstr("pid"), p->pid);
+	txt_json_writer_key(w, cstr("working_set_bytes"));
+	if ((p->counters & SM_PROCESS_HAS_WORKING_SET) != 0)
+	{
+		txt_json_writer_integer(w, (int64_t)p->working_set);
+	}
+	else
+	{
+		txt_json_writer_null(w);
+	}
+	txt_json_writer_member_text(w, cstr("memory"), working_set_text(p, arena));
+	txt_json_writer_member_text(w, cstr("path"), p->path);
+	txt_json_writer_end_object(w);
+}
+
+static void write_module_json(txt_json_writer* w, const void* item, dd_arena* arena)
+{
+	const sm_module* m = (const sm_module*)item;
+	(void)arena;
+	txt_json_writer_object(w);
+	txt_json_writer_member_text(w, cstr("name"), m->name);
+	txt_json_writer_member_text(w, cstr("path"), m->path);
+	txt_json_writer_member_integer(w, cstr("size_bytes"), (int64_t)m->size);
+	txt_json_writer_end_object(w);
+}
+
 static void run_processes(void* ctx, ui_agent_call* call)
 {
 	sm_app* a = sm_app_state();
@@ -261,6 +362,9 @@ static void run_processes(void* ctx, ui_agent_call* call)
 	uint32_t* order;
 	uint32_t* spare;
 	size_t kept = 0;
+	size_t wanted;
+	size_t shown;
+	size_t room;
 	size_t size = 512;
 	size_t i;
 	ui_agent_result* r = ui_agent_call_result(call);
@@ -328,53 +432,65 @@ static void run_processes(void* ctx, ui_agent_call* call)
 	{
 		sort_rows(&processes, order, spare, kept, by_memory);
 	}
-	text = text_buffer(&a->agent_arena, size + 128);
+	text = text_buffer(&a->agent_arena, size + 256);
 
 	txt_json_writer_object(w);
 	txt_json_writer_member_integer(w, cstr("total"), (int64_t)kept);
 	txt_json_writer_key(w, cstr("processes"));
 	txt_json_writer_array(w);
-	n = snprintf(line, sizeof line, "%zu matching processes (showing %zu):", kept, smaller(kept, limit));
+	room = json_room(w);
+	wanted = smaller(kept, limit);
+	for (shown = 0; shown < wanted; ++shown)
+	{
+		if (!json_take(&room, write_process_json, &row_at(&processes, order[shown])->data.process, &a->agent_arena))
+		{
+			break;
+		}
+	}
+	n = snprintf(line, sizeof line, "%zu matching processes (showing %zu):", kept, shown);
 	add_printed(&text, line, n, sizeof line);
-	for (i = 0; i < kept && i < limit; ++i)
+	for (i = 0; i < shown; ++i)
 	{
 		const sm_process* p = &row_at(&processes, order[i])->data.process;
-		const dd_string memory = sm_format_bytes(&a->agent_arena, p->working_set);
-		txt_json_writer_object(w);
-		txt_json_writer_member_text(w, cstr("name"), p->name);
-		txt_json_writer_member_integer(w, cstr("pid"), p->pid);
-		txt_json_writer_member_integer(w, cstr("working_set_bytes"), (int64_t)p->working_set);
-		txt_json_writer_member_text(w, cstr("memory"), memory);
-		txt_json_writer_member_text(w, cstr("path"), p->path);
-		txt_json_writer_end_object(w);
+		write_process_json(w, p, &a->agent_arena);
 		ld_string_buf_add(&text, cstr("\n  "));
 		ld_string_buf_add(&text, p->name);
 		n = snprintf(line, sizeof line, " (PID %" PRIu32 "): ", p->pid);
 		add_printed(&text, line, n, sizeof line);
-		ld_string_buf_add(&text, memory);
+		ld_string_buf_add(&text, working_set_text(p, &a->agent_arena));
 	}
 	txt_json_writer_end_array(w);
+	json_returned(w, &text, shown, shown < wanted);
 	if (has_pid)
 	{
+		const size_t module_count = modules_read ? modules.rows.count : 0;
+		size_t modules_shown;
 		txt_json_writer_member_boolean(w, cstr("modules_available"), modules_read);
 		txt_json_writer_key(w, cstr("modules"));
 		txt_json_writer_array(w);
-		const size_t module_count = modules_read ? modules.rows.count : 0;
-		for (i = 0; i < module_count; ++i)
+		room = json_room(w);
+		for (modules_shown = 0; modules_shown < module_count; ++modules_shown)
 		{
-			const sm_module* m = &row_at(&modules, i)->data.module;
-			txt_json_writer_object(w);
-			txt_json_writer_member_text(w, cstr("name"), m->name);
-			txt_json_writer_member_text(w, cstr("path"), m->path);
-			txt_json_writer_member_integer(w, cstr("size_bytes"), (int64_t)m->size);
-			txt_json_writer_end_object(w);
+			const sm_module* m = &row_at(&modules, modules_shown)->data.module;
+			if (!json_take(&room, write_module_json, m, &a->agent_arena))
+			{
+				break;
+			}
+			write_module_json(w, m, &a->agent_arena);
 		}
 		txt_json_writer_end_array(w);
+		txt_json_writer_member_integer(w, cstr("modules_returned"), (int64_t)modules_shown);
+		txt_json_writer_member_boolean(w, cstr("modules_truncated"), modules_shown < module_count);
 		n = snprintf(line, sizeof line, "\nModules (%zu): ", module_count);
 		add_printed(&text, line, n, sizeof line);
 		if (module_count != 0)
 		{
 			ld_string_buf_add(&text, cstr("listed in structuredContent"));
+			if (modules_shown < module_count)
+			{
+				n = snprintf(line, sizeof line, " (the first %zu, as many as fit in one answer)", modules_shown);
+				add_printed(&text, line, n, sizeof line);
+			}
 		}
 		else
 		{
@@ -397,6 +513,20 @@ static bool connection_matches(const sm_connection* c, dd_string filter)
 	       pid_matches(c->pid, filter);
 }
 
+static void write_connection_json(txt_json_writer* w, const void* item, dd_arena* arena)
+{
+	const sm_connection* c = (const sm_connection*)item;
+	(void)arena;
+	txt_json_writer_object(w);
+	txt_json_writer_member_text(w, cstr("protocol"), c->protocol);
+	txt_json_writer_member_text(w, cstr("local"), c->local_address);
+	txt_json_writer_member_text(w, cstr("remote"), c->remote_address);
+	txt_json_writer_member_text(w, cstr("state"), c->state);
+	txt_json_writer_member_integer(w, cstr("pid"), c->pid);
+	txt_json_writer_member_text(w, cstr("process"), c->process_name);
+	txt_json_writer_end_object(w);
+}
+
 static void run_network(void* ctx, ui_agent_call* call)
 {
 	sm_app* a = sm_app_state();
@@ -406,6 +536,9 @@ static void run_network(void* ctx, ui_agent_call* call)
 	sm_table t;
 	size_t total = 0;
 	size_t shown = 0;
+	size_t said;
+	size_t wanted;
+	size_t room;
 	size_t size = 512;
 	size_t i;
 	ui_agent_result* r = ui_agent_call_result(call);
@@ -432,30 +565,37 @@ static void run_network(void* ctx, ui_agent_call* call)
 			        c->process_name.len + 32;
 		}
 	}
-	text = text_buffer(&a->agent_arena, size);
+	text = text_buffer(&a->agent_arena, size + 256);
 
 	txt_json_writer_object(w);
 	txt_json_writer_member_integer(w, cstr("total"), (int64_t)total);
 	txt_json_writer_key(w, cstr("connections"));
 	txt_json_writer_array(w);
-	n = snprintf(line, sizeof line, "%zu connections (showing %zu):", total, smaller(total, limit));
+	room = json_room(w);
+	wanted = smaller(total, limit);
+	for (i = 0; i < t.rows.count && shown < wanted; ++i)
+	{
+		const sm_connection* c = &row_at(&t, i)->data.connection;
+		if (connection_matches(c, filter))
+		{
+			if (!json_take(&room, write_connection_json, c, &a->agent_arena))
+			{
+				break;
+			}
+			++shown;
+		}
+	}
+	n = snprintf(line, sizeof line, "%zu connections (showing %zu):", total, shown);
 	add_printed(&text, line, n, sizeof line);
-	for (i = 0; i < t.rows.count && shown < limit; ++i)
+	for (i = 0, said = 0; i < t.rows.count && said < shown; ++i)
 	{
 		const sm_connection* c = &row_at(&t, i)->data.connection;
 		if (!connection_matches(c, filter))
 		{
 			continue;
 		}
-		++shown;
-		txt_json_writer_object(w);
-		txt_json_writer_member_text(w, cstr("protocol"), c->protocol);
-		txt_json_writer_member_text(w, cstr("local"), c->local_address);
-		txt_json_writer_member_text(w, cstr("remote"), c->remote_address);
-		txt_json_writer_member_text(w, cstr("state"), c->state);
-		txt_json_writer_member_integer(w, cstr("pid"), c->pid);
-		txt_json_writer_member_text(w, cstr("process"), c->process_name);
-		txt_json_writer_end_object(w);
+		++said;
+		write_connection_json(w, c, &a->agent_arena);
 		ld_string_buf_add(&text, cstr("\n  "));
 		ld_string_buf_add(&text, c->protocol);
 		ld_string_buf_add(&text, cstr(" "));
@@ -470,6 +610,7 @@ static void run_network(void* ctx, ui_agent_call* call)
 		add_printed(&text, line, n, sizeof line);
 	}
 	txt_json_writer_end_array(w);
+	json_returned(w, &text, shown, shown < wanted);
 	txt_json_writer_end_object(w);
 	ui_agent_result_say(r, ld_string_buf_text(&text));
 	sm_table_free(&t);
@@ -484,6 +625,27 @@ static bool window_matches(const sm_window* win, dd_string filter)
 	       pid_matches(win->pid, filter);
 }
 
+static void write_window_json(txt_json_writer* w, const void* item, dd_arena* arena)
+{
+	const sm_window* win = (const sm_window*)item;
+	char handle[32];
+	const int handle_n = snprintf(handle, sizeof handle, "0x%" PRIX64, win->window_id);
+	txt_json_writer_object(w);
+	txt_json_writer_member_text(w, cstr("title"), win->title);
+	txt_json_writer_member_text(w, cstr("class"), win->class_name);
+	txt_json_writer_member_integer(w, cstr("pid"), win->pid);
+	txt_json_writer_member_integer(w, cstr("tid"), win->tid);
+	txt_json_writer_member_text(w, cstr("handle"),
+	                            dd_string_make((const uint8_t*)handle, handle_n > 0 ? (size_t)handle_n : 0));
+	txt_json_writer_member_integer(w, cstr("left"), win->bounds.left);
+	txt_json_writer_member_integer(w, cstr("top"), win->bounds.top);
+	txt_json_writer_member_integer(w, cstr("width"), (int64_t)win->bounds.right - win->bounds.left);
+	txt_json_writer_member_integer(w, cstr("height"), (int64_t)win->bounds.bottom - win->bounds.top);
+	txt_json_writer_member_text(w, cstr("style"), sm_format_hex(arena, win->style));
+	txt_json_writer_member_text(w, cstr("ex_style"), sm_format_hex(arena, win->extended_style));
+	txt_json_writer_end_object(w);
+}
+
 static void run_windows(void* ctx, ui_agent_call* call)
 {
 	sm_app* a = sm_app_state();
@@ -494,6 +656,9 @@ static void run_windows(void* ctx, ui_agent_call* call)
 	sm_table t;
 	size_t total = 0;
 	size_t shown = 0;
+	size_t said;
+	size_t wanted;
+	size_t room;
 	size_t size = 512;
 	size_t i;
 	ui_agent_result* r = ui_agent_call_result(call);
@@ -519,50 +684,48 @@ static void run_windows(void* ctx, ui_agent_call* call)
 			size += win->title.len + win->class_name.len + 64;
 		}
 	}
-	text = text_buffer(&a->agent_arena, size);
+	text = text_buffer(&a->agent_arena, size + 256);
 
 	txt_json_writer_object(w);
 	txt_json_writer_member_boolean(w, cstr("supported"), supported);
 	txt_json_writer_member_integer(w, cstr("total"), (int64_t)total);
 	txt_json_writer_key(w, cstr("windows"));
 	txt_json_writer_array(w);
+	room = json_room(w);
+	wanted = smaller(total, limit);
+	for (i = 0; i < t.rows.count && shown < wanted; ++i)
+	{
+		const sm_window* win = &row_at(&t, i)->data.window;
+		if (win->parent_id == 0 && window_matches(win, filter))
+		{
+			if (!json_take(&room, write_window_json, win, &a->agent_arena))
+			{
+				break;
+			}
+			++shown;
+		}
+	}
 	if (supported)
 	{
-		n = snprintf(line, sizeof line, "%zu windows (showing %zu):", total, smaller(total, limit));
+		n = snprintf(line, sizeof line, "%zu windows (showing %zu):", total, shown);
 		add_printed(&text, line, n, sizeof line);
 	}
 	else
 	{
 		ld_string_buf_add(&text, cstr("Top-level window listing is unavailable on this platform."));
 	}
-	for (i = 0; i < t.rows.count && shown < limit; ++i)
+	for (i = 0, said = 0; i < t.rows.count && said < shown; ++i)
 	{
 		const sm_window* win = &row_at(&t, i)->data.window;
 		const int64_t width = (int64_t)win->bounds.right - win->bounds.left;
 		const int64_t height = (int64_t)win->bounds.bottom - win->bounds.top;
-		char handle[32];
-		int handle_n;
 		/* The tool lists top-level windows; the Windows tab shows their children under them. */
 		if (win->parent_id != 0 || !window_matches(win, filter))
 		{
 			continue;
 		}
-		++shown;
-		handle_n = snprintf(handle, sizeof handle, "0x%" PRIX64, win->window_id);
-		txt_json_writer_object(w);
-		txt_json_writer_member_text(w, cstr("title"), win->title);
-		txt_json_writer_member_text(w, cstr("class"), win->class_name);
-		txt_json_writer_member_integer(w, cstr("pid"), win->pid);
-		txt_json_writer_member_integer(w, cstr("tid"), win->tid);
-		txt_json_writer_member_text(w, cstr("handle"),
-		                            dd_string_make((const uint8_t*)handle, handle_n > 0 ? (size_t)handle_n : 0));
-		txt_json_writer_member_integer(w, cstr("left"), win->bounds.left);
-		txt_json_writer_member_integer(w, cstr("top"), win->bounds.top);
-		txt_json_writer_member_integer(w, cstr("width"), width);
-		txt_json_writer_member_integer(w, cstr("height"), height);
-		txt_json_writer_member_text(w, cstr("style"), sm_format_hex(&a->agent_arena, win->style));
-		txt_json_writer_member_text(w, cstr("ex_style"), sm_format_hex(&a->agent_arena, win->extended_style));
-		txt_json_writer_end_object(w);
+		++said;
+		write_window_json(w, win, &a->agent_arena);
 		ld_string_buf_add(&text, cstr("\n  \""));
 		ld_string_buf_add(&text, win->title);
 		ld_string_buf_add(&text, cstr("\" ["));
@@ -571,6 +734,7 @@ static void run_windows(void* ctx, ui_agent_call* call)
 		add_printed(&text, line, n, sizeof line);
 	}
 	txt_json_writer_end_array(w);
+	json_returned(w, &text, shown, shown < wanted);
 	txt_json_writer_end_object(w);
 	ui_agent_result_say(r, ld_string_buf_text(&text));
 	sm_table_free(&t);
@@ -698,30 +862,145 @@ static void run_lighting(void* ctx, ui_agent_call* call)
 	dd_arena_restore(&a->agent_arena, mark);
 }
 
+/* What a system_lighting_set call asks of each device it names. */
+typedef struct sm_lighting_request
+{
+	dd_string mode;
+	bool has_color;
+	sm_rgb_color color;
+	bool has_brightness;
+	double brightness;
+	bool has_speed;
+	double speed;
+	bool has_direction;
+	double direction;
+	bool has_random;
+	bool random_color;
+} sm_lighting_request;
+
+/* What a call does to a device: nothing, what it asks, or the state synced from the device it names. */
+enum
+{
+	LIGHTING_UNTOUCHED,
+	LIGHTING_TARGET,
+	LIGHTING_SYNCED
+};
+
+static bool parse_reactive_source(dd_string text, sm_reactive_source* out)
+{
+	if (sm_compare_folded(text, cstr("manual")) == 0)
+	{
+		*out = SM_REACTIVE_MANUAL;
+		return true;
+	}
+	if (sm_compare_folded(text, cstr("cpu")) == 0 || sm_compare_folded(text, cstr("cpu_load")) == 0)
+	{
+		*out = SM_REACTIVE_CPU_LOAD;
+		return true;
+	}
+	if (sm_compare_folded(text, cstr("gpu")) == 0 || sm_compare_folded(text, cstr("gpu_load")) == 0)
+	{
+		*out = SM_REACTIVE_GPU_LOAD;
+		return true;
+	}
+	return false;
+}
+
+/* The state a device takes for the request, in next; or why it cannot, with nothing written to it. */
+static const char* lighting_next_state(const sm_app* a, const sm_lighting_device* dev, const sm_lighting_request* q,
+                                       sm_lighting_state* next)
+{
+	*next = dev->state;
+	if (!a->fixtures && dev->transport_path.len == 0)
+	{
+		return "Device transport path is unavailable.";
+	}
+	if (q->mode.len != 0)
+	{
+		const sm_lighting_mode_info* info = sm_lighting_find_mode_id(dev->protocol, q->mode);
+		if (info == NULL)
+		{
+			return "Unknown lighting mode for the target device.";
+		}
+		next->mode = info->code;
+	}
+	if (q->has_color)
+	{
+		next->color = q->color;
+	}
+	if (q->has_brightness)
+	{
+		int b = q->brightness > 8.0 ? 8 : q->brightness > 0.0 ? (int)q->brightness : 0;
+		/* The tool accepts 0..8; devices with finer control scale that input to their range. */
+		if (dev->max_brightness > 8)
+		{
+			b = (b * (int)dev->max_brightness + 4) / 8;
+		}
+		if (b < (int)dev->min_brightness)
+		{
+			b = (int)dev->min_brightness;
+		}
+		if (b > (int)dev->max_brightness)
+		{
+			b = (int)dev->max_brightness;
+		}
+		next->brightness = (uint8_t)b;
+	}
+	if (q->has_speed)
+	{
+		int sp = (int)q->speed;
+		if (sp < (int)dev->min_speed)
+		{
+			sp = (int)dev->min_speed;
+		}
+		if (sp > (int)dev->max_speed)
+		{
+			sp = (int)dev->max_speed;
+		}
+		next->speed = (uint8_t)sp;
+	}
+	if (q->has_direction)
+	{
+		next->direction = (uint8_t)(q->direction != 0.0 ? 1 : 0);
+	}
+	if (q->has_random)
+	{
+		next->random_color = q->random_color;
+	}
+	return NULL;
+}
+
+/* Every argument and every device's next state is checked before anything is written, so a call that fails its
+   checks changes nothing: no device and not the reactive source. A device that then fails to take its state is a
+   hardware fault; the others still take theirs, and the reactive source is left as it was. */
 static void run_lighting_set(void* ctx, ui_agent_call* call)
 {
 	sm_app* a = sm_app_state();
 	const dd_arena_mark mark = dd_arena_save(&a->agent_arena);
 	ui_agent_result* r = ui_agent_call_result(call);
 	const dd_string query = ui_agent_arg_text(call, cstr("device"), cstr("all"));
-	const dd_string mode_arg = ui_agent_arg_text(call, cstr("mode"), none());
 	const dd_string color_arg = ui_agent_arg_text(call, cstr("color"), none());
 	const dd_string reactive_arg = ui_agent_arg_text(call, cstr("reactive_source"), none());
 	const bool sync_all = ui_agent_arg_flag(call, cstr("sync_all"), false);
-	const bool has_brightness = ui_agent_arg_has(call, cstr("brightness"));
-	const bool has_speed = ui_agent_arg_has(call, cstr("speed"));
-	const bool has_direction = ui_agent_arg_has(call, cstr("direction"));
-	const bool has_random = ui_agent_arg_has(call, cstr("random_color"));
-	const bool change_devices = mode_arg.len != 0 || color_arg.len != 0 || has_brightness || has_speed ||
-	                            has_direction || has_random || sync_all;
-	double brightness_num = 0.0;
-	double speed_num = 0.0;
-	double direction_num = 0.0;
-	sm_rgb_color parsed_color = {0};
+	sm_lighting_request q = {
+		.mode = ui_agent_arg_text(call, cstr("mode"), none()),
+		.has_color = color_arg.len != 0,
+		.has_brightness = ui_agent_arg_has(call, cstr("brightness")),
+		.has_speed = ui_agent_arg_has(call, cstr("speed")),
+		.has_direction = ui_agent_arg_has(call, cstr("direction")),
+		.has_random = ui_agent_arg_has(call, cstr("random_color")),
+	};
+	const bool change_devices = q.mode.len != 0 || q.has_color || q.has_brightness || q.has_speed || q.has_direction ||
+	                            q.has_random || sync_all;
+	sm_reactive_source reactive = a->lighting_reactive;
 	sm_lighting_slice slice = {0};
+	sm_lighting_state* plan = NULL;
+	uint8_t* roles = NULL;
+	const char* first_error = NULL;
 	size_t applied = 0;
 	size_t pending = 0;
 	size_t matched = 0;
+	size_t failed = 0;
 	size_t sync_failed = 0;
 	size_t i;
 	txt_json_writer* w;
@@ -736,46 +1015,33 @@ static void run_lighting_set(void* ctx, ui_agent_call* call)
 		dd_arena_restore(&a->agent_arena, mark);
 		return;
 	}
-	if (color_arg.len != 0 && !sm_rgb_parse_hex(color_arg, &parsed_color))
+	if (q.has_color && !sm_rgb_parse_hex(color_arg, &q.color))
 	{
 		ui_agent_result_fail(r, cstr("Invalid hex color. Expected #RRGGBB (for example #00B4FF)."));
 		dd_arena_restore(&a->agent_arena, mark);
 		return;
 	}
-	if (reactive_arg.len != 0)
+	if (reactive_arg.len != 0 && !parse_reactive_source(reactive_arg, &reactive))
 	{
-		if (sm_compare_folded(reactive_arg, cstr("manual")) == 0)
-		{
-			sm_lighting_set_reactive(a, SM_REACTIVE_MANUAL);
-		}
-		else if (sm_compare_folded(reactive_arg, cstr("cpu")) == 0 ||
-		         sm_compare_folded(reactive_arg, cstr("cpu_load")) == 0)
-		{
-			sm_lighting_set_reactive(a, SM_REACTIVE_CPU_LOAD);
-		}
-		else if (sm_compare_folded(reactive_arg, cstr("gpu")) == 0 ||
-		         sm_compare_folded(reactive_arg, cstr("gpu_load")) == 0)
-		{
-			sm_lighting_set_reactive(a, SM_REACTIVE_GPU_LOAD);
-		}
-		else
-		{
-			ui_agent_result_fail(r, cstr("Invalid reactive_source. Use manual, cpu or gpu."));
-			dd_arena_restore(&a->agent_arena, mark);
-			return;
-		}
+		ui_agent_result_fail(r, cstr("Invalid reactive_source. Use manual, cpu or gpu."));
+		dd_arena_restore(&a->agent_arena, mark);
+		return;
 	}
-	if (has_brightness)
+	if (q.has_brightness)
 	{
-		(void)ui_agent_arg_number(call, cstr("brightness"), &brightness_num);
+		(void)ui_agent_arg_number(call, cstr("brightness"), &q.brightness);
 	}
-	if (has_speed)
+	if (q.has_speed)
 	{
-		(void)ui_agent_arg_number(call, cstr("speed"), &speed_num);
+		(void)ui_agent_arg_number(call, cstr("speed"), &q.speed);
 	}
-	if (has_direction)
+	if (q.has_direction)
 	{
-		(void)ui_agent_arg_number(call, cstr("direction"), &direction_num);
+		(void)ui_agent_arg_number(call, cstr("direction"), &q.direction);
+	}
+	if (q.has_random)
+	{
+		q.random_color = ui_agent_arg_flag(call, cstr("random_color"), false);
 	}
 
 	if (sm_lighting_read(a, &a->agent_arena, &slice) != DD_OK)
@@ -784,126 +1050,90 @@ static void run_lighting_set(void* ctx, ui_agent_call* call)
 		dd_arena_restore(&a->agent_arena, mark);
 		return;
 	}
+	plan = (sm_lighting_state*)dd_arena_array(&a->agent_arena, slice.len + 1, sizeof *plan,
+	                                          _Alignof(sm_lighting_state));
+	roles = (uint8_t*)dd_arena_alloc(&a->agent_arena, slice.len + 1, 1);
+	if (plan == NULL || roles == NULL)
+	{
+		ui_agent_result_fail(r, cstr("No memory for the lighting devices."));
+		dd_arena_restore(&a->agent_arena, mark);
+		return;
+	}
+	memset(roles, LIGHTING_UNTOUCHED, slice.len + 1);
+
 	for (i = 0; change_devices && i < slice.len; ++i)
 	{
-		sm_lighting_device* dev = &slice.p[i];
-		sm_lighting_state next;
 		const char* err;
-		if (!lighting_device_matches(dev, query))
+		if (!lighting_device_matches(&slice.p[i], query))
 		{
 			continue;
 		}
 		++matched;
-		next = dev->state;
-		if (mode_arg.len != 0)
-		{
-			const sm_lighting_mode_info* info = sm_lighting_find_mode_id(dev->protocol, mode_arg);
-			if (info == NULL)
-			{
-				ui_agent_result_fail(r, cstr("Unknown lighting mode for the target device."));
-				dd_arena_restore(&a->agent_arena, mark);
-				return;
-			}
-			next.mode = info->code;
-		}
-		if (color_arg.len != 0)
-		{
-			next.color = parsed_color;
-		}
-		if (has_brightness)
-		{
-			int b = brightness_num > 8.0 ? 8 : brightness_num > 0.0 ? (int)brightness_num : 0;
-			/* The existing tool accepts 0..8; devices with finer control scale that input to their range. */
-			if (dev->max_brightness > 8)
-			{
-				b = (b * (int)dev->max_brightness + 4) / 8;
-			}
-			if (b < (int)dev->min_brightness)
-			{
-				b = (int)dev->min_brightness;
-			}
-			if (b > (int)dev->max_brightness)
-			{
-				b = (int)dev->max_brightness;
-			}
-			next.brightness = (uint8_t)b;
-		}
-		if (has_speed)
-		{
-			int sp = (int)speed_num;
-			if (sp < (int)dev->min_speed)
-			{
-				sp = (int)dev->min_speed;
-			}
-			if (sp > (int)dev->max_speed)
-			{
-				sp = (int)dev->max_speed;
-			}
-			next.speed = (uint8_t)sp;
-		}
-		if (has_direction)
-		{
-			next.direction = (uint8_t)(direction_num != 0.0 ? 1 : 0);
-		}
-		if (has_random)
-		{
-			next.random_color = ui_agent_arg_flag(call, cstr("random_color"), false);
-		}
-
-		err = sm_lighting_apply_device(a, dev, &next);
+		err = lighting_next_state(a, &slice.p[i], &q, &plan[i]);
 		if (err != NULL)
 		{
 			ui_agent_result_fail(r, cstr(err));
 			dd_arena_restore(&a->agent_arena, mark);
 			return;
 		}
-		if (dev->control == SM_LIGHTING_CONNECTING)
-		{
-			++pending;
-		}
-		else
-		{
-			++applied;
-		}
-
+		roles[i] = LIGHTING_TARGET;
 		if (sync_all)
 		{
 			size_t j;
 			for (j = 0; j < slice.len; ++j)
 			{
-				sm_lighting_state mapped;
-				if (j == i)
+				if (j != i)
 				{
-					continue;
-				}
-				mapped = sm_lighting_map_synced(dev, &next, &slice.p[j]);
-				err = sm_lighting_apply_device(a, &slice.p[j], &mapped);
-				if (err == NULL)
-				{
-					if (slice.p[j].control == SM_LIGHTING_CONNECTING)
-					{
-						++pending;
-					}
-					else
-					{
-						++applied;
-					}
-				}
-				else
-				{
-					slice.p[j].status_text = cstr(err);
-					++sync_failed;
+					plan[j] = sm_lighting_map_synced(&slice.p[i], &plan[i], &slice.p[j]);
+					roles[j] = LIGHTING_SYNCED;
 				}
 			}
 			break;
 		}
 	}
-
 	if (change_devices && matched == 0)
 	{
 		ui_agent_result_fail(r, cstr("No matching RGB lighting device found."));
 		dd_arena_restore(&a->agent_arena, mark);
 		return;
+	}
+
+	for (i = 0; i < slice.len; ++i)
+	{
+		const char* err;
+		if (roles[i] == LIGHTING_UNTOUCHED)
+		{
+			continue;
+		}
+		err = sm_lighting_apply_device(a, &slice.p[i], &plan[i]);
+		if (err == NULL)
+		{
+			if (slice.p[i].control == SM_LIGHTING_CONNECTING)
+			{
+				++pending;
+			}
+			else
+			{
+				++applied;
+			}
+		}
+		else
+		{
+			slice.p[i].status_text = cstr(err);
+			if (roles[i] == LIGHTING_TARGET)
+			{
+				++failed;
+				first_error = first_error != NULL ? first_error : err;
+			}
+			else
+			{
+				++sync_failed;
+			}
+		}
+	}
+	if (reactive_arg.len != 0 && failed == 0)
+	{
+		sm_lighting_set_reactive(a, reactive);
 	}
 
 	if (a->views_open && a->tab == SM_TAB_LIGHTING)
@@ -912,9 +1142,10 @@ static void run_lighting_set(void* ctx, ui_agent_call* call)
 	}
 
 	w = ui_agent_result_json(r);
-	text = text_buffer(&a->agent_arena, 256 + slice.len * 160);
+	text = text_buffer(&a->agent_arena, 512 + slice.len * 160);
 	txt_json_writer_object(w);
 	txt_json_writer_member_integer(w, cstr("updated"), (int64_t)applied);
+	txt_json_writer_member_integer(w, cstr("failed"), (int64_t)(failed + sync_failed));
 	txt_json_writer_member_text(w, cstr("reactive_source"), sm_reactive_source_label(a->lighting_reactive));
 	txt_json_writer_key(w, cstr("devices"));
 	txt_json_writer_array(w);
@@ -924,7 +1155,21 @@ static void run_lighting_set(void* ctx, ui_agent_call* call)
 	}
 	txt_json_writer_end_array(w);
 	txt_json_writer_end_object(w);
-	n = snprintf(line, sizeof line, "Updated %zu lighting device%s.", applied, applied == 1 ? "" : "s");
+	if (failed != 0)
+	{
+		n = snprintf(line, sizeof line, "Could not update %zu lighting device%s: %s", failed, failed == 1 ? "" : "s",
+		             first_error);
+		add_printed(&text, line, n, sizeof line);
+		if (reactive_arg.len != 0)
+		{
+			ld_string_buf_add(&text, cstr(" The reactive source was left unchanged."));
+		}
+		n = snprintf(line, sizeof line, " Updated %zu lighting device%s.", applied, applied == 1 ? "" : "s");
+	}
+	else
+	{
+		n = snprintf(line, sizeof line, "Updated %zu lighting device%s.", applied, applied == 1 ? "" : "s");
+	}
 	add_printed(&text, line, n, sizeof line);
 	if (pending != 0)
 	{
@@ -937,10 +1182,16 @@ static void run_lighting_set(void* ctx, ui_agent_call* call)
 		             sync_failed == 1 ? "" : "s");
 		add_printed(&text, line, n, sizeof line);
 	}
-	ui_agent_result_say(r, ld_string_buf_text(&text));
+	if (failed != 0)
+	{
+		ui_agent_result_fail(r, ld_string_buf_text(&text));
+	}
+	else
+	{
+		ui_agent_result_say(r, ld_string_buf_text(&text));
+	}
 	dd_arena_restore(&a->agent_arena, mark);
 }
-
 /* ---- What the window shows ------------------------------------------------------------------------------------- */
 
 /* Whether a tree's shown row is in view: no closed row above it. hide_below carries the walk through the rows in

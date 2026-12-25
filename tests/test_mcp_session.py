@@ -71,6 +71,16 @@ def main():
             net = session.call("system_network", {"limit": 20}, check=True)["structuredContent"]
             check(isinstance(net.get("connections"), list), f"system_network returns connections ({net.get('total')})")
 
+            for tool, key, limit in (("system_processes", "processes", 1000), ("system_network", "connections", 2000),
+                                     ("system_windows", "windows", 1000)):
+                full = session.call(tool, {"limit": limit}, check=True).get("structuredContent", {})
+                listed = full.get(key)
+                whole = isinstance(listed, list) and len(listed) == min(full.get("total", 0), limit)
+                cut = isinstance(listed, list) and full.get("truncated") is True
+                check(isinstance(listed, list) and full.get("returned") == len(listed) and (whole or cut),
+                      f"{tool} at its largest limit keeps its structured content ({full.get('returned')} of "
+                      f"{full.get('total')})")
+
             wins = session.call("system_windows", {"limit": 20}, check=True)["structuredContent"]
             check(isinstance(wins.get("windows"), list), f"system_windows returns windows ({wins.get('total')})")
             check(wins.get("supported") is (sys.platform == "win32"),

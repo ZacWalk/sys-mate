@@ -363,15 +363,16 @@ static void sort_pid_values(sm_pid_value* items, const size_t count)
 	}
 }
 
-/* Every process id, in order, in arena. */
-static bool process_ids(dd_arena* arena, sm_list* pids)
+/* Every process id, in order, in arena. A list the arena cannot hold whole is DD_NO_MEMORY, never a shorter list. */
+static dd_status process_ids(dd_arena* arena, sm_list* pids)
 {
 	sm_list_init(pids, sizeof(sm_pid_value), _Alignof(sm_pid_value));
 	DIR* const proc = opendir("/proc");
 	if (proc == NULL)
 	{
-		return false;
+		return file_error(errno);
 	}
+	dd_status status = DD_OK;
 	const struct dirent* entry;
 	while ((entry = readdir(proc)) != NULL)
 	{
@@ -382,14 +383,20 @@ static bool process_ids(dd_arena* arena, sm_list* pids)
 			continue;
 		}
 		sm_pid_value* slot = sm_list_push(arena, pids);
-		if (slot != NULL)
+		if (slot == NULL)
 		{
-			slot->pid = (uint32_t)pid;
+			status = DD_NO_MEMORY;
+			break;
 		}
+		slot->pid = (uint32_t)pid;
 	}
 	closedir(proc);
+	if (status != DD_OK)
+	{
+		return status;
+	}
 	sort_pid_values((sm_pid_value*)pids->items, pids->count);
-	return true;
+	return DD_OK;
 }
 
 typedef struct sm_process_stat
@@ -1586,7 +1593,7 @@ dd_status sm_snapshot_processes(dd_arena* arena, const bool usage, sm_process_sl
 	dd_arena_init_growable(&scratch, arena->alloc, 0);
 	const long page_size = sysconf(_SC_PAGESIZE);
 	const long ticks = usage ? sysconf(_SC_CLK_TCK) : 0;
-	dd_status status = process_ids(&scratch, &pids) ? DD_OK : DD_IO;
+	dd_status status = process_ids(&scratch, &pids);
 	const bool has_drm = usage && access("/sys/class/drm", F_OK) == 0;
 	sm_list sockets;
 	struct stat own_net;
@@ -1611,7 +1618,10 @@ dd_status sm_snapshot_processes(dd_arena* arena, const bool usage, sm_process_sl
 			process.name = dd_arena_string(arena, process_name(&scratch, pid, process.path, stat.name));
 			process.working_set = page_size > 0 ? stat.resident_pages * (uint64_t)page_size : 0;
 			process.memory_bytes = process.working_set;
-			process.counters |= SM_PROCESS_HAS_MEMORY;
+			if (page_size > 0)
+			{
+				process.counters |= SM_PROCESS_HAS_MEMORY | SM_PROCESS_HAS_WORKING_SET;
+			}
 			if (usage)
 			{
 				if (stat.has_cpu && ticks > 0)
@@ -1782,10 +1792,11 @@ dd_status sm_snapshot_network(dd_arena* arena, sm_connection_slice* out)
 
 	dd_arena scratch;
 	dd_arena_init_growable(&scratch, arena->alloc, 0);
-	if (!process_ids(&scratch, &pids))
+	const dd_status listed = process_ids(&scratch, &pids);
+	if (listed != DD_OK)
 	{
 		dd_arena_free(&scratch);
-		return DD_IO;
+		return listed;
 	}
 	socket_owners(&scratch, &pids, &owners);
 	if (scratch.failed)

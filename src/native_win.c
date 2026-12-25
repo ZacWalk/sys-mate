@@ -394,6 +394,7 @@ static void read_process_memory(sm_process* process, HANDLE handle, bool usage)
 		if (GetProcessMemoryInfo(handle, (PROCESS_MEMORY_COUNTERS*)&counters, sizeof counters))
 		{
 			process->working_set = counters.WorkingSetSize;
+			process->counters |= SM_PROCESS_HAS_WORKING_SET;
 			if (counters.PrivateWorkingSetSize != SIZE_MAX)
 			{
 				process->memory_bytes = counters.PrivateWorkingSetSize;
@@ -406,6 +407,7 @@ static void read_process_memory(sm_process* process, HANDLE handle, bool usage)
 	if (GetProcessMemoryInfo(handle, &counters, sizeof counters))
 	{
 		process->working_set = counters.WorkingSetSize;
+		process->counters |= SM_PROCESS_HAS_WORKING_SET;
 	}
 }
 

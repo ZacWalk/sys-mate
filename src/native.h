@@ -79,7 +79,8 @@ enum
 	SM_PROCESS_HAS_IO = 2,
 	SM_PROCESS_HAS_GPU = 4,
 	SM_PROCESS_HAS_NETWORK = 8,
-	SM_PROCESS_HAS_MEMORY = 16
+	SM_PROCESS_HAS_MEMORY = 16,
+	SM_PROCESS_HAS_WORKING_SET = 32
 };
 
 typedef struct sm_socket_bytes
@@ -105,8 +106,9 @@ typedef struct sm_process
 	uint64_t created;
 	dd_string name;
 	dd_string path;
-	uint64_t working_set;  /* Total resident bytes, as reported by the agent. */
-	uint64_t memory_bytes; /* Processes column: private working set on Windows, resident size elsewhere. */
+	uint64_t working_set;  /* Total resident bytes, as reported by the agent; valid with SM_PROCESS_HAS_WORKING_SET. */
+	uint64_t memory_bytes; /* Processes column: private working set on Windows, resident size elsewhere; valid with
+	                          SM_PROCESS_HAS_MEMORY. */
 	uint64_t cpu_ns;
 	uint64_t io_bytes;
 	uint64_t network_bytes;       /* Windows: cumulative bytes observed by the trace */
